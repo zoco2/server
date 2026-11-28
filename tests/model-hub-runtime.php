@@ -17,6 +17,7 @@ namespace app\common\service\point_alert {
 
 namespace {
     use app\common\enum\AdminTerminalEnum;
+    use app\common\model\ai\ModelHubCall;
     use app\common\service\model_hub\ModelHubRuntimeService;
     use think\Container;
     use think\DbManager;
@@ -128,6 +129,7 @@ namespace {
     ]);
     check($other['id'] !== $call['id'] && (int)$other['tenant_id'] === 2 && $balance() === [5.0, 0.0],
         '其他租户可以使用相同的请求号，原租户余额不受影响');
+    check(ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(), '父类作用域隔离其他租户的调用单');
     check($other['status'] === 'needs_review' && $other['reason'] === 'usage_unconfirmed' &&
         $other['result'] === ['reply' => 'usage is missing'] &&
         (float)$db->name('user')->where('id', 2)->value('user_money') === 10.0,
@@ -192,6 +194,14 @@ namespace {
         check($send(array_replace($body, ['prompt' => '换一个问题']), $token)['code'] === 0, '同请求号异参失败');
         check((float)$db->name('user')->where('id', 2)->value('user_money') === 7.0,
             '前端重试后仍只扣 3 点');
+
+        $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
+        $own = ModelHubCall::findOrEmpty($data['call_id']);
+        check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),
+            '分表租户读取共享调用表时仍只看到自己的调用单');
+        $own->save(['reason' => 'reviewed']);
+        check(ModelHubCall::findOrEmpty($data['call_id'])['reason'] === 'reviewed',
+            '分表租户能更新共享表中的本租户调用单');
     } finally {
         $cache->delete($cacheKey);
         if (is_dir($cachePath)) {

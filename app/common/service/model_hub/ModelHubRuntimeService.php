@@ -53,7 +53,6 @@ final class ModelHubRuntimeService
                 $estimatedUnits, $reservedPoints, $pointSource
             ): ModelHubCall {
                 $call = ModelHubCall::create([
-                    'tenant_id' => $tenantId,
                     'user_id' => $userId,
                     'call_key' => $callKey,
                     'request_hash' => $requestHash,
