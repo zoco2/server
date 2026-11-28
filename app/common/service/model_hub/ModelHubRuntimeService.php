@@ -87,36 +87,45 @@ final class ModelHubRuntimeService
             return $existing;
         }
 
+        // 预占提交后才执行模型。上游调用期间已经释放预占事务的数据库锁。
         try {
             $receipt = $execute($capability, $model, $parameters);
         } catch (Throwable) {
+            // 超时或断连时，上游可能已经受理。本单保留预占，等待核对。
             return self::review($call, 'upstream_unknown');
         }
 
+        // 回执包含执行状态、实际用量和返回结果。结果会随调用单保存。
         $status = $receipt['status'] ?? '';
         $units = $receipt['usage_units'] ?? null;
         $call->result = $receipt['result'] ?? [];
+        // 成功回执要有非负整数用量，明确的 0 也有效。缺失或无效用量留待核对。
         if ($status !== 'failed' && ($status !== 'success' || !is_int($units) || $units < 0)) {
             return self::review($call, 'usage_unconfirmed');
         }
 
+        // 明确失败的费用记为 0。成功时用实际用量乘以建单时保存的单价。
         $failed = $status === 'failed';
         $actualUnits = $failed ? 0 : $units;
         $actualPoints = $actualUnits * (float)$call['unit_price'];
-        // 先保存用量和结果。补扣失败时可核对同一笔调用，预占仍有效。
+        // 用量和结果先入库。后续账务回滚时，这份回执仍可用于核对。
         $call->save(['status' => 'settling', 'actual_units' => $actualUnits]);
 
+        // 钱包变动和调用单终态在同一事务提交，保证账单状态与余额一致。
         try {
             Db::transaction(static function () use (
                 $call, $tenantId, $userId, $reservedPoints, $actualPoints, $pointSource, $failed
             ): void {
+                // 租户和用户的算力流水都关联这笔调用。
                 $extra = ['model_hub_call_id' => (int)$call['id']];
                 if ($failed) {
+                    // 上游明确失败，退回租户和用户的全部预占。
                     PointService::releaseReservedBusinessAmountsInCurrentTransaction(
                         $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-release',
                         'Model Hub 执行失败退款', $extra
                     );
                 } else {
+                    // 按各自的预占额与实际费用结算，多退少补。
                     PointService::settleReservedBusinessAmountsInCurrentTransaction(
                         $tenantId, $userId, $reservedPoints, $reservedPoints,
                         $actualPoints, $actualPoints, $pointSource, 'Model Hub 结算', $extra
@@ -128,6 +137,7 @@ final class ModelHubRuntimeService
                 ]);
             });
         } catch (Throwable) {
+            // 事务内的扣款或退款已回滚。原预占继续保留，调用单进入待核对。
             return self::review($call, 'settlement_failed');
         }
         return $call;
