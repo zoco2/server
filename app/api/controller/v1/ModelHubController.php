@@ -32,7 +32,7 @@ final class ModelHubController extends BaseApiController
 
         try {
             $call = ModelHubRuntimeService::run('chat-test:' . $requestId, [
-                'capability' => 'chat',
+                'capability' => 'chat', // 测试入口固定使用对话能力。
                 'model' => 'model-hub-demo',
                 'estimated_units' => 10,
                 'parameters' => ['prompt' => trim($prompt)],

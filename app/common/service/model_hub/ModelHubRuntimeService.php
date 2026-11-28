@@ -18,7 +18,10 @@ final class ModelHubRuntimeService
     private const TEST_PRICES = ['chat' => ['model-hub-demo' => 1.0]];
 
     /**
-     * 调用方从已认证的业务请求传入请求号。执行器接收能力、模型和请求参数。
+     * 调用方从已认证的业务请求传入请求号。
+     *
+     * capability 表示模型能力类型。chat 是对话，image 是生图，video 是视频生成。
+     * Runtime 按 capability 和 model 查价，再把能力、模型和请求参数交给执行器。
      *
      * @param array{capability: string, model: string, estimated_units: int, parameters: array} $request
      * @param callable(string, string, array): array{status: 'success'|'failed', usage_units?: int, result?: array} $execute

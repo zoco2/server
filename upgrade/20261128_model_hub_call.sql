@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS `la_model_hub_call` (
   `user_id` int unsigned NOT NULL,
   `call_key` char(64) NOT NULL,
   `request_hash` char(64) NOT NULL,
-  `capability` varchar(32) NOT NULL,
+  `capability` varchar(32) NOT NULL COMMENT '模型能力类型（chat 对话、image 生图、video 视频生成）',
   `model` varchar(160) NOT NULL,
   `unit_price` decimal(16,6) NOT NULL,
   `estimated_units` bigint unsigned NOT NULL,
