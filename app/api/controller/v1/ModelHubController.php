@@ -21,12 +21,6 @@ final class ModelHubController extends BaseApiController
             return $this->fail('请先登录');
         }
 
-        // 模拟回复仍使用测试租户的算力余额，只有配置的租户可以调用。
-        $testTenantId = (int)env('model_hub.test_tenant_id', 0);
-        if ($testTenantId <= 0 || (int)($this->request->tenantId ?? 0) !== $testTenantId) {
-            return $this->fail('当前租户未开启 Model Hub 测试');
-        }
-
         $requestId = $this->request->post('request_id');
         $prompt = $this->request->post('prompt');
         if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {

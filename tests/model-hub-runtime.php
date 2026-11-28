@@ -6,7 +6,7 @@ namespace {
     require dirname(__DIR__) . '/vendor/autoload.php';
 
     function request(): object { return $GLOBALS['modelHubRequest']; }
-    function env($key, $default = null) { return $GLOBALS['modelHubEnv'][$key] ?? $default; }
+    function env($key, $default = null) { return $default; }
     function generate_sn(...$unused): string { return bin2hex(random_bytes(10)); }
 }
 
@@ -152,10 +152,10 @@ namespace {
     $token = 'model-hub-fixture';
     $cacheKey = 'token_user_' . $token;
     $cache->set($cacheKey, ['user_id' => 2, 'tenant_id' => 2, 'expire_time' => time() + 3600], 3600);
-    $send = static function (array $body, string $token = '', string $method = 'POST') use ($app): array {
+    $send = static function (array $body, string $token = '', string $method = 'POST', int $tenantId = 2) use ($app): array {
         $path = 'v1.model_hub/chatTest';
         $request = new \app\Request();
-        $request->tenantId = 2;
+        $request->tenantId = $tenantId;
         $request->setMethod($method)->setPathinfo('api/' . $path);
         $request->withHeader(['content-type' => 'application/json', 'token' => $token]);
         $request->withInput(json_encode($body, JSON_THROW_ON_ERROR));
@@ -176,10 +176,8 @@ namespace {
     try {
         $body = ['request_id' => 'frontend-1', 'prompt' => '你好'];
         check($send($body)['code'] === 0, '约定路由需要现有登录令牌');
-        check($send($body, $token)['msg'] === '当前租户未开启 Model Hub 测试', '测试租户未配置时关闭');
-        $GLOBALS['modelHubEnv']['model_hub.test_tenant_id'] = 1;
-        check($send($body, $token)['msg'] === '当前租户未开启 Model Hub 测试', '非测试租户无法提交');
-        $GLOBALS['modelHubEnv']['model_hub.test_tenant_id'] = 2;
+        check($send($body, $token, tenantId: 1)['msg'] === '当前登录账号不属于该租户，请切换至所属站点后继续',
+            '登录令牌不能跨租户使用');
         check($send($body, $token, 'GET')['msg'] === '仅支持 POST 请求', '约定路由下 GET 不提交调用');
         check($send(['request_id' => [], 'prompt' => '你好'], $token)['code'] === 0, '无效请求号被拒绝');
         check($db->name('model_hub_call')->count() === 6, '拒绝的测试请求不创建调用单');
@@ -200,5 +198,5 @@ namespace {
             rmdir($cachePath);
         }
     }
-    echo "PASS: Model Hub v1 路由、登录、租户限制和模拟结算\n";
+    echo "PASS: Model Hub v1 路由、登录、租户隔离和模拟结算\n";
 }
