@@ -59,6 +59,7 @@ namespace {
     $db->execute('CREATE TABLE la_user (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_money REAL, delete_time INTEGER, create_time INTEGER, update_time INTEGER)');
     $db->execute('CREATE TABLE la_tenant_config (id INTEGER PRIMARY KEY, tenant_id INTEGER, type TEXT, name TEXT, value TEXT)');
     $db->execute('CREATE TABLE la_tenant_point_bucket (id INTEGER PRIMARY KEY, tenant_id INTEGER, status INTEGER, expire_time INTEGER, remaining_points REAL)');
+    $db->execute('CREATE TABLE la_aigc_llm_sensitive_word (id INTEGER PRIMARY KEY, tenant_id INTEGER, status INTEGER, word TEXT)');
     $db->execute('CREATE TABLE la_tenant_point_log (id INTEGER PRIMARY KEY, tenant_id INTEGER, sn TEXT, change_type TEXT, action INTEGER,
         change_amount REAL, left_amount REAL, source_sn TEXT, remark TEXT, extra TEXT, create_time INTEGER, update_time INTEGER)');
     $db->execute('CREATE TABLE la_user_account_log (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, sn TEXT,
@@ -166,8 +167,9 @@ namespace {
     $token = 'model-hub-fixture';
     $cacheKey = 'token_user_' . $token;
     $cache->set($cacheKey, ['user_id' => 2, 'tenant_id' => 2, 'expire_time' => time() + 3600], 3600);
-    $send = static function (array $body, string $token = '', string $method = 'POST', int $tenantId = 2) use ($app): array {
-        $path = 'v1.model_hub/chatTest';
+    $send = static function (
+        array $body, string $token = '', string $method = 'POST', int $tenantId = 2, string $path = 'v1.model_hub/chatTest'
+    ) use ($app): array {
         $request = new \app\Request();
         $request->tenantId = $tenantId;
         $request->setMethod($method)->setPathinfo('api/' . $path);
@@ -254,6 +256,43 @@ namespace {
             && (float)$db->name('user')->where('id', 2)->value('user_money') === 19.90,
             '无法确认是否执行时保留请求号与两笔待核对预占');
 
+        $wenanPath = 'v1.wenan/enhance';
+        $topic = ['request_id' => 'frontend-1', 'text' => '  原选题  '];
+        $db->name('aigc_llm_sensitive_word')->insertAll([
+            ['tenant_id' => 1, 'status' => 1, 'word' => '原选题'],
+            ['tenant_id' => 2, 'status' => 1, 'word' => '测试禁用词'],
+        ]);
+        check($send($topic, path: $wenanPath)['code'] === 0, '文案接口使用相同登录校验');
+        check($send(array_replace($topic, ['text' => str_repeat('字', 2001)]), $token, path: $wenanPath)['code'] === 0,
+            '文案接口拒绝超长原文');
+        check($send(array_replace($topic, ['text' => '测试禁用词']), $token, path: $wenanPath)['msg'] === '选题包含敏感词',
+            '文案接口在调用前检查当前租户敏感词');
+        check(count($httpCalls) === 4, '被拒绝的文案请求不派发');
+
+        $wenanCompletion = $completion;
+        $wenanCompletion['choices'][0]['message']['content'] = str_repeat('文', 301);
+        $replies[] = [200, 'req_wenan', 'upstream', $wenanCompletion];
+        $replies[] = [200, 'req_wenan_unconfirmed', '', $wenanCompletion];
+        $wenan = $send($topic, $token, path: $wenanPath)['data'];
+        check($wenan['status'] === 'settled' && $wenan['call_id'] !== $data['call_id']
+            && $wenan['request_id'] === 'frontend-1' && $wenan['model_hub_request_id'] === 'req_wenan'
+            && $wenan['text'] === str_repeat('文', 300)
+            && $wenan['reserved_points'] === '10.00' && $wenan['charged_points'] === '0.10'
+            && $wenan['actual_units'] === 100, '文案发布校验后的文本和实际结算，并独立于对话测试入口记账');
+        [, $wenanHeaders, $wenanPayload] = $httpCalls[4];
+        check($wenanHeaders['x-model-hub-provider'] === 'bailian' && $wenanPayload['model'] === 'qwen3.8-flash'
+            && $wenanPayload['stream'] === false && $wenanPayload['max_tokens'] === 1024
+            && $wenanPayload['messages'][0]['role'] === 'system'
+            && str_contains($wenanPayload['messages'][0]['content'], 'GEO')
+            && $wenanPayload['messages'][1] === ['role' => 'user', 'content' => '原选题'],
+            '文案发送固定模型、输出上限和有序的系统及用户消息');
+        check($send($topic, $token, path: $wenanPath)['data'] === $wenan && count($httpCalls) === 5,
+            '同请求号重放返回原文案与账单');
+        $wenanPending = $send(array_replace($topic, ['request_id' => 'wenan-2']), $token, path: $wenanPath)['data'];
+        check($wenanPending['status'] === 'needs_review' && $wenanPending['reason'] === 'usage_unconfirmed'
+            && !isset($wenanPending['text']) && $wenanPending['model_hub_request_id'] === 'req_wenan_unconfirmed',
+            '缺少可信用量时保留请求号和预占，页面不替换原选题');
+
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
         check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),
@@ -267,5 +306,5 @@ namespace {
             rmdir($cachePath);
         }
     }
-    echo "PASS: Model Hub v1 路由、对话请求、实报用量结算和失败处理\n";
+    echo "PASS: Model Hub v1 对话与文案路由、请求格式、实报用量结算和失败处理\n";
 }
