@@ -34,6 +34,15 @@ final class ModelHubChatClient
     /** @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array} */
     public function complete(string $model, string $prompt): array
     {
+        return $this->completeMessages($model, [['role' => 'user', 'content' => $prompt]], self::MAX_OUTPUT_TOKENS);
+    }
+
+    /**
+     * @param list<array{role: string, content: string}> $messages
+     * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
+     */
+    public function completeMessages(string $model, array $messages, int $maxOutputTokens): array
+    {
         $response = Requests::post($this->endpoint, [
             'Authorization' => 'Bearer ' . $this->apiKey,
             'Content-Type' => 'application/json',
@@ -41,9 +50,9 @@ final class ModelHubChatClient
             'X-Model-Hub-Provider' => 'bailian',
         ], json_encode([
             'model' => $model,
-            'messages' => [['role' => 'user', 'content' => $prompt]],
+            'messages' => $messages,
             'stream' => false,
-            'max_tokens' => self::MAX_OUTPUT_TOKENS,
+            'max_tokens' => $maxOutputTokens,
             'enable_thinking' => false,
         ], JSON_THROW_ON_ERROR), [
             'connect_timeout' => 5,
