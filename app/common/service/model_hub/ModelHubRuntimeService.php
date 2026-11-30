@@ -29,8 +29,18 @@ final class ModelHubRuntimeService
      */
     public static function run(string $requestKey, array $request, callable $execute): ModelHubCall
     {
+        return self::runForUser((int)(request()->userId ?? 0), $requestKey, $request, $execute);
+    }
+
+    /**
+     * 队列任务从已认领的任务记录提供用户，租户仍取当前上下文。
+     *
+     * @param array{capability: string, model: string, estimated_units: int, parameters: array} $request
+     * @param callable(string, string, array): array{status: 'success'|'failed'|'unknown', usage_units?: int, result?: array} $execute
+     */
+    public static function runForUser(int $userId, string $requestKey, array $request, callable $execute): ModelHubCall
+    {
         $tenantId = (int)(request()->tenantId ?? 0);
-        $userId = (int)(request()->userId ?? 0);
         if ($tenantId <= 0 || $userId <= 0) {
             throw new RuntimeException('模型调用需要已登录的租户用户');
         }
