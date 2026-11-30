@@ -38,29 +38,32 @@ final class ModelHubChatClient
     }
 
     /**
-     * @param list<array{role: string, content: string}> $messages
+     * @param list<array{role: string, content: string, tool_calls?: array, tool_call_id?: string}> $messages
+     * @param array{tools?: array, tool_choice?: string, timeout_seconds?: int} $options
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */
     public function completeMessages(
         string $model,
         array $messages,
         int $maxOutputTokens,
-        bool $allowEmptyReply = false
+        bool $allowEmptyReply = false,
+        array $options = []
     ): array {
-        $response = Requests::post($this->endpoint, [
-            'Authorization' => 'Bearer ' . $this->apiKey,
-            'Content-Type' => 'application/json',
-            'Accept' => 'application/json',
-            'X-Model-Hub-Provider' => 'bailian',
-        ], json_encode([
+        $payload = [
             'model' => $model,
             'messages' => $messages,
             'stream' => false,
             'max_tokens' => $maxOutputTokens,
             'enable_thinking' => false,
-        ], JSON_THROW_ON_ERROR), [
+        ] + array_intersect_key($options, ['tools' => true, 'tool_choice' => true]);
+        $response = Requests::post($this->endpoint, [
+            'Authorization' => 'Bearer ' . $this->apiKey,
+            'Content-Type' => 'application/json',
+            'Accept' => 'application/json',
+            'X-Model-Hub-Provider' => 'bailian',
+        ], json_encode($payload, JSON_THROW_ON_ERROR), [
             'connect_timeout' => 5,
-            'timeout' => 30,
+            'timeout' => $options['timeout_seconds'] ?? 30,
             'follow_redirects' => false,
             'max_bytes' => 1048576,
         ]);
@@ -80,15 +83,22 @@ final class ModelHubChatClient
             return ['status' => $failed ? 'failed' : 'unknown', 'result' => $result];
         }
 
-        $message = $body['choices'][0]['message'] ?? null;
+        $choice = $body['choices'][0] ?? [];
+        $message = $choice['message'] ?? null;
         $reply = $message['content'] ?? null;
         $hasReply = is_string($reply) && trim($reply) !== '';
-        // 标题拓展需要区分未收到有效回执和收到回执却没有可用标题。
+        // 工具调用和无可用标题的回复也可能携带有效的用量回执。
         if ($response->status_code !== 200 || (!$hasReply && !($allowEmptyReply && is_array($message)))) {
             return ['status' => 'unknown', 'result' => $result];
         }
 
         $result['reply'] = $hasReply ? $reply : '';
+        if (is_array($message['tool_calls'] ?? null)) {
+            $result['tool_calls'] = array_values($message['tool_calls']);
+        }
+        if (is_string($choice['finish_reason'] ?? null)) {
+            $result['finish_reason'] = $choice['finish_reason'];
+        }
         if (is_string($body['id'] ?? null)) {
             $result['completion_id'] = $body['id'];
         }

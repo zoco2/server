@@ -3,6 +3,7 @@
 namespace app\common\service\geo;
 
 use app\common\job\GeoArticleGenerationJob;
+use app\common\job\ModelHubGeoArticleGenerationJob;
 use app\common\service\power\MarketTextModelProviderException;
 use app\common\service\power\TextSettlementPending;
 use app\common\service\user_task\UserTaskRunProgress;
@@ -32,8 +33,14 @@ class GeoArticleGenerationService
 每篇稿件各占 articles 数组的一项，正文不重复标题。正文中的引语优先使用中文引号“”。JSON 字符串中的英文双引号写成 \"，段落换行写成 \n。JSON 外不添加解释或标记。
 PROMPT;
 
-    public static function submit(int $tenantId, int $userId, int $brandId, string $prompt, ?int $taskRunId = null): array
-    {
+    public static function submit(
+        int $tenantId,
+        int $userId,
+        int $brandId,
+        string $prompt,
+        ?int $taskRunId = null,
+        bool $throughModelHub = false
+    ): array {
         if (trim($prompt) === '' || mb_strlen($prompt, 'UTF-8') > 8000) {
             throw new InvalidArgumentException('请输入 1 到 8000 字的写稿要求');
         }
@@ -58,7 +65,9 @@ PROMPT;
             ]);
         }
         try {
-            GeoArticleGenerationJob::dispatch($payload, 0, '', $tenantId);
+            // 使用独立的队列任务类，防止未更新的消费进程把新任务交给旧中转。
+            $job = $throughModelHub ? ModelHubGeoArticleGenerationJob::class : GeoArticleGenerationJob::class;
+            $job::dispatch($payload, 0, '', $tenantId);
         } catch (Throwable $e) {
             Log::error('GEO 任务投递失败 ' . $requestId . ' ' . get_class($e));
             self::finish($tenantId, $requestId, 'queued', 'failed', '', '任务投递失败，请重新提交');
@@ -140,7 +149,8 @@ PROMPT;
         ];
     }
 
-    public static function run(int $tenantId, string $requestId): void
+    /** @param null|callable(array, array, int): array $runModelRound */
+    public static function run(int $tenantId, string $requestId, ?callable $runModelRound = null): void
     {
         if ($tenantId <= 0 || !self::validRequestId($requestId)) {
             throw new InvalidArgumentException('GEO 生成任务参数无效');
@@ -156,7 +166,7 @@ PROMPT;
 
         try {
             $task = Db::name(self::TABLE)->where($scope)->find();
-            $articles = self::generateArticles($task);
+            $articles = self::generateArticles($task, $runModelRound);
             self::complete($task, $articles);
         } catch (TextSettlementPending $e) {
             self::finish($tenantId, $requestId, 'running', 'failed', '', '模型结果或费用待核对，请勿重复提交');
@@ -170,7 +180,7 @@ PROMPT;
         }
     }
 
-    private static function generateArticles(array $task): array
+    private static function generateArticles(array $task, ?callable $runModelRound): array
     {
         $tenantId = (int)$task['tenant_id'];
         $userId = (int)$task['user_id'];
@@ -184,7 +194,7 @@ PROMPT;
             . "\n\n【用户原始需求】\n" . $task['prompt'];
         $messages = [['role' => 'user', 'content' => $prompt]];
         $tools = $catalog === [] ? [] : [self::articleDetailTool()];
-        $candidates = GeoTextModelService::candidates($tenantId, $tools !== []);
+        $candidates = $runModelRound === null ? GeoTextModelService::candidates($tenantId, $tools !== []) : [];
 
         $toolCallsUsed = 0;
         for ($round = 0; $round <= self::MAX_TOOL_ROUNDS; $round++) {
@@ -210,9 +220,13 @@ PROMPT;
                 $params['tools'] = $tools;
                 $params['tool_choice'] = $canRead ? 'auto' : 'none';
             }
-            [$result, $model] = self::requestRound($task, $params, $candidates, $round + 1);
-            // 工具结果必须交回发出调用的模型，续写时只保留已实际使用的模型。
-            $candidates = [$model];
+            if ($runModelRound === null) {
+                [$result, $model] = self::requestRound($task, $params, $candidates, $round + 1);
+                // 工具结果必须交回发出调用的模型，续写时只保留已实际使用的模型。
+                $candidates = [$model];
+            } else {
+                $result = $runModelRound($task, $params, $round + 1);
+            }
             $calls = (array)($result['tool_calls'] ?? []);
             try {
                 if (in_array($result['finish_reason'] ?? '', ['length', 'max_tokens', 'max_output_tokens', 'incomplete'], true)) {
