@@ -306,6 +306,84 @@ PROMPT;
             && !isset($wenanPending['text']) && $wenanPending['model_hub_request_id'] === 'req_wenan_unconfirmed',
             '缺少可信用量时保留请求号和预占，页面不替换原选题');
 
+        $titlesPath = 'v1.wenan/expandTitles';
+        $titleHint = str_repeat('字', 500);
+        $titleInput = $topic + ['hint' => '  ' . $titleHint . '截断  '];
+        check($send($titleInput, path: $titlesPath)['code'] === 0, '标题拓展需要登录');
+        check($send($titleInput, $token, 'GET', path: $titlesPath)['msg'] === '仅支持 POST 请求', '标题拓展拒绝 GET');
+        check($send(array_replace($titleInput, ['hint' => []]), $token, path: $titlesPath)['msg'] === 'hint 必须是文本'
+            && count($httpCalls) === 6, '非文本提示在调用前拒绝');
+
+        // 前面的待核对测试消耗了预占余额。为标题场景提供单独的可用额度。
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 40]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 40]);
+        $titlesCompletion = $completion;
+        $titlesCompletion['choices'][0]['message']['content'] = implode("\n", [
+            '<think>模型内部推理</think>',
+            '候选标题：',
+            '```text',
+            '1. 行业观察标题｜行业观察',
+            '2、行业观察标题|重复类别',
+            '- 解决方案标题 | 解决方案',
+            '* ' . str_repeat('长', 121),
+            '用户让我输出标题。',
+            '使用建议标题',
+            '服务介绍标题｜服务介绍',
+            '预算规划标题｜预算规划',
+            '落地案例标题｜落地案例',
+            '超出六个的标题｜额外类别',
+            '```',
+        ]);
+        $invalidTitlesCompletion = $completion;
+        $invalidTitlesCompletion['choices'][0]['message']['content'] = "<reasoning>推理</reasoning>\n候选标题：\n用户让我输出标题。";
+        $emptyTitlesCompletion = $completion;
+        $emptyTitlesCompletion['choices'][0]['message'] = ['content' => null, 'reasoning_content' => '推理'];
+        $replies[] = [200, 'req_titles', 'upstream', $titlesCompletion];
+        $replies[] = [200, 'req_titles_invalid', 'upstream', $invalidTitlesCompletion];
+        $replies[] = [200, 'req_titles_empty', 'upstream', $emptyTitlesCompletion];
+        $replies[] = [200, 'req_titles_unconfirmed', '', $titlesCompletion];
+
+        $expanded = $send($titleInput, $token, path: $titlesPath)['data'];
+        check($expanded['status'] === 'settled' && $expanded['reason'] === ''
+            && $expanded['call_id'] !== $wenan['call_id'] && $expanded['call_id'] !== $data['call_id']
+            && $expanded['request_id'] === 'frontend-1' && $expanded['model_hub_request_id'] === 'req_titles'
+            && $expanded['actual_units'] === 100 && $expanded['reserved_points'] === '10.00'
+            && $expanded['charged_points'] === '0.10'
+            && $expanded['titles'] === [
+                ['title' => '行业观察标题', 'category' => '行业观察'],
+                ['title' => '解决方案标题', 'category' => '解决方案'],
+                ['title' => '使用建议标题', 'category' => ''],
+                ['title' => '服务介绍标题', 'category' => '服务介绍'],
+                ['title' => '预算规划标题', 'category' => '预算规划'],
+                ['title' => '落地案例标题', 'category' => '落地案例'],
+            ], '标题拓展独立记账，按旧规则解析、去重并返回最多六个结果');
+        [, $titlesHeaders, $titlesPayload] = $httpCalls[6];
+        check($titlesHeaders['x-model-hub-provider'] === 'bailian' && $titlesPayload['model'] === 'qwen3.8-flash'
+            && $titlesPayload['stream'] === false && $titlesPayload['max_tokens'] === 1024
+            && $titlesPayload['messages'] === [
+                ['role' => 'system', 'content' => '围绕同一选题方向拟定 6 个中文宣传稿标题，覆盖不同读者的搜索意图。每行只写一个「标题｜类别」，类别用 2 至 8 个字概括。只输出候选列表，避免虚构数据和绝对化宣传。每个标题最多 120 字。'],
+                ['role' => 'user', 'content' => "补充：{$titleHint}\n选题方向：原选题"],
+            ], '标题拓展沿用旧提示词和 500 字补充要求上限');
+        check($send($titleInput, $token, path: $titlesPath)['data'] === $expanded
+            && $send(array_replace($titleInput, ['hint' => '改动']), $token, path: $titlesPath)['code'] === 0
+            && count($httpCalls) === 7, '同请求重放复用标题和账单，提示变化需要新请求号');
+
+        $invalidInput = ['request_id' => 'titles-invalid', 'text' => '原选题'];
+        $invalidTitles = $send($invalidInput, $token, path: $titlesPath)['data'];
+        $emptyTitles = $send(array_replace($invalidInput, ['request_id' => 'titles-empty']), $token, path: $titlesPath)['data'];
+        foreach ([$invalidTitles, $emptyTitles] as $invalid) {
+            check($invalid['status'] === 'settled' && $invalid['reason'] === 'invalid_geo_titles_output'
+                && $invalid['charged_points'] === '0.10' && $invalid['actual_units'] === 100 && !isset($invalid['titles']),
+                '未生成可用标题时仍结算确认用量，响应带稳定错误原因');
+        }
+        check($httpCalls[7][2]['messages'][1]['content'] === '选题方向：原选题'
+            && $send($invalidInput, $token, path: $titlesPath)['data'] === $invalidTitles && count($httpCalls) === 9,
+            '未填写提示时只传选题，失败结果重放不再次调用');
+        $titlesPending = $send(array_replace($invalidInput, ['request_id' => 'titles-pending']), $token, path: $titlesPath)['data'];
+        check($titlesPending['status'] === 'needs_review' && $titlesPending['reason'] === 'usage_unconfirmed'
+            && !isset($titlesPending['titles']) && $titlesPending['model_hub_request_id'] === 'req_titles_unconfirmed',
+            '标题生成缺少可信用量时保留原预占供核对');
+
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
         check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),
