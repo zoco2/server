@@ -6,7 +6,7 @@ namespace {
     require dirname(__DIR__) . '/vendor/autoload.php';
 
     function request(): object { return $GLOBALS['modelHubRequest']; }
-    function env($key, $default = null) { return $default; }
+    function env($key, $default = null) { return $GLOBALS['modelHubEnv'][$key] ?? $default; }
     function generate_sn(...$unused): string { return bin2hex(random_bytes(10)); }
 }
 
@@ -15,12 +15,24 @@ namespace app\common\service\point_alert {
     final class AlertService { public static function touch(int $tenant, int $user = 0): void {} }
 }
 
+namespace WpOrg\Requests {
+    // 保留真实的客户端与 Runtime，仅替换发往 Model Hub 的 HTTP 请求。
+    final class Requests
+    {
+        public static function post(string $url, array $headers, string $body, array $options): Response
+        {
+            return ($GLOBALS['modelHubPost'])($url, $headers, $body, $options);
+        }
+    }
+}
+
 namespace {
     use app\common\enum\AdminTerminalEnum;
     use app\common\model\ai\ModelHubCall;
     use app\common\service\model_hub\ModelHubRuntimeService;
     use think\Container;
     use think\DbManager;
+    use WpOrg\Requests\Response;
 
     function check(bool $passed, string $message): void
     {
@@ -59,15 +71,15 @@ namespace {
         reason TEXT NOT NULL DEFAULT '', result TEXT, create_time INTEGER, update_time INTEGER)");
     $db->name('tenant')->insert(['id' => 1, 'sn' => 'test', 'tactics' => 0, 'point_balance' => 40]);
     $db->name('user')->insert(['id' => 1, 'tenant_id' => 1, 'user_money' => 35]);
-    $db->name('tenant')->insert(['id' => 2, 'sn' => 'other', 'tactics' => 0, 'point_balance' => 20]);
-    $db->name('user')->insert(['id' => 2, 'tenant_id' => 2, 'user_money' => 20]);
+    $db->name('tenant')->insert(['id' => 2, 'sn' => 'other', 'tactics' => 0, 'point_balance' => 50]);
+    $db->name('user')->insert(['id' => 2, 'tenant_id' => 2, 'user_money' => 50]);
     $balance = static fn(): array => [
         (float)$db->name('tenant')->where('id', 1)->value('point_balance'),
         (float)$db->name('user')->where('id', 1)->value('user_money'),
     ];
 
     $input = [
-        'capability' => 'chat', 'model' => 'model-hub-demo', 'estimated_units' => 10,
+        'capability' => 'chat', 'model' => 'qwen3.8-flash', 'estimated_units' => 10_000,
         'parameters' => ['prompt' => 'hello'],
     ];
     $dispatches = 0;
@@ -82,9 +94,9 @@ namespace {
         $dispatches++;
         $duringDispatch = [$capability, $model, $parameters, $balance(),
             ModelHubRuntimeService::run('chat-1', $input, $unexpected)->status];
-        return ['status' => 'success', 'usage_units' => 3, 'result' => ['reply' => 'hello']];
+        return ['status' => 'success', 'usage_units' => 3_000, 'result' => ['reply' => 'hello']];
     });
-    check($duringDispatch === ['chat', 'model-hub-demo', $input['parameters'], [30.0, 25.0], 'running'],
+    check($duringDispatch === ['chat', 'qwen3.8-flash', $input['parameters'], [30.0, 25.0], 'running'],
         '执行前两方已预占 10 点，重复请求读取同一笔执行中的调用');
     check($call['status'] === 'settled' && (float)$call['charged_points'] === 3.0 && $balance() === [37.0, 32.0],
         '实际扣 3 点，两方各返还 7 点');
@@ -100,19 +112,19 @@ namespace {
 
     $failed = ModelHubRuntimeService::run('chat-2', $input, static fn(): array => ['status' => 'failed']);
     check($failed['status'] === 'refunded' && $balance() === [37.0, 32.0], '明确失败返还全部预占');
-    $extra = ModelHubRuntimeService::run('chat-3', $input, static fn(): array => ['status' => 'success', 'usage_units' => 12]);
+    $extra = ModelHubRuntimeService::run('chat-3', $input, static fn(): array => ['status' => 'success', 'usage_units' => 12_000]);
     check($extra['status'] === 'settled' && (float)$extra['charged_points'] === 12.0 && $balance() === [25.0, 20.0],
         '实际 12 点时只补扣 2 点');
 
     try {
-        ModelHubRuntimeService::run('chat-4', array_replace($input, ['estimated_units' => 21]), $unexpected);
+        ModelHubRuntimeService::run('chat-4', array_replace($input, ['estimated_units' => 21_000]), $unexpected);
         throw new LogicException('余额不足应被拒绝');
     } catch (RuntimeException) {
         check($balance() === [25.0, 20.0] && $dispatches === 1 && $db->name('model_hub_call')->count() === 3,
             '用户余额不足时租户预占和建单一并回滚');
     }
-    $pending = ModelHubRuntimeService::run('chat-5', $input, static fn(): array => ['status' => 'success', 'usage_units' => 21]);
-    check($pending['status'] === 'needs_review' && (int)$pending['actual_units'] === 21 && $balance() === [15.0, 10.0],
+    $pending = ModelHubRuntimeService::run('chat-5', $input, static fn(): array => ['status' => 'success', 'usage_units' => 21_000]);
+    check($pending['status'] === 'needs_review' && (int)$pending['actual_units'] === 21_000 && $balance() === [15.0, 10.0],
         '补扣失败保留用量和原预占');
     $unknown = ModelHubRuntimeService::run('chat-6', $input, static function (): never {
         throw new RuntimeException('simulated timeout');
@@ -132,7 +144,7 @@ namespace {
     check(ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(), '父类作用域隔离其他租户的调用单');
     check($other['status'] === 'needs_review' && $other['reason'] === 'usage_unconfirmed' &&
         $other['result'] === ['reply' => 'usage is missing'] &&
-        (float)$db->name('user')->where('id', 2)->value('user_money') === 10.0,
+        (float)$db->name('user')->where('id', 2)->value('user_money') === 40.0,
         '缺少实际用量时保留返回内容和预占');
 
     echo "PASS: Model Hub Runtime 预占、执行、结算和退款\n";
@@ -175,6 +187,32 @@ namespace {
         return json_decode($response->getContent(), true, 512, JSON_THROW_ON_ERROR);
     };
 
+    $completion = [
+        'id' => 'chat-fixture',
+        'choices' => [['message' => ['content' => '千问对话回执']]],
+        'usage' => ['prompt_tokens' => 60, 'completion_tokens' => 40, 'total_tokens' => 100],
+    ];
+    $replies = [
+        [200, 'req_success', 'upstream', $completion],
+        [402, 'req_balance', '', ['error' => ['code' => 'insufficient_balance']]],
+        [200, 'req_estimate', '', $completion],
+        [502, 'req_unknown', '', ['error' => ['code' => 'upstream_error']]],
+    ];
+    $httpCalls = [];
+    $GLOBALS['modelHubPost'] = static function (string $url, array $headers, string $body, array $options) use (&$replies, &$httpCalls): Response {
+        $httpCalls[] = [$url, array_change_key_case($headers), json_decode($body, true, 512, JSON_THROW_ON_ERROR), $options];
+        [$status, $id, $source, $body] = array_shift($replies);
+        $response = new Response();
+        $response->status_code = $status;
+        $response->success = $status === 200;
+        $response->headers['x-request-id'] = $id;
+        if ($source !== '') {
+            $response->headers['x-model-hub-usage-source'] = $source;
+        }
+        $response->body = json_encode($body, JSON_THROW_ON_ERROR);
+        return $response;
+    };
+
     try {
         $body = ['request_id' => 'frontend-1', 'prompt' => '你好'];
         check($send($body)['code'] === 0, '约定路由需要现有登录令牌');
@@ -182,18 +220,39 @@ namespace {
             '登录令牌不能跨租户使用');
         check($send($body, $token, 'GET')['msg'] === '仅支持 POST 请求', '约定路由下 GET 不提交调用');
         check($send(['request_id' => [], 'prompt' => '你好'], $token)['code'] === 0, '无效请求号被拒绝');
+        check($send($body, $token)['msg'] === '请在 Server 配置 Model Hub 的 API Key', '缺少 Key 时在预占前拒绝');
         check($db->name('model_hub_call')->count() === 6, '拒绝的测试请求不创建调用单');
+        $GLOBALS['modelHubEnv']['model_hub.api_key'] = 'fixture-hub-key';
 
         $response = $send($body, $token);
         $data = $response['data'];
-        check($response['code'] === 1 && $data['mock'] === true && $data['status'] === 'settled'
-            && $data['reply'] === '模拟回复：你好' && $data['reserved_points'] === '10.00'
-            && $data['charged_points'] === '3.00' && $data['actual_units'] === 3,
-            '约定路由返回模拟回复和已结算的算力');
+        check($response['code'] === 1 && $data['mock'] === false && $data['status'] === 'settled'
+            && $data['reply'] === '千问对话回执' && $data['reserved_points'] === '10.00'
+            && $data['charged_points'] === '0.10' && $data['actual_units'] === 100
+            && $data['model_hub_request_id'] === 'req_success', '按可信回执的 100 个 Token 结算并返回上游请求号');
+        [$url, $headers, $payload, $options] = $httpCalls[0];
+        check($url === 'http://127.0.0.1:8080/v1/chat/completions' && $headers['authorization'] === 'Bearer fixture-hub-key'
+            && $headers['x-model-hub-provider'] === 'bailian' && $payload['model'] === 'qwen3.8-flash'
+            && $payload['messages'] === [['role' => 'user', 'content' => '你好']]
+            && $payload['stream'] === false && $payload['max_tokens'] === 128
+            && $options['follow_redirects'] === false, '使用 Server 侧 Key 调用指定模型的非流式接口');
         check($send($body, $token)['data']['call_id'] === $data['call_id'], '原请求重放返回同一调用单');
         check($send(array_replace($body, ['prompt' => '换一个问题']), $token)['code'] === 0, '同请求号异参失败');
-        check((float)$db->name('user')->where('id', 2)->value('user_money') === 7.0,
-            '前端重试后仍只扣 3 点');
+        check(count($httpCalls) === 1 && (float)$db->name('user')->where('id', 2)->value('user_money') === 39.90,
+            '前端重试未重复调用 Model Hub 或扣费');
+
+        $rejected = $send(array_replace($body, ['request_id' => 'frontend-2']), $token)['data'];
+        check($rejected['status'] === 'refunded' && $rejected['reason'] === 'insufficient_balance'
+            && (float)$db->name('user')->where('id', 2)->value('user_money') === 39.90, 'Model Hub 明确拒绝时释放预占');
+        $unverified = $send(array_replace($body, ['request_id' => 'frontend-3']), $token)['data'];
+        check($unverified['status'] === 'needs_review' && $unverified['reason'] === 'usage_unconfirmed'
+            && $unverified['reply'] === '千问对话回执' && $unverified['charged_points'] === '0.00',
+            '缺少上游实报标记时保留回复，账单待核对');
+        $uncertain = $send(array_replace($body, ['request_id' => 'frontend-4']), $token)['data'];
+        check($uncertain['status'] === 'needs_review' && $uncertain['reason'] === 'upstream_unknown'
+            && $uncertain['model_hub_request_id'] === 'req_unknown'
+            && (float)$db->name('user')->where('id', 2)->value('user_money') === 19.90,
+            '无法确认是否执行时保留请求号与两笔待核对预占');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
@@ -208,5 +267,5 @@ namespace {
             rmdir($cachePath);
         }
     }
-    echo "PASS: Model Hub v1 路由、登录、租户隔离和模拟结算\n";
+    echo "PASS: Model Hub v1 路由、对话请求、实报用量结算和失败处理\n";
 }

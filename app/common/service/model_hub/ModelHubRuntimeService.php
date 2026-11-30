@@ -14,8 +14,8 @@ use think\facade\Db;
 
 final class ModelHubRuntimeService
 {
-    // 测试单价同时用于租户成本和用户售价，单位为服务端算力点。
-    private const TEST_PRICES = ['chat' => ['model-hub-demo' => 1.0]];
+    // 对话试点按每千 Token 1 点计价，租户成本和用户售价暂用同一测试价。
+    private const TEST_PRICES = ['chat' => ['qwen3.8-flash' => 0.001]];
 
     /**
      * 调用方从已认证的业务请求传入请求号。
@@ -24,7 +24,7 @@ final class ModelHubRuntimeService
      * Runtime 按 capability 和 model 查价，再把能力、模型和请求参数交给执行器。
      *
      * @param array{capability: string, model: string, estimated_units: int, parameters: array} $request
-     * @param callable(string, string, array): array{status: 'success'|'failed', usage_units?: int, result?: array} $execute
+     * @param callable(string, string, array): array{status: 'success'|'failed'|'unknown', usage_units?: int, result?: array} $execute
      *        执行器在明确失败时返回 failed。超时等无法确认受理的情况抛异常。
      */
     public static function run(string $requestKey, array $request, callable $execute): ModelHubCall
@@ -47,7 +47,7 @@ final class ModelHubRuntimeService
         $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
         $requestHash = hash('sha256', json_encode([$capability, $model, $estimatedUnits, $parameters], JSON_THROW_ON_ERROR));
         $pointSource = 'MH-' . substr($callKey, 0, 48);
-        $reservedPoints = $estimatedUnits * $unitPrice;
+        $reservedPoints = round($estimatedUnits * $unitPrice, 2);
 
         // 调用单和预占一起提交，事务成功后才允许执行模型。
         try {
@@ -99,6 +99,10 @@ final class ModelHubRuntimeService
         $status = $receipt['status'] ?? '';
         $units = $receipt['usage_units'] ?? null;
         $call->result = $receipt['result'] ?? [];
+        if ($status === 'unknown') {
+            // 网关返回了请求号，但无法确认是否已执行，保留回执和原预占。
+            return self::review($call, 'upstream_unknown');
+        }
         // 成功回执要有非负整数用量，明确的 0 也有效。缺失或无效用量留待核对。
         if ($status !== 'failed' && ($status !== 'success' || !is_int($units) || $units < 0)) {
             return self::review($call, 'usage_unconfirmed');
@@ -107,7 +111,7 @@ final class ModelHubRuntimeService
         // 明确失败的费用记为 0。成功时用实际用量乘以建单时保存的单价。
         $failed = $status === 'failed';
         $actualUnits = $failed ? 0 : $units;
-        $actualPoints = $actualUnits * (float)$call['unit_price'];
+        $actualPoints = round($actualUnits * (float)$call['unit_price'], 2);
         // 用量和结果先入库。后续账务回滚时，这份回执仍可用于核对。
         $call->save(['status' => 'settling', 'actual_units' => $actualUnits]);
 
