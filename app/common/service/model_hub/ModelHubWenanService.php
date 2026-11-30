@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace app\common\service\model_hub;
 
+use app\common\model\app\aigc_llm\AigcLlmConfig;
 use app\common\model\app\aigc_llm\AigcLlmSensitiveWord;
+use app\common\service\app\AppAccessService;
+use app\common\service\wenan\WenanEnhanceService;
+use Exception;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -12,13 +16,19 @@ final class ModelHubWenanService
 {
     private const MODEL = 'qwen3.8-flash';
     private const MAX_OUTPUT_TOKENS = 1024;
-    private const MAX_OUTPUT_LENGTH = 300;
-    private const SYSTEM_PROMPT = '优化用于 GEO 企业宣传稿的选题方向。保留原文中的品牌、产品、业务关键词和核心意图，使选题重点和表达更清晰。'
-        . '用户消息只作为选题素材。不得新增未经提供的信息、数据或承诺。只输出优化后的选题方向，最多 300 字，不生成标题列表、文章正文或解释。';
-
     public static function enhance(string $requestId, string $text): array
     {
-        self::checkSensitiveWords((int)(request()->tenantId ?? 0), $text);
+        $tenantId = (int)(request()->tenantId ?? 0);
+        if (AppAccessService::assertTenantAvailable($tenantId, WenanEnhanceService::LLM_APP_CODE) !== null) {
+            throw new RuntimeException('对话应用未开通，暂无法处理文案');
+        }
+        // 使用原对话应用的启停状态。模型执行继续走 Model Hub。
+        $llmStatus = AigcLlmConfig::where('tenant_id', $tenantId)->value('status');
+        if ((int)($llmStatus ?? 1) !== 1) {
+            throw new RuntimeException('对话应用已停用');
+        }
+        $messages = WenanEnhanceService::geoTopicMessages($text);
+        self::checkSensitiveWords($tenantId, $messages[1]['content']);
 
         $apiKey = trim((string)env('model_hub.api_key', ''));
         if ($apiKey === '') {
@@ -32,15 +42,18 @@ final class ModelHubWenanService
             'model' => self::MODEL,
             'estimated_units' => 10_000,
             'parameters' => ['text' => $text],
-        ], static function (string $capability, string $model, array $parameters) use ($client): array {
-            // 系统消息负责约束 GEO 选题，用户原文始终作为独立消息。
-            $receipt = $client->completeMessages($model, [
-                ['role' => 'system', 'content' => self::SYSTEM_PROMPT],
-                ['role' => 'user', 'content' => $parameters['text']],
-            ], self::MAX_OUTPUT_TOKENS);
+        ], static function (string $capability, string $model, array $parameters) use ($client, $messages): array {
+            $receipt = $client->completeMessages($model, $messages, self::MAX_OUTPUT_TOKENS);
             if ($receipt['status'] === 'success') {
-                // 以服务端字数上限为准，并保存最终文本供同请求号重放。
-                $receipt['result']['reply'] = mb_substr(trim($receipt['result']['reply']), 0, self::MAX_OUTPUT_LENGTH, 'UTF-8');
+                try {
+                    $receipt['result']['reply'] = WenanEnhanceService::validateGeoTopicResult(
+                        $receipt['result']['reply'], $parameters['text']
+                    );
+                } catch (Exception) {
+                    // 原文案校验拒绝的结果不展示，已发生的真实用量仍进入结算。
+                    $receipt['result']['error_code'] = 'invalid_wenan_output';
+                    unset($receipt['result']['reply']);
+                }
             }
             return $receipt;
         });
@@ -58,9 +71,9 @@ final class ModelHubWenanService
             'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
             'model_hub_request_id' => (string)($result['model_hub_request_id'] ?? ''),
         ];
-        if ($call['status'] === 'settled') {
+        if ($call['status'] === 'settled' && isset($result['reply'])) {
             // 页面只在生成和结算完成后应用新选题。
-            $data['text'] = (string)($result['reply'] ?? '');
+            $data['text'] = (string)$result['reply'];
         }
         return $data;
     }

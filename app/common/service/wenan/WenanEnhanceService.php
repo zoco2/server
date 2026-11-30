@@ -18,6 +18,8 @@ class WenanEnhanceService
 
     public const SOURCE_APP_CODE = 'wenan_enhance';
 
+    private const GEO_TOPIC_MAX_LENGTH = 300;
+
     /** @var array<string, string> */
     private const MODES = [
         'beautify' => '美化',
@@ -111,6 +113,23 @@ class WenanEnhanceService
     {
         $params['mode'] = 'write';
         return self::rewrite($tenantId, $userId, $params);
+    }
+
+    /** @return list<array{role:string,content:string}> */
+    public static function geoTopicMessages(string $text): array
+    {
+        // 使用原 PC GEO 选题强化传入的场景、字数和补充要求。
+        $scene = self::SCENES['general'];
+        $hint = '优化用于 GEO 企业宣传稿的选题方向。保留原文中的品牌、产品、业务关键词和核心意图，使选题重点与表达更清晰。不要编造事实、数据或承诺，不要新增未经提供的品牌信息。只输出优化后的选题方向，不生成标题列表或正文，不加解释，最多 300 字。';
+        return [
+            ['role' => 'system', 'content' => self::systemPrompt('enhance', 'general', $scene, self::GEO_TOPIC_MAX_LENGTH, '')],
+            ['role' => 'user', 'content' => self::userContent('enhance', 'general', $scene['label'], $text, $hint, '', self::GEO_TOPIC_MAX_LENGTH)],
+        ];
+    }
+
+    public static function validateGeoTopicResult(string $result, string $source): string
+    {
+        return self::validateResult($result, self::GEO_TOPIC_MAX_LENGTH, 'enhance', $source, 'general');
     }
 
     /**

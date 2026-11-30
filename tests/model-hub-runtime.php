@@ -15,6 +15,19 @@ namespace app\common\service\point_alert {
     final class AlertService { public static function touch(int $tenant, int $user = 0): void {} }
 }
 
+namespace app\common\service\app {
+    // 测试应用门禁的位置，开通状态由夹具提供。
+    final class AppAccessService
+    {
+        public static function assertTenantAvailable(int $tenantId, string $appCode): ?\think\Response
+        {
+            return ($GLOBALS['modelHubLlmUnavailable'] ?? false) && $tenantId === 2 && $appCode === 'aigc_llm'
+                ? \json([])
+                : null;
+        }
+    }
+}
+
 namespace WpOrg\Requests {
     // 保留真实的客户端与 Runtime，仅替换发往 Model Hub 的 HTTP 请求。
     final class Requests
@@ -59,6 +72,7 @@ namespace {
     $db->execute('CREATE TABLE la_user (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_money REAL, delete_time INTEGER, create_time INTEGER, update_time INTEGER)');
     $db->execute('CREATE TABLE la_tenant_config (id INTEGER PRIMARY KEY, tenant_id INTEGER, type TEXT, name TEXT, value TEXT)');
     $db->execute('CREATE TABLE la_tenant_point_bucket (id INTEGER PRIMARY KEY, tenant_id INTEGER, status INTEGER, expire_time INTEGER, remaining_points REAL)');
+    $db->execute('CREATE TABLE la_aigc_llm_config (id INTEGER PRIMARY KEY, tenant_id INTEGER, status INTEGER)');
     $db->execute('CREATE TABLE la_aigc_llm_sensitive_word (id INTEGER PRIMARY KEY, tenant_id INTEGER, status INTEGER, word TEXT)');
     $db->execute('CREATE TABLE la_tenant_point_log (id INTEGER PRIMARY KEY, tenant_id INTEGER, sn TEXT, change_type TEXT, action INTEGER,
         change_amount REAL, left_amount REAL, source_sn TEXT, remark TEXT, extra TEXT, create_time INTEGER, update_time INTEGER)');
@@ -257,9 +271,9 @@ namespace {
             '无法确认是否执行时保留请求号与两笔待核对预占');
 
         $wenanPath = 'v1.wenan/enhance';
-        $topic = ['request_id' => 'frontend-1', 'text' => '  原选题  '];
+        $topic = ['request_id' => 'frontend-1', 'text' => '  测试  '];
         $db->name('aigc_llm_sensitive_word')->insertAll([
-            ['tenant_id' => 1, 'status' => 1, 'word' => '原选题'],
+            ['tenant_id' => 1, 'status' => 1, 'word' => '测试'],
             ['tenant_id' => 2, 'status' => 1, 'word' => '测试禁用词'],
         ]);
         check($send($topic, path: $wenanPath)['code'] === 0, '文案接口使用相同登录校验');
@@ -267,27 +281,69 @@ namespace {
             '文案接口拒绝超长原文');
         check($send(array_replace($topic, ['text' => '测试禁用词']), $token, path: $wenanPath)['msg'] === '选题包含敏感词',
             '文案接口在调用前检查当前租户敏感词');
-        check(count($httpCalls) === 4, '被拒绝的文案请求不派发');
+        $wordId = $db->name('aigc_llm_sensitive_word')->insertGetId(['tenant_id' => 2, 'status' => 1, 'word' => '补充：']);
+        check($send($topic, $token, path: $wenanPath)['msg'] === '选题包含敏感词', '旧版在组装后的消息上检查敏感词');
+        $db->name('aigc_llm_sensitive_word')->where('id', $wordId)->delete();
+        $GLOBALS['modelHubLlmUnavailable'] = true;
+        check($send($topic, $token, path: $wenanPath)['msg'] === '对话应用未开通，暂无法处理文案', '沿用旧版应用开通判断');
+        unset($GLOBALS['modelHubLlmUnavailable']);
+        $db->name('aigc_llm_config')->insert(['tenant_id' => 2, 'status' => 0]);
+        check($send($topic, $token, path: $wenanPath)['msg'] === '对话应用已停用', '沿用旧版对话应用启停状态');
+        $db->name('aigc_llm_config')->where('tenant_id', 2)->update(['status' => 1]);
+        check(count($httpCalls) === 4 && (float)$db->name('user')->where('id', 2)->value('user_money') === 19.90,
+            '未通过原业务校验的请求不派发、不预占');
 
+        $legacySystem = <<<'PROMPT'
+你只做「通用文案」的文案改写/生成。
+目标：强化记忆点和行动感，不夸张承诺。
+要求：表达清楚、语气专业，可直接用于业务场景。
+字数：最多 300 字（含标点）。
+语气专业克制。
+不要把任务说明写进结果。
+输出铁律：
+- 只输出最终文案本身，一个字符都不能多。
+- 禁止输出思考过程、分析、自我解释、任务复述、Markdown、标题、引号包裹、前后缀。
+- 禁止出现「用户」「我需要」「首先」「原文」「任务」等元叙述。
+- 保留品牌名、产品名、数据；不虚构事实。
+- 输出语言与原文一致。
+PROMPT;
+        $legacyUser = implode("\n", [
+            '补充：优化用于 GEO 企业宣传稿的选题方向。保留原文中的品牌、产品、业务关键词和核心意图，使选题重点与表达更清晰。不要编造事实、数据或承诺，不要新增未经提供的品牌信息。只输出优化后的选题方向，不生成标题列表或正文，不加解释，最多 300 字。',
+            '场景：通用文案（最多300字）',
+            '原文：测试',
+            '请强化后只返回文案正文。',
+        ]);
         $wenanCompletion = $completion;
-        $wenanCompletion['choices'][0]['message']['content'] = str_repeat('文', 301);
+        $wenanCompletion['choices'][0]['message']['content'] = "```text\n<think></think>" . str_repeat('文', 301) . "\n```";
+        $invalidWenanCompletion = $completion;
+        $invalidWenanCompletion['choices'][0]['message']['content'] = '用户让我完成任务，首先我需要思考。';
         $replies[] = [200, 'req_wenan', 'upstream', $wenanCompletion];
+        $replies[] = [200, 'req_wenan_invalid', 'upstream', $invalidWenanCompletion];
         $replies[] = [200, 'req_wenan_unconfirmed', '', $wenanCompletion];
         $wenan = $send($topic, $token, path: $wenanPath)['data'];
         check($wenan['status'] === 'settled' && $wenan['call_id'] !== $data['call_id']
             && $wenan['request_id'] === 'frontend-1' && $wenan['model_hub_request_id'] === 'req_wenan'
             && $wenan['text'] === str_repeat('文', 300)
             && $wenan['reserved_points'] === '10.00' && $wenan['charged_points'] === '0.10'
-            && $wenan['actual_units'] === 100, '文案发布校验后的文本和实际结算，并独立于对话测试入口记账');
+            && $wenan['actual_units'] === 100, '保留旧版短输入和结果校验，按真实用量独立结算');
         [, $wenanHeaders, $wenanPayload] = $httpCalls[4];
         check($wenanHeaders['x-model-hub-provider'] === 'bailian' && $wenanPayload['model'] === 'qwen3.8-flash'
             && $wenanPayload['stream'] === false && $wenanPayload['max_tokens'] === 1024
-            && $wenanPayload['messages'][0]['role'] === 'system'
-            && str_contains($wenanPayload['messages'][0]['content'], 'GEO')
-            && $wenanPayload['messages'][1] === ['role' => 'user', 'content' => '原选题'],
-            '文案发送固定模型、输出上限和有序的系统及用户消息');
+            && $wenanPayload['messages'] === [
+                ['role' => 'system', 'content' => $legacySystem],
+                ['role' => 'user', 'content' => $legacyUser],
+            ],
+            'Model Hub 收到与旧版逐字一致的系统和用户消息');
         check($send($topic, $token, path: $wenanPath)['data'] === $wenan && count($httpCalls) === 5,
             '同请求号重放返回原文案与账单');
+        $invalidTopic = array_replace($topic, ['request_id' => 'wenan-invalid']);
+        $invalidWenan = $send($invalidTopic, $token, path: $wenanPath)['data'];
+        check($invalidWenan['status'] === 'settled' && $invalidWenan['reason'] === 'invalid_wenan_output'
+            && $invalidWenan['actual_units'] === 100 && $invalidWenan['charged_points'] === '0.10'
+            && $invalidWenan['model_hub_request_id'] === 'req_wenan_invalid' && !isset($invalidWenan['text']),
+            '旧版校验拒绝的模型回复不替换原文，已经发生的真实用量结算一次');
+        check($send($invalidTopic, $token, path: $wenanPath)['data'] === $invalidWenan && count($httpCalls) === 6,
+            '无效回复重放复用已结算调用');
         $wenanPending = $send(array_replace($topic, ['request_id' => 'wenan-2']), $token, path: $wenanPath)['data'];
         check($wenanPending['status'] === 'needs_review' && $wenanPending['reason'] === 'usage_unconfirmed'
             && !isset($wenanPending['text']) && $wenanPending['model_hub_request_id'] === 'req_wenan_unconfirmed',
