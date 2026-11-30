@@ -41,8 +41,12 @@ final class ModelHubChatClient
      * @param list<array{role: string, content: string}> $messages
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */
-    public function completeMessages(string $model, array $messages, int $maxOutputTokens): array
-    {
+    public function completeMessages(
+        string $model,
+        array $messages,
+        int $maxOutputTokens,
+        bool $allowEmptyReply = false
+    ): array {
         $response = Requests::post($this->endpoint, [
             'Authorization' => 'Bearer ' . $this->apiKey,
             'Content-Type' => 'application/json',
@@ -76,12 +80,15 @@ final class ModelHubChatClient
             return ['status' => $failed ? 'failed' : 'unknown', 'result' => $result];
         }
 
-        $reply = $body['choices'][0]['message']['content'] ?? null;
-        if ($response->status_code !== 200 || !is_string($reply) || trim($reply) === '') {
+        $message = $body['choices'][0]['message'] ?? null;
+        $reply = $message['content'] ?? null;
+        $hasReply = is_string($reply) && trim($reply) !== '';
+        // 标题拓展需要区分未收到有效回执和收到回执却没有可用标题。
+        if ($response->status_code !== 200 || (!$hasReply && !($allowEmptyReply && is_array($message)))) {
             return ['status' => 'unknown', 'result' => $result];
         }
 
-        $result['reply'] = $reply;
+        $result['reply'] = $hasReply ? $reply : '';
         if (is_string($body['id'] ?? null)) {
             $result['completion_id'] = $body['id'];
         }

@@ -14,6 +14,24 @@ final class WenanController extends BaseApiController
 {
     public function enhance(): Json
     {
+        return $this->runWenan(ModelHubWenanService::enhance(...));
+    }
+
+    public function expandTitles(): Json
+    {
+        return $this->runWenan(function (string $requestId, string $text): array {
+            $hint = $this->request->post('hint', '');
+            if (!is_string($hint)) {
+                throw new InvalidArgumentException('hint 必须是文本');
+            }
+
+            return ModelHubWenanService::expandTitles($requestId, $text, mb_substr(trim($hint), 0, 500, 'UTF-8'));
+        });
+    }
+
+    /** @param callable(string, string): array $operation */
+    private function runWenan(callable $operation): Json
+    {
         if (!$this->request->isPost()) {
             return $this->fail('仅支持 POST 请求');
         }
@@ -35,7 +53,7 @@ final class WenanController extends BaseApiController
         }
 
         try {
-            return $this->data(ModelHubWenanService::enhance($requestId, $text));
+            return $this->data($operation($requestId, $text));
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }
