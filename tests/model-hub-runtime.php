@@ -38,6 +38,9 @@ namespace WpOrg\Requests {
             if ($url === 'https://hub.test/v1/images/tasks') {
                 return ($GLOBALS['modelHubImageLookup'])($headers, $options);
             }
+            if ($url === 'https://hub.test/v1/billing/catalog') {
+                return ($GLOBALS['modelHubImageCatalog'])($headers, $options);
+            }
             return ($GLOBALS['modelHubGet'])($url, $headers, $options);
         }
     }
@@ -463,6 +466,46 @@ PROMPT;
 
         // 此处网关报价和最终账单都为 10 点。后面另测实际差价。
         $GLOBALS['modelHubEnv']['model_hub.base_url'] = 'https://hub.test/';
+        $imageCatalogPath = 'v1.model_hub/imageTestModels';
+        $selectedModel = 'doubao-seedream-5-0-flash-260915';
+        $selectedImage = $imageInput + ['provider' => 'ark', 'model' => $selectedModel, 'size' => '1.5K'];
+        $imageOffer = static fn(string $id, string $name, array $metadata = []): array =>
+            ['id' => $id, 'name' => $name, 'capabilities' => ['image'], 'model_metadata' => ['image' => $metadata]];
+        $imageSKU = static fn(string $model, string $variant = '', bool $enabled = true): array =>
+            ['model' => $model, 'capability' => 'image', 'variant' => $variant, 'enabled' => $enabled];
+        $imageCatalog = [
+            'models' => [
+                ['id' => $selectedModel, 'providers' => [$imageOffer('ark', '火山方舟')]],
+                ['id' => 'qwen-image-3.0-pro', 'providers' => [$imageOffer('bailian', '阿里云百炼', [
+                    'limits' => ['sizes' => ['2048x2048', '1536x1536', '0x720']],
+                ])]],
+                ['id' => 'unknown-image', 'providers' => [$imageOffer('ark', '火山方舟')]],
+                ['id' => 'unpriced-image', 'providers' => [$imageOffer('ark', '火山方舟', ['limits' => ['sizes' => ['1024x1024']]])]],
+            ],
+            'skus' => [$imageSKU($selectedModel), $imageSKU('qwen-image-3.0-pro', '1536x1536'),
+                $imageSKU('qwen-image-3.0-pro', '2048x2048', false), $imageSKU('unknown-image')],
+        ];
+        $imageCatalogGets = 0;
+        $GLOBALS['modelHubImageCatalog'] = static function (array $headers, array $options) use (&$imageCatalog, &$imageCatalogGets, $jsonResponse): Response {
+            $imageCatalogGets++;
+            check($headers['Authorization'] === 'Bearer fixture-hub-key' && !$options['follow_redirects'], '生图目录使用服务端网关密钥');
+            return $jsonResponse(200, $imageCatalog);
+        };
+        check($send([], method: 'GET', path: $imageCatalogPath)['code'] === 0
+            && $send([], $token, path: $imageCatalogPath)['msg'] === '仅支持 GET 请求' && $imageCatalogGets === 0,
+            '生图目录要求登录并且只支持 GET');
+        check($send([], $token, 'GET', path: $imageCatalogPath)['data']['models'] === [
+            ['provider' => 'ark', 'provider_name' => '火山方舟', 'model' => $selectedModel, 'sizes' => ['1K', '1.5K', '2K']],
+            ['provider' => 'bailian', 'provider_name' => '阿里云百炼', 'model' => 'qwen-image-3.0-pro', 'sizes' => ['1536x1536']],
+        ], '按供应商提供网关分辨率和已启用的 SKU，仅给已知旧模型补预设');
+        $imageRows = $db->name('model_hub_call')->count();
+        foreach ([['provider' => null], ['size' => ['1K']], ['size' => '0x720'], ['model' => 'unknown-image'], ['size' => '4K'],
+            ['provider' => 'bailian'], ['provider' => 'bailian', 'model' => 'qwen-image-3.0-pro', 'size' => '2048x2048']] as $invalidSpec) {
+            $badImage = array_filter(array_replace($selectedImage, $invalidSpec), static fn($value) => $value !== null);
+            check($send($badImage, $token, path: $imagePath)['code'] === 0, '无效或未定价的生图规格被拒绝');
+        }
+        check(count($quoteCalls) === 0 && count($httpCalls) === $imageCallOffset && $db->name('model_hub_call')->count() === $imageRows,
+            '无效规格在报价、预占和供应商派单前返回');
         $db->name('tenant')->where('id', 2)->update(['point_balance' => 70]);
         $db->name('user')->where('id', 2)->update(['user_money' => 70]);
         $imageBalance = static fn(): array => [
@@ -497,9 +540,10 @@ PROMPT;
         $replies[] = [502, 'req_image_archive', '', ['error' => ['code' => 'object_storage_error']]];
         $replies[] = $imageTaskReply('req_image_invalid', [['url' => 'javascript:alert(1)']]);
 
-        $queued = $send($imageInput, $token, path: $imagePath)['data'];
+        $queued = $send($selectedImage, $token, path: $imagePath)['data'];
         check($queued['status'] === 'reserved' && $queued['image_status'] === 'queued'
-            && $queued['gateway_image_task_id'] === 'imgt_image' && $imageTaskGets === []
+            && $queued['gateway_image_task_id'] === 'imgt_image' && $queued['provider'] === 'ark' && $queued['size'] === '1.5K'
+            && $queued['model'] === $selectedModel && $imageTaskGets === []
             && $send([], $sameTenantOtherToken, 'GET', path: $imageStatusPath)['data'] === [],
             '提交即返回网关任务号，其他登录用户无法恢复此任务');
         $imageTasks['imgt_image'] = $imageTaskReply('req_image', [], 'in_progress')[3];
@@ -509,31 +553,41 @@ PROMPT;
         $image = $send([], $token, 'GET', path: $imageStatusPath)['data'];
         check($image['status'] === 'settled' && $image['reason'] === '' && $image['call_id'] !== $data['call_id']
             && $image['request_id'] === 'frontend-1' && $image['model_hub_request_id'] === 'req_image'
+            && $image['provider'] === 'ark' && $image['model'] === $selectedModel && $image['size'] === '1.5K'
             && $image['estimated_units'] === 1 && $image['actual_units'] === 1 && $image['reserved_points'] === '10.00'
             && $image['charged_points'] === '10.00' && $image['images'] === [['url' => $imageURL, 'id' => 'img_fixture']]
             && $imageBalance() === [60.0, 60.0] && !str_contains(json_encode($image), 'fixture-hub-key'),
             '接口返回可预览图片，按实际一张结算，密钥只留在 Server');
         [$imageEndpoint, $imageHeaders, $imagePayload, $imageOptions] = $httpCalls[$imageCallOffset];
         [$quoteHeaders, $quoteSpec, $quoteOptions] = $quoteCalls[0];
-        check($quoteSpec === ['capability' => 'image', 'model' => 'qwen-image-3.0-pro', 'n' => 1]
-            && $quoteHeaders['authorization'] === 'Bearer fixture-hub-key' && $quoteHeaders['x-model-hub-provider'] === 'bailian'
+        check($quoteSpec === ['capability' => 'image', 'model' => $selectedModel, 'n' => 1, 'size' => '1.5K']
+            && $quoteHeaders['authorization'] === 'Bearer fixture-hub-key' && $quoteHeaders['x-model-hub-provider'] === 'ark'
             && $quoteOptions['follow_redirects'] === false && $chargeCalls === ['req_image'],
             '生图按选定供应商、模型和张数报价，并按网关请求号取真实账单');
         check($imageEndpoint === 'https://hub.test/v1/images/tasks' && strlen($imageHeaders['idempotency-key']) === 64
-            && $imageHeaders['authorization'] === 'Bearer fixture-hub-key' && $imageHeaders['x-model-hub-provider'] === 'bailian'
-            && $imagePayload === ['model' => 'qwen-image-3.0-pro', 'prompt' => '生成一张海报', 'n' => 1, 'response_format' => 'url']
+            && $imageHeaders['authorization'] === 'Bearer fixture-hub-key' && $imageHeaders['x-model-hub-provider'] === 'ark'
+            && $imagePayload === ['model' => $selectedModel, 'prompt' => '生成一张海报', 'n' => 1, 'response_format' => 'url', 'size' => '1.5K']
             && $imageOptions['connect_timeout'] === 5 && $imageOptions['timeout'] === 30
-            && $imageOptions['follow_redirects'] === false, '使用固定供应商、模型及单张 URL 输出格式');
-        check($send($imageInput, $token, path: $imagePath)['data'] === $image
-            && $send(array_replace($imageInput, ['prompt' => '换一张']), $token, path: $imagePath)['code'] === 0
+            && $imageOptions['follow_redirects'] === false, '按提交的供应商、模型和分辨率，用 URL 格式派单');
+        $beforeReplayCatalogGets = $imageCatalogGets;
+        $imageCatalog = ['models' => [], 'skus' => []];
+        check($send($selectedImage, $token, path: $imagePath)['data'] === $image
+            && $send(array_replace($selectedImage, ['prompt' => '换一张']), $token, path: $imagePath)['code'] === 0
+            && $send(array_replace($selectedImage, ['size' => '1K']), $token, path: $imagePath)['code'] === 0
+            && $send(array_replace($selectedImage, ['provider' => 'bailian']), $token, path: $imagePath)['code'] === 0
+            && $send(array_replace($selectedImage, ['model' => 'qwen-image-3.0-pro']), $token, path: $imagePath)['code'] === 0
+            && $imageCatalogGets === $beforeReplayCatalogGets
             && count($httpCalls) === $imageCallOffset + 1 && $imageBalance() === [60.0, 60.0],
-            '相同请求重放复用图片和账单，同请求号拒绝不同提示词');
+            '模型下架不影响原任务重放，更换提示词、供应商、模型或分辨率需要新请求号');
 
         $nextImage = static fn(string $requestId): array =>
             $send(array_replace($imageInput, ['request_id' => $requestId]), $token, path: $imagePath)['data'];
         $noArchive = $nextImage('image-no-archive');
         check($noArchive['status'] === 'settled' && $noArchive['images'] === [['url' => 'https://cdn.example.test/sample.png']]
             && $imageBalance() === [50.0, 50.0], '无归档时可以预览上游 HTTPS 地址');
+        [, $legacyHeaders, $legacyPayload] = $httpCalls[$imageCallOffset + 1];
+        check($legacyHeaders['x-model-hub-provider'] === 'bailian' && $legacyPayload['model'] === 'qwen-image-3.0-pro'
+            && !isset($legacyPayload['size']), '已部署旧测试页同时省略三个规格时沿用默认模型和上游默认分辨率');
         $rejectedImage = $nextImage('image-balance');
         check($rejectedImage['status'] === 'refunded' && $rejectedImage['reason'] === 'insufficient_balance'
             && !isset($rejectedImage['images']) && $imageBalance() === [50.0, 50.0], '明确拒绝释放整笔预占');
