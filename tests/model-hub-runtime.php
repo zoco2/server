@@ -1006,6 +1006,117 @@ PROMPT;
             && [$imageBalance(), count($chargeCalls), $db->name('user_account_log')->count()] === $walletAfter,
             '已结算任务重开时更新签名 URL，网关暂不可读时返回最后可用链接，全程不重新生成或改账');
 
+        // 新短剧人物与商品走独立资料库。HTTP、租户归属、计费和回调沿用真实运行时。
+        $ddl = file_get_contents(dirname(__DIR__) . '/upgrade/20261201_minidrama_library.sql');
+        $install = file_get_contents(dirname(__DIR__) . '/public/install/db/like.sql');
+        check(str_contains(str_replace("\r\n", "\n", $install), trim(str_replace("\r\n", "\n", $ddl))),
+            '安装和升级的短剧资料表定义相同');
+        $statements = \app\common\service\database\SqlMigrationExecutor::split($ddl);
+        check(count($statements) === 4, '首版只新增人物、商品、资料素材和任务四张表');
+        foreach ($statements as $statement) {
+            // 在无需 MySQL 服务的本地测试中使用相同列、唯一约束和检查约束。
+            $sqlite = preg_replace([
+                "/ COMMENT '[^']*'/", '/ ENGINE=InnoDB.*$/s', '/ CHARACTER SET ascii COLLATE ascii_bin/',
+                '/^ +PRIMARY KEY \(\x60id\x60\),\r?$/m', '/^ +KEY \x60[^\x60]+\x60 \([^)]+\),?\r?$/m',
+                '/UNIQUE KEY \x60[^\x60]+\x60/',
+            ], ['', '', '', '', '', 'UNIQUE'], $statement);
+            $sqlite = str_replace('bigint unsigned NOT NULL AUTO_INCREMENT', 'INTEGER PRIMARY KEY', $sqlite);
+            // 移除索引声明后，紧贴右括号的最后一个逗号在 SQLite 中没有语义。
+            $sqlite = preg_replace('/,\s*\)\s*$/', ')', $sqlite);
+            $db->execute($sqlite);
+        }
+        $db->execute('CREATE TABLE la_tenant_file (id INTEGER PRIMARY KEY, tenant_id INTEGER, source INTEGER, source_id INTEGER,
+            type INTEGER, uri TEXT, storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, delete_time INTEGER)');
+        $fileSource = \app\common\enum\FileEnum::SOURCE_USER;
+        $imageType = \app\common\enum\FileEnum::IMAGE_TYPE;
+        $file = ['tenant_id' => 2, 'source_id' => 2, 'source' => $fileSource, 'type' => $imageType,
+            'uri' => 'https://images.example.test/upload.png'];
+        $db->name('tenant_file')->insert($file + ['id' => 101]);
+        $db->name('tenant_file')->insert($file + ['id' => 102]);
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 103, 'source_id' => 3]));
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 104, 'tenant_id' => 1]));
+
+        $mini = 'v1.minidrama/';
+        $saveRole = ['kind' => 'role', 'name' => '店主', 'description' => '年轻的茶铺店主'];
+        check($send($saveRole, path: $mini . 'save')['code'] === 0, '人物业务接口保留登录鉴权');
+        foreach ([103, 104] as $otherFile) {
+            check($send($saveRole + ['file_ids' => [$otherFile]], $token, path: $mini . 'save')['code'] === 0,
+                '不能选其他用户或租户的上传文件');
+        }
+        check($db->name('minidrama_role')->count() === 0, '无权图片关联回滚人物创建');
+        $role = $send($saveRole + ['file_ids' => [101]], $token, path: $mini . 'save')['data'];
+        check($role['images'][0]['file_id'] === 101 && $role['cover_asset_id'] === $role['images'][0]['id'], '首张上传图片成为默认封面');
+        $product = $send(['kind' => 'product', 'name' => '水壶', 'brand' => '自有品牌',
+            'specification' => '1 升', 'selling_points' => '轻巧', 'demo_action' => '倒水',
+            'file_ids' => [101, 102], 'cover_file_id' => 102], $token, path: $mini . 'save')['data'];
+        check($product['selling_points'] === '轻巧' && count($product['images']) === 2
+            && $product['cover_asset_id'] === $product['images'][1]['id'], '商品保留实拍图和用户指定主图');
+        check($send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $product['cover_asset_id']], $token,
+            path: $mini . 'save')['code'] === 0, '不能把其他资料的素材设为人物封面');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'] === [],
+            '同租户其他用户看不到人物资料');
+
+        $imageCatalog = [
+            'models' => [['id' => $selectedModel, 'providers' => [$imageOffer('ark', '火山方舟')]]],
+            'skus' => [$imageSKU($selectedModel)],
+        ];
+        $roleOptions = ['role_id' => $role['id'], 'provider' => 'ark', 'model' => $selectedModel, 'size' => '1.5K'];
+        check($send([], $token, 'GET', path: $mini . 'imageModels')['data']['models'][0]['model'] === $selectedModel, '人物生图从网关读取已启用模型');
+        $quoteNano = 30_000_000;
+        $initialLibraryBalance = $imageBalance();
+        $quoteResult = $send($roleOptions, $token, path: $mini . 'quoteRoleImage');
+        check($quoteResult['data']['reserved_points'] === '3.00' && $imageBalance() === $initialLibraryBalance
+            && $db->name('minidrama_job')->count() === 0, '报价不创建任务、不预占');
+        $callCount = $db->name('model_hub_call')->count();
+        $beforeSubmit = count($httpCalls);
+        $db->execute("CREATE TRIGGER minidrama_job_abort BEFORE INSERT ON la_minidrama_job
+            BEGIN SELECT RAISE(ABORT, 'test business insert failure'); END");
+        try {
+            $dispatch($roleOptions + ['request_id' => 'role-rollback'], $token, path: $mini . 'generateRoleImage');
+        } catch (\think\db\exception\PDOException) {
+            // 触发数据库异常后检查外层事务，包括调用单和余额。
+        }
+        $db->execute('DROP TRIGGER minidrama_job_abort');
+        check($db->name('model_hub_call')->count() === $callCount && $imageBalance() === $initialLibraryBalance
+            && count($httpCalls) === $beforeSubmit, '业务任务创建失败时调用单和预占一起回滚');
+
+        $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
+        $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'] = 'wh_fixture';
+        $replies[] = [503, 'req_role_trace', '', ['error' => ['code' => 'upstream_error']]];
+        $job = $send($roleOptions + ['request_id' => 'role-1'], $token, path: $mini . 'generateRoleImage')['data']['job'];
+        $roleKey = end($httpCalls)[1]['idempotency-key'];
+        check($job['status'] === 'needs_review' && $job['reserved_points'] === '3.00'
+            && end($httpCalls)[2] === ['model' => $selectedModel, 'prompt' => $saveRole['description'],
+                'n' => 1, 'response_format' => 'url', 'size' => '1.5K']
+            && $imageBalance() === [$initialLibraryBalance[0] - 3, $initialLibraryBalance[1] - 3], '真实调用前预占、入库，提交丢失保留原任务');
+        check($send($roleOptions + ['request_id' => 'role-1'], $token, path: $mini . 'generateRoleImage')['data']['job']['job_id'] === $job['job_id']
+            && $send($roleOptions + ['request_id' => 'role-dup'], $token, path: $mini . 'generateRoleImage')['code'] === 0
+            && count($httpCalls) === $beforeSubmit + 1, '同请求只恢复原任务，其他请求不能重复派单');
+
+        $statusQuery = ['role_id' => $role['id']];
+        $imageTasksByKey[$roleKey] = $imageTaskReply('req_role_generation', [], 'in_progress')[3];
+        check($send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['data']['job']['status'] === 'in_progress',
+            '页面重开通过持久化任务和幂等键找回网关任务');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['code'] === 0,
+            '其他用户无法查询人物的生成任务');
+        $roleCall = $db->name('minidrama_job')->where('id', $job['job_id'])->value('model_hub_call_id');
+        check($send([], $token, 'GET', path: $imageStatusPath, query: ['call_id' => $roleCall])['code'] === 0
+            && $send([], $token, 'GET', path: $imageStatusPath)['data']['call_id'] === $completed['call_id'], '联调台历史与短剧实际用量隔离');
+
+        $imageTasks['imgt_role_generation'] = $imageTaskReply('req_role_generation', [['id' => 'img_role_fixture', 'url' => $imageURL]])[3];
+        $charges['req_role_generation'] = $bill('req_role_generation', 'req_role_generation', 'settled', 20_000_000);
+        $roleEvent = ['event_id' => 'evt_role', 'type' => 'image.completed', 'status' => 'completed',
+            'request_key' => $roleKey, 'image_task_id' => 'imgt_role_generation'];
+        check($callback($roleEvent, 'wrong') === 401 && $callback($roleEvent) === 204 && $callback($roleEvent) === 204
+            && $imageBalance() === [$initialLibraryBalance[0] - 2, $initialLibraryBalance[1] - 2], '短剧回调只结算一次并退回差额');
+        $doneRole = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['data']['job'];
+        $roleList = $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'][0];
+        check($doneRole['status'] === 'completed' && $doneRole['charged_points'] === '2.00'
+            && $doneRole['asset']['url'] === $imageURL && count($roleList['images']) === 2
+            && $roleList['cover_asset_id'] === $role['cover_asset_id'], '一次登记一个归档素材，生成不会覆盖已选封面');
+        $changedRole = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $doneRole['asset']['id']], $token, path: $mini . 'save')['data'];
+        check($changedRole['cover_asset_id'] === $doneRole['asset']['id'], '用户可显式把生成图片设为封面');
+
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
         check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),

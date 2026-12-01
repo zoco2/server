@@ -69,6 +69,16 @@ final class ModelHubImageClient extends ModelHubBillingClient
             && preg_match('/\A(?:[1-9][0-9]*x[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?K)\z/i', $size) === 1;
     }
 
+    public function requireAvailableSize(string $provider, string $model, string $size): void
+    {
+        foreach ($this->textImageModels() as $offer) {
+            if ($offer['provider'] === $provider && $offer['model'] === $model && in_array($size, $offer['sizes'], true)) {
+                return;
+            }
+        }
+        throw new InvalidArgumentException('所选供应商、模型或生图分辨率当前不可用');
+    }
+
     public function submit(string $key, string $provider, string $model, string $prompt, ?string $size, string $webhookId): array
     {
         $headers = $this->headers() + ['Content-Type' => 'application/json',
