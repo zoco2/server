@@ -49,6 +49,17 @@ final class MiniDramaLibrary
         return $items;
     }
 
+    /** 剧本只能关联当前租户、当前用户的有效资料。 */
+    public static function requireScriptReferences(int $user, array $roleIds, ?int $productId): void
+    {
+        if ($roleIds !== [] && (int)self::records('role', $user)->whereIn('id', $roleIds)->count() !== count($roleIds)) {
+            throw new InvalidArgumentException('请选择自己的人物资料');
+        }
+        if ($productId !== null && !self::records('product', $user)->where('id', $productId)->find()) {
+            throw new InvalidArgumentException('请选择自己的商品资料');
+        }
+    }
+
     public static function save(string $kind, int $user, array $input): array
     {
         self::records($kind, $user);

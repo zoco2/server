@@ -15069,3 +15069,21 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_job` (
   UNIQUE KEY `uk_minidrama_job_call` (`model_hub_call_id`),
   KEY `idx_minidrama_job_role` (`tenant_id`,`user_id`,`role_id`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货人物生图任务';
+
+CREATE TABLE IF NOT EXISTS `la_minidrama_project` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '项目 ID',
+  `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
+  `user_id` int unsigned NOT NULL COMMENT '项目所有者用户 ID',
+  `template_id` bigint unsigned DEFAULT NULL COMMENT '选用的模板 ID，独立剧本为空',
+  `name` varchar(120) NOT NULL COMMENT '项目或剧本名称',
+  `form_schema_json` JSON NOT NULL COMMENT '项目表单定义',
+  `form_values_json` JSON NOT NULL COMMENT '项目表单值，包括人物和商品关联',
+  `canvas_layout_json` JSON NULL COMMENT '项目画布的节点坐标和视口',
+  `script_text` mediumtext NULL COMMENT '剧本正文',
+  `final_asset_id` bigint unsigned DEFAULT NULL COMMENT '当前选用的成片素材 ID',
+  `create_time` int unsigned NOT NULL COMMENT '创建时间，Unix 秒',
+  `update_time` int unsigned NOT NULL COMMENT '更新时间，Unix 秒',
+  `delete_time` int unsigned DEFAULT NULL COMMENT '逻辑删除时间，空表示可访问',
+  PRIMARY KEY (`id`),
+  KEY `idx_minidrama_project_owner` (`tenant_id`,`user_id`,`delete_time`,`update_time`,`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货项目和剧本';
