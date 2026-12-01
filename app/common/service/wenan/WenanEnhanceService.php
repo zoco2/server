@@ -113,6 +113,24 @@ class WenanEnhanceService
         return self::rewrite($tenantId, $userId, $params);
     }
 
+    /** @return list<array{role:string,content:string}> */
+    public static function seedCardMessages(string $text, string $hint, int $maxLength): array
+    {
+        // 种草卡沿用通用帮写的提示词，渠道与模型配置由调用方处理。
+        $scene = self::SCENES['general'];
+        $limit = self::resolveMaxLength(['max_length' => $maxLength], $scene['max']);
+        return [
+            ['role' => 'system', 'content' => self::systemPrompt('write', 'general', $scene, $limit, '')],
+            ['role' => 'user', 'content' => self::userContent('write', 'general', $scene['label'], trim($text), trim($hint), '', $limit)],
+        ];
+    }
+
+    public static function normalizeSeedCardReply(string $reply, string $text, int $maxLength): string
+    {
+        $limit = self::resolveMaxLength(['max_length' => $maxLength], self::SCENES['general']['max']);
+        return self::validateResult($reply, $limit, 'write', trim($text), 'general');
+    }
+
     /**
      * 统一改写入口。
      *

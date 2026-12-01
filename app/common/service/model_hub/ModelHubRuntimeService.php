@@ -17,6 +17,17 @@ final class ModelHubRuntimeService
     // 对话试点按每千 Token 1 点计价，租户成本和用户售价暂用同一测试价。
     private const TEST_PRICES = ['chat' => ['qwen3.8-flash' => 0.001]];
 
+    /** @return array{unit_price:float,reserved_points:float} */
+    public static function reservationQuote(string $capability, string $model, int $estimatedUnits): array
+    {
+        $unitPrice = self::TEST_PRICES[$capability][$model] ?? null;
+        if ($estimatedUnits <= 0 || $unitPrice === null) {
+            throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
+        }
+
+        return ['unit_price' => $unitPrice, 'reserved_points' => round($estimatedUnits * $unitPrice, 2)];
+    }
+
     /**
      * 调用方从已认证的业务请求传入请求号。
      *
@@ -49,16 +60,15 @@ final class ModelHubRuntimeService
         $model = $request['model'];
         $estimatedUnits = $request['estimated_units'];
         $parameters = $request['parameters'];
-        $unitPrice = self::TEST_PRICES[$capability][$model] ?? null;
-        if (trim($requestKey) === '' || $estimatedUnits <= 0 || $unitPrice === null) {
+        if (trim($requestKey) === '') {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
+        ['unit_price' => $unitPrice, 'reserved_points' => $reservedPoints] =
+            self::reservationQuote($capability, $model, $estimatedUnits);
 
         $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
         $requestHash = hash('sha256', json_encode([$capability, $model, $estimatedUnits, $parameters], JSON_THROW_ON_ERROR));
         $pointSource = 'MH-' . substr($callKey, 0, 48);
-        $reservedPoints = round($estimatedUnits * $unitPrice, 2);
-
         // 调用单和预占一起提交，事务成功后才允许执行模型。
         try {
             $call = Db::transaction(static function () use (
