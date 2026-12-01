@@ -24,7 +24,7 @@ final class ModelHubImageTestService
                 $spec = ['capability' => 'image', 'model' => $model, 'n' => 1];
                 // 已受理的同一请求会先恢复原任务，因此规格下架也不影响已有记录。
                 if ($size !== null) {
-                    self::requireAvailableSize($client, $provider, $model, $size);
+                    $client->requireAvailableSize($provider, $model, $size);
                     $spec['size'] = $size;
                 }
                 return $client->quote($provider, $spec);
@@ -41,22 +41,14 @@ final class ModelHubImageTestService
         return self::applyReceipt($call, $client, $receipt);
     }
 
-    private static function requireAvailableSize(ModelHubImageClient $client, string $provider, string $model, string $size): void
-    {
-        foreach ($client->textImageModels() as $offer) {
-            if ($offer['provider'] === $provider && $offer['model'] === $model && in_array($size, $offer['sizes'], true)) {
-                return;
-            }
-        }
-        throw new InvalidArgumentException('所选供应商、模型或生图分辨率当前不可用');
-    }
-
     private static function owned(int $userId): \think\db\Query
     {
         if ($userId <= 0 || (int)(request()->tenantId ?? 0) <= 0) {
             throw new InvalidArgumentException('请先登录');
         }
-        return ModelHubCall::where('user_id', $userId)->where('capability', 'image');
+        // 测试页只恢复自己的联调单，人物库的正式调用留在短剧业务入口。
+        return ModelHubCall::where('user_id', $userId)->where('capability', 'image')
+            ->whereRaw("JSON_EXTRACT(result, '$.minidrama_role_image') IS NULL");
     }
 
     public static function status(?int $callId, int $userId): ModelHubCall

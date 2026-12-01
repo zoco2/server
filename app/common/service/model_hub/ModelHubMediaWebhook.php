@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\common\service\model_hub;
 
 use app\common\enum\AdminTerminalEnum;
+use app\common\service\minidrama\MiniDramaRoleImages;
 use InvalidArgumentException;
 use think\facade\Db;
 
@@ -59,7 +60,7 @@ final class ModelHubMediaWebhook
             return 400;
         }
         $owner = Db::name('model_hub_call')->where('call_key', $key)->where('capability', $capability)
-            ->field('id,tenant_id,user_id')->find();
+            ->field('id,tenant_id,user_id,result')->find();
         if (!$owner) {
             return 404;
         }
@@ -69,6 +70,9 @@ final class ModelHubMediaWebhook
         $request->tenantId = (int)$owner['tenant_id'];
         $request->source = AdminTerminalEnum::USER;
         try {
+            if ($capability === 'image' && (json_decode((string)$owner['result'], true)['minidrama_role_image'] ?? false) === true) {
+                return MiniDramaRoleImages::notify((int)$owner['id'], (int)$owner['user_id'], $event);
+            }
             return $capability === 'image'
                 ? ModelHubImageTestService::notify((int)$owner['id'], (int)$owner['user_id'], $event)
                 : ModelHubVideoTestService::notify((int)$owner['id'], (int)$owner['user_id'], $event);
