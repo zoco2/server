@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace app\common\service\model_hub;
 
-use app\common\enum\AdminTerminalEnum;
 use app\common\model\ai\ModelHubCall;
 use InvalidArgumentException;
 use think\facade\Db;
@@ -16,26 +15,22 @@ final class ModelHubVideoTestService
 
     public static function client(): ModelHubVideoClient
     {
-        $key = trim((string)env('model_hub.api_key', ''));
-        if ($key === '') {
-            throw new InvalidArgumentException('请在 Server 配置 Model Hub 的 API Key');
-        }
-        return new ModelHubVideoClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $key);
+        return ModelHubVideoClient::configured();
     }
 
     public static function submit(int $userId, string $requestId, string $provider, string $model, string $prompt, string $size, int $seconds): ModelHubCall
     {
-        [$webhookId] = self::notifyConfig();
+        [$webhookId] = ModelHubMediaWebhook::config();
         $client = self::client();
         [$call, $fresh] = ModelHubRuntimeService::reserveCall($userId, 'video-test:' . $requestId, [
             'capability' => 'video',
             'model' => $model,
-            // 本测试按生成成功的任务数计费。
             'estimated_units' => 1,
             'parameters' => ['prompt' => $prompt, 'provider' => $provider, 'size' => $size, 'seconds' => $seconds],
-        ], ['request_id' => $requestId, 'provider' => $provider, 'size' => $size, 'seconds' => $seconds, 'video_status' => 'queued']);
+        ], ['request_id' => $requestId, 'provider' => $provider, 'size' => $size, 'seconds' => $seconds, 'video_status' => 'queued'],
+            static fn() => $client->quote($provider, ['capability' => 'video', 'model' => $model, 'size' => $size, 'seconds' => $seconds]));
         if (!$fresh) {
-            return $call;
+            return ModelHubMediaSettlement::reconcile($call, $client);
         }
 
         try {
@@ -61,6 +56,9 @@ final class ModelHubVideoTestService
         if (in_array($call['status'], ['settled', 'refunded'], true)) {
             return $call;
         }
+        if (ModelHubMediaSettlement::pending($call)) {
+            return ModelHubMediaSettlement::reconcile($call, self::client());
+        }
         if (!ModelHubVideoClient::isVideoId($videoId)) {
             if ($call['status'] === 'running' && time() - (int)$call['create_time'] >= self::SUBMISSION_STALE_AFTER) {
                 // PHP 进程可能在派单中退出。超时后显示待核对，不重新派单。
@@ -79,75 +77,15 @@ final class ModelHubVideoTestService
         return self::applyReceipt((int)$call['id'], (int)$call['user_id'], $receipt);
     }
 
-    /** @return array{string,string} */
-    private static function notifyConfig(): array
+    public static function notify(int $callId, int $userId, array $event): int
     {
-        $webhookId = trim((string)env('model_hub.notify_webhook_id', ''));
-        $secret = trim((string)env('model_hub.notify_secret', ''));
-        if (($webhookId === '') !== ($secret === '')) {
-            throw new InvalidArgumentException('请同时配置 Model Hub 的 NOTIFY_WEBHOOK_ID 和 NOTIFY_SECRET，或同时留空');
-        }
-        if ($webhookId !== '' && !preg_match('/\Awh_[a-zA-Z0-9_-]{1,61}\z/', $webhookId)) {
-            throw new InvalidArgumentException('Model Hub 的 NOTIFY_WEBHOOK_ID 无效');
-        }
-        return [$webhookId, $secret];
-    }
-
-    /** 签名绑定原始正文和发出时间。所有查询和账务操作都在验证之后。 */
-    public static function verifyNotification(string $webhookId, string $timestamp, string $signature, string $body): bool
-    {
-        try {
-            [$registeredWebhookId, $secret] = self::notifyConfig();
-        } catch (InvalidArgumentException) {
-            return false;
-        }
-        return $registeredWebhookId !== '' && $registeredWebhookId === $webhookId && strlen($body) <= 16 * 1024
-            && preg_match('/\A[0-9]{1,11}\z/', $timestamp) === 1 && abs(time() - (int)$timestamp) <= 300
-            && preg_match('/\A[a-f0-9]{64}\z/', $signature) === 1
-            && hash_equals(hash_hmac('sha256', $timestamp . '.' . $body, $secret), $signature);
-    }
-
-    /** 返回回调 HTTP 状态，投递方据此决定是否重试。 */
-    public static function notify(array $event): int
-    {
-        $eventId = $event['event_id'] ?? '';
-        $videoId = $event['video_id'] ?? '';
-        $key = $event['request_key'] ?? '';
-        $state = $event['status'] ?? '';
-        if (!is_string($eventId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,96}\z/', $eventId)
-            || !is_string($key) || !preg_match('/\A[a-f0-9]{64}\z/', $key)
-            || !ModelHubVideoClient::isVideoId($videoId)
-            || !in_array($state, ['completed', 'failed'], true)
-            || ($event['type'] ?? '') !== 'video.' . $state
-        ) {
-            return 400;
-        }
-
-        // Webhook 来自中心站点，租户只能由签过名的唯一调用键反查。
-        $owner = Db::name('model_hub_call')->where('call_key', $key)->where('capability', 'video')
-            ->field('id,tenant_id,user_id')->find();
-        if (!$owner) {
-            return 404;
-        }
-        $request = request();
-        $tenantId = $request->tenantId ?? null;
-        $source = $request->source ?? null;
-        $request->tenantId = (int)$owner['tenant_id'];
-        $request->source = AdminTerminalEnum::USER;
-        try {
-            self::applyReceipt((int)$owner['id'], (int)$owner['user_id'], [
-                'video_id' => $videoId,
-                'video_status' => $state,
-                'error_code' => ModelHubVideoClient::errorCode($event['error'] ?? null),
-                'event_id' => $eventId,
-            ]);
-        } catch (InvalidArgumentException) {
-            return 409;
-        } finally {
-            $request->tenantId = $tenantId;
-            $request->source = $source;
-        }
-        return 204;
+        $call = self::applyReceipt($callId, $userId, [
+            'video_id' => $event['video_id'],
+            'video_status' => $event['status'],
+            'error_code' => ModelHubVideoClient::errorCode($event['error'] ?? null),
+            'event_id' => $event['event_id'],
+        ]);
+        return ModelHubMediaSettlement::pending($call) ? 503 : 204;
     }
 
     public static function describe(ModelHubCall $call): array
@@ -176,7 +114,7 @@ final class ModelHubVideoTestService
     /** 轮询和 Webhook 锁定同一笔调用，钱包、媒体状态和结算终态在同一事务内提交。 */
     private static function applyReceipt(int $callId, int $userId, array $receipt, bool $unboundOnly = false): ModelHubCall
     {
-        return Db::transaction(static function () use ($callId, $userId, $receipt, $unboundOnly): ModelHubCall {
+        $call = Db::transaction(static function () use ($callId, $userId, $receipt, $unboundOnly): ModelHubCall {
             $call = self::query($callId, $userId)->lock(true)->findOrEmpty();
             if ($call->isEmpty()) {
                 throw new InvalidArgumentException('视频测试任务不存在');
@@ -189,7 +127,7 @@ final class ModelHubVideoTestService
             if ($videoId !== '' && isset($result['gateway_video_id']) && $result['gateway_video_id'] !== $videoId) {
                 throw new InvalidArgumentException('视频任务号不匹配');
             }
-            if (in_array($call['status'], ['settled', 'refunded'], true)) {
+            if (in_array($call['status'], ['settled', 'refunded'], true) || ModelHubMediaSettlement::pending($call)) {
                 // 回调可能先于提交响应。补记首个网关请求号，不更改终态或账单。
                 if (empty($result['model_hub_request_id']) && !empty($receipt['model_hub_request_id'])) {
                     $result['model_hub_request_id'] = $receipt['model_hub_request_id'];
@@ -223,10 +161,21 @@ final class ModelHubVideoTestService
                 $state = 'submission_unknown';
             }
             $result['video_status'] = $state;
+            if ($error !== '') {
+                $result['error_code'] = $error;
+            }
+            if (!empty($receipt['rejected_submission'])) {
+                $result['submission_rejected'] = true;
+            }
             $call->result = $result;
             if (in_array($state, ['completed', 'failed'], true)) {
                 $failed = $state === 'failed';
-                ModelHubRuntimeService::finishReservedCall($call, $failed ? 0 : 1, $failed, $failed ? ($error ?: 'video_failed') : '');
+                if (!isset($result['billing_quote'])) {
+                    // 上线前的调用单沿用其建单时保存的单价。
+                    ModelHubRuntimeService::finishReservedCall($call, $failed ? 0 : 1, $failed, $failed ? ($error ?: 'video_failed') : '');
+                } else {
+                    $call->save(['status' => 'needs_review', 'reason' => 'billing_pending']);
+                }
             } else {
                 $unknown = $state === 'submission_unknown';
                 $call->save([
@@ -236,5 +185,6 @@ final class ModelHubVideoTestService
             }
             return $call;
         });
+        return ModelHubMediaSettlement::pending($call) ? ModelHubMediaSettlement::reconcile($call, self::client()) : $call;
     }
 }

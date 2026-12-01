@@ -1,0 +1,68 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\common\service\model_hub;
+
+use app\common\model\ai\ModelHubCall;
+use think\facade\Db;
+use Throwable;
+
+final class ModelHubMediaSettlement
+{
+    public static function pending(ModelHubCall $call): bool
+    {
+        return isset($call['result']['billing_quote']) && $call['status'] === 'needs_review'
+            && in_array($call['reason'], ['billing_pending', 'settlement_failed'], true);
+    }
+
+    /** 媒体终态先持久化，取到真实账单后只在同一笔调用单的行锁下结算一次。 */
+    public static function reconcile(ModelHubCall $call, ModelHubBillingClient $client): ModelHubCall
+    {
+        if (!self::pending($call)) {
+            return $call;
+        }
+        $result = (array)$call['result'];
+        $id = $call['capability'] === 'video' ? ($result['gateway_video_id'] ?? '') : ($result['model_hub_request_id'] ?? '');
+        $rejected = !empty($result['submission_rejected']);
+        $bill = $rejected ? null : ($result['billing_charge'] ?? $client->finalCharge($id));
+        if (!$rejected && $bill === null) {
+            return $call;
+        }
+
+        $lock = static fn(): ModelHubCall => ModelHubCall::where('id', (int)$call['id'])
+            ->where('user_id', (int)$call['user_id'])->lock(true)->findOrFail();
+        try {
+            return Db::transaction(static function () use ($lock, $bill): ModelHubCall {
+                $current = $lock();
+                if (!self::pending($current)) {
+                    return $current;
+                }
+                $result = (array)$current['result'];
+                if ($bill !== null) {
+                    $result['billing_charge'] = $bill;
+                    $result['model_hub_request_id'] = $bill['request_id'];
+                    $current->result = $result;
+                }
+                $failed = !empty($result['submission_rejected']) || ($result['video_status'] ?? $result['image_status'] ?? '') === 'failed';
+                $points = ModelHubBillingClient::points($bill['charged_amount_nano'] ?? 0, false);
+                ModelHubRuntimeService::finishReservedCall($current, $failed ? 0 : 1, $failed && $points == 0,
+                    $failed ? ($result['error_code'] ?? $current['capability'] . '_failed') : '', $points);
+                return $current;
+            });
+        } catch (Throwable) {
+            // 例如补扣时余额不足。保留原预占和已确认账单，后续查询可在充值后重试。
+            return Db::transaction(static function () use ($lock, $bill): ModelHubCall {
+                $current = $lock();
+                if (self::pending($current)) {
+                    $result = (array)$current['result'];
+                    if ($bill !== null) {
+                        $result['billing_charge'] = $bill;
+                    }
+                    $current->save(['result' => $result, 'reason' => 'settlement_failed']);
+                }
+                return $current;
+            });
+        }
+    }
+}

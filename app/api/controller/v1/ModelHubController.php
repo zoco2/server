@@ -6,7 +6,9 @@ namespace app\api\controller\v1;
 
 use app\api\controller\BaseApiController;
 use app\common\service\model_hub\ModelHubChatClient;
-use app\common\service\model_hub\ModelHubImageClient;
+use app\common\model\ai\ModelHubCall;
+use app\common\service\model_hub\ModelHubImageTestService;
+use app\common\service\model_hub\ModelHubMediaWebhook;
 use app\common\service\model_hub\ModelHubRuntimeService;
 use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubVideoTestService;
@@ -104,32 +106,44 @@ final class ModelHubController extends BaseApiController
             return $this->fail('请填写 1 至 2000 字的提示词');
         }
 
-        $apiKey = trim((string)env('model_hub.api_key', ''));
-        if ($apiKey === '') {
-            return $this->fail('请在 Server 配置 Model Hub 的 API Key');
-        }
-
         try {
-            $client = new ModelHubImageClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $apiKey);
-            $call = ModelHubRuntimeService::run('image-test:' . $requestId, [
-                'capability' => 'image',
-                'model' => self::IMAGE_TEST_MODEL,
-                'estimated_units' => 1,
-                'parameters' => ['prompt' => $prompt],
-            ], static fn(string $capability, string $model, array $parameters): array =>
-                $client->generate($model, $parameters['prompt'])
-            );
+            $call = ModelHubImageTestService::submit((int)$this->request->userId, $requestId, self::IMAGE_TEST_MODEL, $prompt);
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }
+        return $this->imageResponse($call, $requestId);
+    }
 
+    public function imageTestStatus(): Json
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求');
+        }
+        $input = $this->request->get('call_id');
+        $id = $input === null ? null : filter_var($input, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($id === false) {
+            return $this->fail('图片测试任务号无效');
+        }
+        try {
+            $call = ModelHubImageTestService::status($id, (int)$this->request->userId);
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        if ($call->isEmpty()) {
+            return $id === null ? $this->data([])->header(['Cache-Control' => 'no-store']) : $this->fail('图片测试任务不存在');
+        }
+        return $this->imageResponse($call, (string)($call['result']['request_id'] ?? ''));
+    }
+
+    private function imageResponse(ModelHubCall $call, string $requestId): Json
+    {
         $result = (array)$call['result'];
         $data = [
             'call_id' => (int)$call['id'],
             'request_id' => $requestId,
             'model' => (string)$call['model'],
             'mock' => false,
-            'status' => (string)$call['status'],
+            'status' => $call['status'] === 'running' ? 'reserved' : (string)$call['status'],
             'reason' => (string)($call['reason'] ?: ($result['error_code'] ?? '')),
             'estimated_units' => (int)$call['estimated_units'],
             'actual_units' => $call['actual_units'] === null ? null : (int)$call['actual_units'],
@@ -137,6 +151,7 @@ final class ModelHubController extends BaseApiController
             'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
             'model_hub_request_id' => (string)($result['model_hub_request_id'] ?? ''),
         ];
+        $data += array_intersect_key($result, ['image_status' => true, 'gateway_image_task_id' => true]);
         if ($call['status'] === 'settled' && isset($result['images'])) {
             $data['images'] = $result['images'];
         }
@@ -251,7 +266,7 @@ final class ModelHubController extends BaseApiController
             return response('', 405);
         }
         $body = $this->request->getInput();
-        if (!ModelHubVideoTestService::verifyNotification(
+        if (!ModelHubMediaWebhook::verifyNotification(
             (string)$this->request->header('x-model-hub-webhook-id', ''),
             (string)$this->request->header('x-model-hub-timestamp', ''),
             (string)$this->request->header('x-model-hub-signature', ''),
@@ -263,6 +278,6 @@ final class ModelHubController extends BaseApiController
         if (!is_array($event)) {
             return response('', 400);
         }
-        return response('', ModelHubVideoTestService::notify($event));
+        return response('', ModelHubMediaWebhook::dispatch($event));
     }
 }
