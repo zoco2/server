@@ -57,6 +57,10 @@ class AuthMiddleware
 
         // 当前访问路径
         $accessUri = strtolower($request->controller() . '/' . $request->action());
+        $inviteCodeAction = str_starts_with(str_replace('_', '', $accessUri), 'merchant.invitecode/');
+        if ($inviteCodeAction) {
+            $accessUri = str_replace('_', '', $accessUri);
+        }
         $businessConfig = str_starts_with(str_replace('_', '', $accessUri), 'setting.businessconfig/');
         if ($businessConfig) {
             $accessUri = str_replace('_', '', $accessUri);
@@ -70,7 +74,7 @@ class AuthMiddleware
         $allUri = $this->formatUrl($adminAuthCache->getAllUri());
 
         // 判断该当前访问的uri是否存在，不存在无需验证
-        if (!$businessConfig && !$marketPricingAction && !in_array($accessUri, $allUri)) {
+        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !in_array($accessUri, $allUri)) {
             return $next($request);
         }
 
@@ -78,7 +82,14 @@ class AuthMiddleware
         $AdminUris = $adminAuthCache->getAdminUri() ?? [];
         $AdminUris = $this->formatUrl($AdminUris);
 
-        if (in_array($accessUri, $AdminUris)) {
+        $canAssignInviteCodes = in_array('merchant.invitecode/assigntenant', $AdminUris, true);
+        if ($accessUri === 'merchant.invitecode/generate' && $request->post('tenant_id') !== null
+            && !$canAssignInviteCodes) {
+            return JsonService::fail('权限不足，无法分配邀请码');
+        }
+        $canSearchInviteTenants = $accessUri === 'merchant.invitecode/tenantchoices'
+            && $canAssignInviteCodes;
+        if ($canSearchInviteTenants || in_array($accessUri, $AdminUris)) {
             return $next($request);
         }
         return JsonService::fail('权限不足，无法访问或操作');
