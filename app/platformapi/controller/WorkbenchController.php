@@ -15,6 +15,9 @@
 namespace app\platformapi\controller;
 
 use app\platformapi\logic\WorkbenchLogic;
+use app\common\service\geo\GeoDiagProvider;
+use app\common\service\geo\GeoDiagConfigService;
+use app\common\service\workbench\OperationsAccess;
 
 /**
  * 工作台
@@ -34,6 +37,28 @@ class WorkbenchController extends BaseAdminController
     {
         $result = WorkbenchLogic::index();
         return $this->data($result);
+    }
+
+    public function geoBalance()
+    {
+        if (!OperationsAccess::allowed($this->adminInfo, true)) {
+            return $this->fail('权限不足，无法查看 GEO 账户余额');
+        }
+
+
+        try {
+            if (GeoDiagConfigService::getPlatform()['api_key'] === '') {
+                return $this->data(['balance_cents' => null, 'status' => 'unconfigured']);
+            }
+            $balance = (new GeoDiagProvider())->accountBalanceCents();
+        } catch (\Throwable $e) {
+            $balance = null;
+        }
+
+        return $this->data([
+            'balance_cents' => $balance,
+            'status' => $balance === null ? 'unavailable' : 'available',
+        ]);
     }
 
     public function operations()
