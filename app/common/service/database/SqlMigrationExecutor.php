@@ -18,9 +18,11 @@ class SqlMigrationExecutor
         bool $ignoreDuplicateColumn = true,
         string $prefixStyle = 'mysql'
     ): void {
-        $baseConfigMarker = '-- likeadmin:tenant-base-config-menus-v1';
-        if (str_starts_with($content, $baseConfigMarker)) {
-            self::migrateBaseConfigMenus(substr($content, strlen($baseConfigMarker)), $prefix, $connection);
+        $tenantMenuMarker = str_starts_with($content, '-- likeadmin:tenant-menu-migration-v1')
+            ? '-- likeadmin:tenant-menu-migration-v1'
+            : '-- likeadmin:tenant-base-config-menus-v1';
+        if (str_starts_with($content, $tenantMenuMarker)) {
+            self::migrateTenantMenus(substr($content, strlen($tenantMenuMarker)), $prefix, $connection);
             return;
         }
         if (preg_match('/^-- likeadmin:migrate-pc-wechat-bindings-v1\s*$/m', $content)) {
@@ -73,7 +75,7 @@ class SqlMigrationExecutor
         }
     }
 
-    private static function migrateBaseConfigMenus(string $sql, string $prefix, $connection): void
+    private static function migrateTenantMenus(string $sql, string $prefix, $connection): void
     {
         $db = $connection ?: Db::connect();
         $tenantTable = '`' . str_replace('`', '``', $prefix . 'tenant') . '`';

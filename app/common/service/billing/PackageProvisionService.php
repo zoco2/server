@@ -158,18 +158,6 @@ class PackageProvisionService
             self::upsertMenu($table,$tenantId,['pid'=>$redeemId,'type'=>'A','name'=>$label,'perms'=>'finance.redeem_card/'.$action,'source_menu_key'=>'core_tenant_redeem_card_'.$action,'is_show'=>0]);
         }
 
-        self::upsertMenu($table, $tenantId, [
-            'pid' => 0,
-            'type' => 'C',
-            'name' => '邀请码',
-            'icon' => 'el-icon-Tickets',
-            'sort' => 690,
-            'paths' => 'invite-code',
-            'component' => 'invite-code/index',
-            'perms' => 'merchant.invite_code/lists',
-            'source_menu_key' => 'core_tenant_invite_code',
-        ]);
-
         $packageId = self::upsertMenu($table, $tenantId, [
             'pid' => $financeId,
             'type' => 'M',
