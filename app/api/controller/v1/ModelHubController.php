@@ -6,14 +6,28 @@ namespace app\api\controller\v1;
 
 use app\api\controller\BaseApiController;
 use app\common\service\model_hub\ModelHubChatClient;
+use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubRuntimeService;
+use app\common\service\model_hub\ModelHubVideoTestService;
 use InvalidArgumentException;
 use RuntimeException;
+use think\Response;
 use think\response\Json;
+use Throwable;
 
 final class ModelHubController extends BaseApiController
 {
     private const TEST_MODEL = 'qwen3.8-flash';
+    private const IMAGE_TEST_MODEL = 'qwen-image-3.0-pro';
+    public const NOTIFY_PATH = 'api/v1.model_hub/notify';
+
+    public function isNotNeedLogin(): bool
+    {
+        // 多应用路由可能已从 pathinfo 剥离 /api 前缀。
+        $path = trim($this->request->pathinfo(), '/');
+        return $this->request->isPost() && $this->request->action() === 'notify'
+            && in_array($path, [self::NOTIFY_PATH, 'v1.model_hub/notify'], true);
+    }
 
     public function chatTest(): Json
     {
@@ -68,5 +82,165 @@ final class ModelHubController extends BaseApiController
             'reply' => $call['result']['reply'] ?? '',
             'model_hub_request_id' => $call['result']['model_hub_request_id'] ?? '',
         ]);
+    }
+
+    public function imageTest(): Json
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('仅支持 POST 请求');
+        }
+        if ((int)($this->request->userId ?? 0) <= 0) {
+            return $this->fail('请先登录');
+        }
+
+        $requestId = $this->request->post('request_id');
+        $prompt = $this->request->post('prompt');
+        if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
+            return $this->fail('request_id 必须是 1 至 64 位字母、数字或 . _ : -');
+        }
+        $prompt = is_string($prompt) ? trim($prompt) : '';
+        if ($prompt === '' || mb_strlen($prompt, 'UTF-8') > 2000) {
+            return $this->fail('请填写 1 至 2000 字的提示词');
+        }
+
+        $apiKey = trim((string)env('model_hub.api_key', ''));
+        if ($apiKey === '') {
+            return $this->fail('请在 Server 配置 Model Hub 的 API Key');
+        }
+
+        try {
+            $client = new ModelHubImageClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $apiKey);
+            $call = ModelHubRuntimeService::run('image-test:' . $requestId, [
+                'capability' => 'image',
+                'model' => self::IMAGE_TEST_MODEL,
+                'estimated_units' => 1,
+                'parameters' => ['prompt' => $prompt],
+            ], static fn(string $capability, string $model, array $parameters): array =>
+                $client->generate($model, $parameters['prompt'])
+            );
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+
+        $result = (array)$call['result'];
+        $data = [
+            'call_id' => (int)$call['id'],
+            'request_id' => $requestId,
+            'model' => (string)$call['model'],
+            'mock' => false,
+            'status' => (string)$call['status'],
+            'reason' => (string)($call['reason'] ?: ($result['error_code'] ?? '')),
+            'estimated_units' => (int)$call['estimated_units'],
+            'actual_units' => $call['actual_units'] === null ? null : (int)$call['actual_units'],
+            'reserved_points' => number_format((float)$call['reserved_points'], 2, '.', ''),
+            'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
+            'model_hub_request_id' => (string)($result['model_hub_request_id'] ?? ''),
+        ];
+        if ($call['status'] === 'settled' && isset($result['images'])) {
+            $data['images'] = $result['images'];
+        }
+
+        return $this->data($data)->header(['Cache-Control' => 'no-store']);
+    }
+
+    public function videoTest(): Json
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('仅支持 POST 请求');
+        }
+        $userId = (int)($this->request->userId ?? 0);
+        if ($userId <= 0) {
+            return $this->fail('请先登录');
+        }
+        $requestId = $this->request->post('request_id');
+        $prompt = $this->request->post('prompt');
+        $provider = $this->request->post('provider', 'bailian');
+        $model = $this->request->post('model', $provider === 'ark' ? 'doubao-seedance-2-0-fast-260128' : 'wan3.0-video');
+        if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
+            return $this->fail('request_id 必须是 1 至 64 位字母、数字或 . _ : -');
+        }
+        $prompt = is_string($prompt) ? trim($prompt) : '';
+        if ($prompt === '' || mb_strlen($prompt, 'UTF-8') > 2000) {
+            return $this->fail('请填写 1 至 2000 字的提示词');
+        }
+        if (!is_string($provider) || !preg_match('/\A[a-z0-9_-]{1,64}\z/', $provider)
+            || !is_string($model) || !preg_match('/\A[a-zA-Z0-9._:-]{1,160}\z/', $model)
+        ) {
+            return $this->fail('供应商或模型名称无效');
+        }
+        try {
+            $call = ModelHubVideoTestService::submit($userId, $requestId, $provider, $model, $prompt);
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        return $this->data(ModelHubVideoTestService::describe($call))->header(['Cache-Control' => 'no-store']);
+    }
+
+    public function videoTestStatus(): Json
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求');
+        }
+        $callId = $this->request->get('call_id');
+        if (filter_var($callId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+            return $this->fail('视频测试任务号无效');
+        }
+        $call = ModelHubVideoTestService::ownedCall((int)$callId, (int)($this->request->userId ?? 0));
+        if ($call->isEmpty()) {
+            return $this->fail('视频测试任务不存在');
+        }
+        return $this->data(ModelHubVideoTestService::describe(ModelHubVideoTestService::refresh($call)))
+            ->header(['Cache-Control' => 'no-store']);
+    }
+
+    public function videoTestContent(): Response
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求')->code(405);
+        }
+        $callId = $this->request->get('call_id');
+        if (filter_var($callId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+            return $this->fail('视频测试任务号无效')->code(400);
+        }
+        $call = ModelHubVideoTestService::ownedCall((int)$callId, (int)($this->request->userId ?? 0));
+        if ($call->isEmpty()) {
+            return $this->fail('视频测试任务不存在')->code(404);
+        }
+        if ($call['status'] !== 'settled') {
+            return $this->fail('视频尚未完成')->code(409);
+        }
+        try {
+            $media = ModelHubVideoTestService::client()->content((string)($call['result']['gateway_video_id'] ?? ''));
+        } catch (RuntimeException $error) {
+            return $this->fail($error->getMessage())->code(502);
+        } catch (Throwable) {
+            return $this->fail('视频暂时无法下载')->code(502);
+        }
+        return response($media['body'], 200, [
+            'Content-Type' => $media['type'],
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
+        ]);
+    }
+
+    public function notify(): Response
+    {
+        if (!$this->request->isPost()) {
+            return response('', 405);
+        }
+        $body = $this->request->getInput();
+        if (!ModelHubVideoTestService::verifyNotification(
+            (string)$this->request->header('x-model-hub-webhook-id', ''),
+            (string)$this->request->header('x-model-hub-timestamp', ''),
+            (string)$this->request->header('x-model-hub-signature', ''),
+            $body
+        )) {
+            return response('', 401);
+        }
+        $event = json_decode($body, true, 32);
+        if (!is_array($event)) {
+            return response('', 400);
+        }
+        return response('', ModelHubVideoTestService::notify($event));
     }
 }
