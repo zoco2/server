@@ -23,7 +23,7 @@ final class ModelHubVideoTestService
         return new ModelHubVideoClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $key);
     }
 
-    public static function submit(int $userId, string $requestId, string $provider, string $model, string $prompt): ModelHubCall
+    public static function submit(int $userId, string $requestId, string $provider, string $model, string $prompt, string $size, int $seconds): ModelHubCall
     {
         [$webhookId] = self::notifyConfig();
         $client = self::client();
@@ -32,14 +32,14 @@ final class ModelHubVideoTestService
             'model' => $model,
             // 本测试按生成成功的任务数计费。
             'estimated_units' => 1,
-            'parameters' => ['prompt' => $prompt, 'provider' => $provider],
-        ], ['request_id' => $requestId, 'provider' => $provider, 'video_status' => 'queued']);
+            'parameters' => ['prompt' => $prompt, 'provider' => $provider, 'size' => $size, 'seconds' => $seconds],
+        ], ['request_id' => $requestId, 'provider' => $provider, 'size' => $size, 'seconds' => $seconds, 'video_status' => 'queued']);
         if (!$fresh) {
             return $call;
         }
 
         try {
-            $receipt = $client->submit((string)$call['call_key'], $provider, $model, $prompt, $webhookId);
+            $receipt = $client->submit((string)$call['call_key'], $provider, $model, $prompt, $size, $seconds, $webhookId);
         } catch (Throwable) {
             // 断连时可能已经受理。保留预占，同一请求号不会重复派单。
             $receipt = ['video_status' => 'submission_unknown'];
@@ -165,7 +165,7 @@ final class ModelHubVideoTestService
             'reserved_points' => number_format((float)$call['reserved_points'], 2, '.', ''),
             'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
             'reason' => (string)$call['reason'],
-        ];
+        ] + array_intersect_key($result, ['size' => true, 'seconds' => true]);
     }
 
     private static function query(int $callId, int $userId): \think\db\Query

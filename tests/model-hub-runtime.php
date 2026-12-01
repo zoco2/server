@@ -460,13 +460,21 @@ PROMPT;
             && $imageBalance() === [30.0, 30.0], '不确定调用保留请求号，相同请求不再次生成');
 
         $videoPath = 'v1.model_hub/videoTest';
+        $modelsPath = 'v1.model_hub/videoTestModels';
         $statusPath = 'v1.model_hub/videoTestStatus';
         $contentPath = 'v1.model_hub/videoTestContent';
-        $videoInput = ['request_id' => 'video-1', 'prompt' => '  海边的日落  '];
+        $videoInput = ['request_id' => 'video-1', 'prompt' => '  海边的日落  ', 'size' => '1280x720', 'seconds' => 5];
         $db->name('tenant')->where('id', 2)->update(['point_balance' => 60]);
         $db->name('user')->where('id', 2)->update(['user_money' => 60]);
         $videoCallOffset = count($httpCalls);
         $videoRows = $db->name('model_hub_call')->count();
+        foreach ([['size' => null], ['seconds' => null], ['size' => 'auto'], ['size' => '0x720'], ['size' => ['1280x720']],
+            ['seconds' => -1], ['seconds' => 0], ['seconds' => 1.5], ['seconds' => true], ['seconds' => '4294967296']] as $invalidSpec) {
+            $input = array_filter(array_replace($videoInput, $invalidSpec), static fn($value) => $value !== null);
+            check($send($input, $token, path: $videoPath)['code'] === 0, '视频提交拒绝缺失或错误的尺寸和秒数');
+        }
+        check($db->name('model_hub_call')->count() === $videoRows && count($httpCalls) === $videoCallOffset
+            && $imageBalance() === [60.0, 60.0], '无效规格在预占和供应商派单前返回');
         $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
         $onlySecret = $send($videoInput, $token, path: $videoPath);
         unset($GLOBALS['modelHubEnv']['model_hub.notify_secret']);
@@ -481,15 +489,36 @@ PROMPT;
         $replies[] = [503, 'req_video_unknown', '', ['error' => ['code' => 'submission_unknown']], '/v1/videos/vid_three'];
         $replies[] = [404, 'req_rejected_video', '', ['error' => ['code' => 'webhook_not_found']]];
 
+        $offer = static fn(string $id, array $limits, bool $text = true, array $capabilities = ['video']): array => [
+            'id' => $id, 'name' => strtoupper($id), 'capabilities' => $capabilities,
+            'model_metadata' => ['video' => ['features' => ['text' => $text], 'limits' => $limits]],
+        ];
+        $wanLimits = ['sizes' => ['1280x720', 'auto', '720x1280', '1280x720'], 'min_seconds' => 2, 'max_seconds' => 30];
+        $arkLimits = ['sizes' => ['864x480'], 'min_seconds' => 4, 'max_seconds' => 15];
+        $catalog = ['object' => 'list', 'data' => [['id' => 'shared.video', 'providers' => [
+            $offer('bailian', $wanLimits), $offer('ark', $arkLimits), $offer('only_image', $arkLimits, true, ['image']),
+            $offer('only_first_frame', $arkLimits, false), $offer('missing_duration', ['sizes' => ['1280x720']]),
+            $offer('no_size', array_replace($arkLimits, ['sizes' => ['auto']])),
+            $offer('bad_range', array_replace($arkLimits, ['max_seconds' => 1])),
+        ]]]];
+        $catalogGets = [];
         $videoGets = [];
         $videoResponses = [
+            [200, 'application/json', json_encode($catalog, JSON_THROW_ON_ERROR)],
+            [401, 'application/json', '{"error":{"code":"invalid_api_key"}}'],
+            [200, 'application/json', '{}'],
+            [200, 'application/json', '{"object":"list","data":[]}'],
             [200, 'application/json', json_encode(['id' => 'vid_one', 'status' => 'in_progress'], JSON_THROW_ON_ERROR)],
             [200, 'application/octet-stream', "\x00\x00\x00\x18ftypmp42"],
             [200, 'application/json', json_encode(['id' => 'vid_two', 'status' => 'failed', 'error' => ['code' => 'video_failed']], JSON_THROW_ON_ERROR)],
             [200, 'application/json', json_encode(['id' => 'vid_three', 'status' => 'queued'], JSON_THROW_ON_ERROR)],
         ];
-        $GLOBALS['modelHubGet'] = static function (string $url, array $headers, array $options) use (&$videoGets, &$videoResponses): Response {
-            $videoGets[] = [$url, $headers, $options];
+        $GLOBALS['modelHubGet'] = static function (string $url, array $headers, array $options) use (&$catalogGets, &$videoGets, &$videoResponses): Response {
+            if ($url === 'https://hub.test/v1/models') {
+                $catalogGets[] = [$headers, $options];
+            } else {
+                $videoGets[] = [$url, $headers, $options];
+            }
             [$status, $type, $body] = array_shift($videoResponses);
             $response = new Response();
             $response->status_code = $status;
@@ -498,6 +527,20 @@ PROMPT;
             return $response;
         };
 
+        check($send([], method: 'GET', path: $modelsPath)['code'] === 0
+            && $send([], $token, path: $modelsPath)['msg'] === '仅支持 GET 请求' && $catalogGets === [],
+            '仅登录用户可用 GET 加载视频规格');
+        $catalogResponse = $send([], $token, 'GET', path: $modelsPath)['data'];
+        check($catalogResponse['models'] === [
+            ['provider' => 'bailian', 'provider_name' => 'BAILIAN', 'model' => 'shared.video', 'sizes' => ['1280x720', '720x1280'], 'min_seconds' => 2, 'max_seconds' => 30],
+            ['provider' => 'ark', 'provider_name' => 'ARK', 'model' => 'shared.video', 'sizes' => ['864x480'], 'min_seconds' => 4, 'max_seconds' => 15],
+        ] && $catalogGets[0][0]['Authorization'] === 'Bearer fixture-hub-key' && $catalogGets[0][1]['follow_redirects'] === false,
+            '从网关目录逐个供应商返回支持文生视频且规格完整的模型');
+        check(str_contains($send([], $token, 'GET', path: $modelsPath)['msg'], 'HTTP 401')
+            && $send([], $token, 'GET', path: $modelsPath)['msg'] === 'Model Hub 模型目录格式无效'
+            && $send([], $token, 'GET', path: $modelsPath)['data'] === ['models' => []]
+            && count($catalogGets) === 4 && $db->name('model_hub_call')->count() === $videoRows && $imageBalance() === [60.0, 60.0],
+            '目录报错与无可用规格可区分，加载不发生模型调用或预占');
         check($send($videoInput, path: $videoPath)['code'] === 0 && count($httpCalls) === $videoCallOffset,
             '视频生成沿用登录鉴权');
         $video = $send($videoInput, $token, path: $videoPath)['data'];
@@ -507,14 +550,17 @@ PROMPT;
             && $video['reserved_points'] === '10.00' && $video['charged_points'] === '0.00'
             && $video['gateway_video_id'] === 'vid_one' && $video['model_hub_request_id'] === 'req_video'
             && $video['provider'] === 'bailian' && $video['model'] === 'wan3.0-video' && $imageBalance() === [50.0, 50.0]
+            && $video['size'] === '1280x720' && $video['seconds'] === 5
             && $videoEndpoint === 'https://hub.test/v1/videos' && strlen($videoKey) === 64
             && $videoHeaders['x-model-hub-webhook-id'] === 'wh_fixture' && !isset($videoHeaders['x-model-hub-notify'])
             && !in_array('test-webhook-only-secret', $videoHeaders, true)
-            && $videoPayload === ['model' => 'wan3.0-video', 'prompt' => '海边的日落'],
+            && $videoPayload === ['model' => 'wan3.0-video', 'prompt' => '海边的日落', 'size' => '1280x720', 'seconds' => 5],
             '视频先预占再异步派单，仅发送已注册 Webhook ID 和固定幂等键');
-        check($send($videoInput, $token, path: $videoPath)['data'] === $video
+        check($send(array_replace($videoInput, ['seconds' => '5']), $token, path: $videoPath)['data'] === $video
             && $send(array_replace($videoInput, ['prompt' => '换一个']), $token, path: $videoPath)['code'] === 0
-            && count($httpCalls) === $videoCallOffset + 1, '视频重放和变更参数都不会重复派单');
+            && $send(array_replace($videoInput, ['size' => '720x1280']), $token, path: $videoPath)['code'] === 0
+            && $send(array_replace($videoInput, ['seconds' => 8]), $token, path: $videoPath)['code'] === 0
+            && count($httpCalls) === $videoCallOffset + 1 && count($catalogGets) === 4, '视频规格参与幂等校验，提交不必重复加载目录');
         $videoQuery = ['call_id' => $video['call_id']];
         check($send([], $sameTenantOtherToken, 'GET', path: $statusPath, query: $videoQuery)['code'] === 0
             && $dispatch([], $sameTenantOtherToken, 'GET', path: $contentPath, query: $videoQuery)->getCode() === 404
@@ -578,6 +624,7 @@ PROMPT;
         ]);
         $aged = $send([], $token, 'GET', path: $statusPath, query: $pendingQuery)['data'];
         check($aged['status'] === 'needs_review' && $aged['video_status'] === 'submission_unknown'
+            && !isset($aged['size']) && !isset($aged['seconds'])
             && $aged['gateway_video_id'] === '' && count($httpCalls) === $videoCallOffset + 4 && count($videoGets) === 4
             && $imageBalance() === [40.0, 40.0], '进程中断遗留的无任务号预占进入待核对，查询不会重新派单');
         $lateEvent = [

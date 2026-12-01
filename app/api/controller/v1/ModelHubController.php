@@ -8,6 +8,7 @@ use app\api\controller\BaseApiController;
 use app\common\service\model_hub\ModelHubChatClient;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubRuntimeService;
+use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubVideoTestService;
 use InvalidArgumentException;
 use RuntimeException;
@@ -143,6 +144,19 @@ final class ModelHubController extends BaseApiController
         return $this->data($data)->header(['Cache-Control' => 'no-store']);
     }
 
+    public function videoTestModels(): Json
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求');
+        }
+        try {
+            $models = ModelHubVideoTestService::client()->textVideoModels();
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        return $this->data(['models' => $models])->header(['Cache-Control' => 'no-store']);
+    }
+
     public function videoTest(): Json
     {
         if (!$this->request->isPost()) {
@@ -156,6 +170,8 @@ final class ModelHubController extends BaseApiController
         $prompt = $this->request->post('prompt');
         $provider = $this->request->post('provider', 'bailian');
         $model = $this->request->post('model', $provider === 'ark' ? 'doubao-seedance-2-0-fast-260128' : 'wan3.0-video');
+        $size = $this->request->post('size', null, null);
+        $seconds = $this->request->post('seconds', null, null);
         if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
             return $this->fail('request_id 必须是 1 至 64 位字母、数字或 . _ : -');
         }
@@ -163,13 +179,19 @@ final class ModelHubController extends BaseApiController
         if ($prompt === '' || mb_strlen($prompt, 'UTF-8') > 2000) {
             return $this->fail('请填写 1 至 2000 字的提示词');
         }
-        if (!is_string($provider) || !preg_match('/\A[a-z0-9_-]{1,64}\z/', $provider)
-            || !is_string($model) || !preg_match('/\A[a-zA-Z0-9._:-]{1,160}\z/', $model)
-        ) {
+        if (!ModelHubVideoClient::isRoute($provider, $model)) {
             return $this->fail('供应商或模型名称无效');
         }
+        if (!ModelHubVideoClient::isSize($size)) {
+            return $this->fail('请填写视频尺寸，格式为宽x高，例如 1280x720');
+        }
+        // 表单和 JSON 均可提交秒数，转成网关统一的 uint32 正整数。
+        if (!(is_int($seconds) || is_string($seconds)) || !preg_match('/\A[1-9][0-9]{0,9}\z/', (string)$seconds)
+            || (int)$seconds > 4294967295) {
+            return $this->fail('请填写有效的视频时长（正整数秒）');
+        }
         try {
-            $call = ModelHubVideoTestService::submit($userId, $requestId, $provider, $model, $prompt);
+            $call = ModelHubVideoTestService::submit($userId, $requestId, $provider, $model, $prompt, $size, (int)$seconds);
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }

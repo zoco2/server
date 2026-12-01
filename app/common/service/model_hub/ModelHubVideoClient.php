@@ -6,6 +6,7 @@ namespace app\common\service\model_hub;
 
 use InvalidArgumentException;
 use RuntimeException;
+use WpOrg\Requests\Exception as RequestException;
 use WpOrg\Requests\Requests;
 use WpOrg\Requests\Response;
 
@@ -15,7 +16,7 @@ final class ModelHubVideoClient
     private const MEDIA_LIMIT = 32 * 1024 * 1024;
     private const VIDEO_STATES = ['queued', 'in_progress', 'completed', 'failed'];
 
-    private string $endpoint;
+    private string $baseUrl;
     private string $apiKey;
 
     public function __construct(string $baseUrl, string $apiKey)
@@ -31,11 +32,68 @@ final class ModelHubVideoClient
             throw new InvalidArgumentException('Model Hub 地址或密钥配置无效');
         }
 
-        $this->endpoint = $baseUrl . '/v1/videos';
+        $this->baseUrl = $baseUrl . '/v1';
         $this->apiKey = $apiKey;
     }
 
-    public function submit(string $key, string $provider, string $model, string $prompt, string $webhookId): array
+    /** 公开目录按供应商分别声明规格，同一模型在不同供应商可以有不同的尺寸或时长。 */
+    public function textVideoModels(): array
+    {
+        try {
+            $response = Requests::get($this->baseUrl . '/models', $this->headers(), ['max_bytes' => 2 * 1024 * 1024] + self::options());
+        } catch (RequestException $error) {
+            throw new RuntimeException('无法连接 Model Hub 获取视频模型目录', 0, $error);
+        }
+        if ((int)$response->status_code !== 200) {
+            throw new RuntimeException('读取 Model Hub 视频模型目录失败（HTTP ' . (int)$response->status_code . '）');
+        }
+        $catalog = json_decode($response->body, true);
+        if (!is_array($catalog['data'] ?? null) || !array_is_list($catalog['data'])) {
+            throw new RuntimeException('Model Hub 模型目录格式无效');
+        }
+
+        $models = [];
+        foreach ($catalog['data'] as $entry) {
+            $model = $entry['id'] ?? null;
+            foreach ((array)($entry['providers'] ?? []) as $offer) {
+                $provider = $offer['id'] ?? null;
+                $video = $offer['model_metadata']['video'] ?? [];
+                $limits = $video['limits'] ?? [];
+                if (!self::isRoute($provider, $model) || !is_array($offer['capabilities'] ?? null)
+                    || !in_array('video', $offer['capabilities'], true) || ($video['features']['text'] ?? false) !== true
+                    || !is_array($limits['sizes'] ?? null) || !is_int($limits['min_seconds'] ?? null)
+                    || !is_int($limits['max_seconds'] ?? null) || $limits['min_seconds'] <= 0
+                    || $limits['max_seconds'] < $limits['min_seconds']) {
+                    continue;
+                }
+                $sizes = array_values(array_unique(array_filter($limits['sizes'], self::isSize(...))));
+                if ($sizes !== []) {
+                    $models[] = [
+                        'provider' => $provider,
+                        'provider_name' => is_string($offer['name'] ?? null) && $offer['name'] !== '' ? $offer['name'] : $provider,
+                        'model' => $model,
+                        'sizes' => $sizes,
+                        'min_seconds' => $limits['min_seconds'],
+                        'max_seconds' => $limits['max_seconds'],
+                    ];
+                }
+            }
+        }
+        return $models;
+    }
+
+    public static function isRoute(mixed $provider, mixed $model): bool
+    {
+        return is_string($provider) && preg_match('/\A[a-z0-9_-]{1,64}\z/', $provider) === 1
+            && is_string($model) && preg_match('/\A[a-zA-Z0-9._:-]{1,160}\z/', $model) === 1;
+    }
+
+    public static function isSize(mixed $size): bool
+    {
+        return is_string($size) && strlen($size) <= 64 && preg_match('/\A[1-9][0-9]*x[1-9][0-9]*\z/', $size) === 1;
+    }
+
+    public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId): array
     {
         $headers = $this->headers() + [
             'Content-Type' => 'application/json',
@@ -45,16 +103,18 @@ final class ModelHubVideoClient
         if ($webhookId !== '') {
             $headers['X-Model-Hub-Webhook-ID'] = $webhookId;
         }
-        $response = Requests::post($this->endpoint, $headers, json_encode([
+        $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode([
             'model' => $model,
             'prompt' => $prompt,
+            'size' => $size,
+            'seconds' => $seconds,
         ], JSON_THROW_ON_ERROR), self::options());
         return $this->receipt($response, 202);
     }
 
     public function status(string $videoId): array
     {
-        $response = Requests::get($this->endpoint . '/' . self::videoId($videoId), $this->headers(), self::options());
+        $response = Requests::get($this->baseUrl . '/videos/' . self::videoId($videoId), $this->headers(), self::options());
         return $this->receipt($response, 200, $videoId);
     }
 
@@ -62,7 +122,7 @@ final class ModelHubVideoClient
     public function content(string $videoId): array
     {
         $response = Requests::get(
-            $this->endpoint . '/' . self::videoId($videoId) . '/content',
+            $this->baseUrl . '/videos/' . self::videoId($videoId) . '/content',
             ['Authorization' => 'Bearer ' . $this->apiKey, 'Accept' => 'video/*, application/octet-stream'],
             ['max_bytes' => self::MEDIA_LIMIT, 'timeout' => 90] + self::options()
         );
