@@ -23,6 +23,11 @@ namespace WpOrg\Requests {
         {
             return ($GLOBALS['modelHubPost'])($url, $headers, $body, $options);
         }
+
+        public static function get(string $url, array $headers, array $options): Response
+        {
+            return ($GLOBALS['modelHubGet'])($url, $headers, $options);
+        }
     }
 }
 
@@ -165,19 +170,24 @@ namespace {
     $cache = $app->cache->store();
     $token = 'model-hub-fixture';
     $cacheKey = 'token_user_' . $token;
+    $sameTenantOtherToken = 'model-hub-other-user';
+    $otherCacheKey = 'token_user_' . $sameTenantOtherToken;
     $cache->set($cacheKey, ['user_id' => 2, 'tenant_id' => 2, 'expire_time' => time() + 3600], 3600);
-    $send = static function (
-        array $body, string $token = '', string $method = 'POST', int $tenantId = 2, string $path = 'v1.model_hub/chatTest'
-    ) use ($app): array {
+    $cache->set($otherCacheKey, ['user_id' => 3, 'tenant_id' => 2, 'expire_time' => time() + 3600], 3600);
+    $dispatch = static function (
+        array $body, string $token = '', string $method = 'POST', int $tenantId = 2, string $path = 'v1.model_hub/chatTest',
+        array $headers = [], array $query = []
+    ) use ($app): \think\Response {
         $request = new \app\Request();
         $request->tenantId = $tenantId;
         $request->setMethod($method)->setPathinfo('api/' . $path);
-        $request->withHeader(['content-type' => 'application/json', 'token' => $token]);
+        $request->withHeader($headers + ['content-type' => 'application/json', 'token' => $token]);
+        $request->withGet($query);
         $request->withInput(json_encode($body, JSON_THROW_ON_ERROR));
         $GLOBALS['modelHubRequest'] = $request;
         $app->instance('request', $request);
 
-        $response = (new \app\common\http\middleware\OpenGatewayMiddleware())->handle(
+        return (new \app\common\http\middleware\OpenGatewayMiddleware())->handle(
             $request,
             static function ($request) use ($app, $path) {
                 // 多应用路由收到的是去掉 /api 前缀的相对路径。
@@ -185,8 +195,10 @@ namespace {
                 return $app->route->dispatch($request);
             }
         );
-        return json_decode($response->getContent(), true, 512, JSON_THROW_ON_ERROR);
     };
+    $send = static fn(array $body, string $token = '', string $method = 'POST', int $tenantId = 2,
+        string $path = 'v1.model_hub/chatTest', array $query = []): array =>
+        json_decode($dispatch($body, $token, $method, $tenantId, $path, query: $query)->getContent(), true, 512, JSON_THROW_ON_ERROR);
 
     $completion = [
         'id' => 'chat-fixture',
@@ -202,13 +214,16 @@ namespace {
     $httpCalls = [];
     $GLOBALS['modelHubPost'] = static function (string $url, array $headers, string $body, array $options) use (&$replies, &$httpCalls): Response {
         $httpCalls[] = [$url, array_change_key_case($headers), json_decode($body, true, 512, JSON_THROW_ON_ERROR), $options];
-        [$status, $id, $source, $body] = array_shift($replies);
+        [$status, $id, $source, $body] = $reply = array_shift($replies);
         $response = new Response();
         $response->status_code = $status;
         $response->success = $status === 200;
         $response->headers['x-request-id'] = $id;
         if ($source !== '') {
             $response->headers['x-model-hub-usage-source'] = $source;
+        }
+        if (isset($reply[4])) {
+            $response->headers['location'] = $reply[4];
         }
         $response->body = json_encode($body, JSON_THROW_ON_ERROR);
         return $response;
@@ -384,6 +399,206 @@ PROMPT;
             && !isset($titlesPending['titles']) && $titlesPending['model_hub_request_id'] === 'req_titles_unconfirmed',
             '标题生成缺少可信用量时保留原预占供核对');
 
+        $imagePath = 'v1.model_hub/imageTest';
+        $imageInput = ['request_id' => 'frontend-1', 'prompt' => '  生成一张海报  '];
+        $imageCallOffset = count($httpCalls);
+        check($send($imageInput, path: $imagePath)['code'] === 0, '生图使用当前登录鉴权');
+        check($send($imageInput, $token, 'GET', path: $imagePath)['msg'] === '仅支持 POST 请求', '生图拒绝 GET');
+        check($send(array_replace($imageInput, ['prompt' => str_repeat('字', 2001)]), $token, path: $imagePath)['code'] === 0
+            && count($httpCalls) === $imageCallOffset, '无效生图参数不发往网关');
+
+        // 每张测试图 10 点。重置为足以覆盖多种结算分支的余额。
+        $GLOBALS['modelHubEnv']['model_hub.base_url'] = 'https://hub.test/';
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 70]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 70]);
+        $imageBalance = static fn(): array => [
+            (float)$db->name('tenant')->where('id', 2)->value('point_balance'),
+            (float)$db->name('user')->where('id', 2)->value('user_money'),
+        ];
+        $imageURL = 'https://oss.example.test/example.png?signature=fixture';
+        $replies[] = [200, 'req_image', '', ['created' => 123, 'data' => [['id' => 'img_fixture', 'url' => $imageURL]]]];
+        $replies[] = [200, 'req_image_no_archive', '', ['created' => 123, 'data' => [['url' => 'https://cdn.example.test/sample.png']]]];
+        $replies[] = [402, 'req_image_balance', '', ['error' => ['code' => 'insufficient_balance']]];
+        $replies[] = [502, 'req_image_archive', '', ['error' => ['code' => 'object_storage_error']]];
+        $replies[] = [200, 'req_image_invalid', '', ['created' => 123, 'data' => [['url' => 'javascript:alert(1)']]]];
+
+        $image = $send($imageInput, $token, path: $imagePath)['data'];
+        check($image['status'] === 'settled' && $image['reason'] === '' && $image['call_id'] !== $data['call_id']
+            && $image['request_id'] === 'frontend-1' && $image['model_hub_request_id'] === 'req_image'
+            && $image['estimated_units'] === 1 && $image['actual_units'] === 1 && $image['reserved_points'] === '10.00'
+            && $image['charged_points'] === '10.00' && $image['images'] === [['url' => $imageURL, 'id' => 'img_fixture']]
+            && $imageBalance() === [60.0, 60.0] && !str_contains(json_encode($image), 'fixture-hub-key'),
+            '接口返回可预览图片，按实际一张结算，密钥只留在 Server');
+        [$imageEndpoint, $imageHeaders, $imagePayload, $imageOptions] = $httpCalls[$imageCallOffset];
+        check($imageEndpoint === 'https://hub.test/v1/images/generations'
+            && $imageHeaders['authorization'] === 'Bearer fixture-hub-key' && $imageHeaders['x-model-hub-provider'] === 'bailian'
+            && $imagePayload === ['model' => 'qwen-image-3.0-pro', 'prompt' => '生成一张海报', 'n' => 1, 'response_format' => 'url']
+            && $imageOptions['connect_timeout'] === 5 && $imageOptions['timeout'] === 120
+            && $imageOptions['follow_redirects'] === false, '使用固定供应商、模型及单张 URL 输出格式');
+        check($send($imageInput, $token, path: $imagePath)['data'] === $image
+            && $send(array_replace($imageInput, ['prompt' => '换一张']), $token, path: $imagePath)['code'] === 0
+            && count($httpCalls) === $imageCallOffset + 1 && $imageBalance() === [60.0, 60.0],
+            '相同请求重放复用图片和账单，同请求号拒绝不同提示词');
+
+        $nextImage = static fn(string $requestId): array =>
+            $send(array_replace($imageInput, ['request_id' => $requestId]), $token, path: $imagePath)['data'];
+        $noArchive = $nextImage('image-no-archive');
+        check($noArchive['status'] === 'settled' && $noArchive['images'] === [['url' => 'https://cdn.example.test/sample.png']]
+            && $imageBalance() === [50.0, 50.0], '无归档时可以预览上游 HTTPS 地址');
+        $rejectedImage = $nextImage('image-balance');
+        check($rejectedImage['status'] === 'refunded' && $rejectedImage['reason'] === 'insufficient_balance'
+            && !isset($rejectedImage['images']) && $imageBalance() === [50.0, 50.0], '明确拒绝释放整笔预占');
+        $unknownImage = $nextImage('image-archive');
+        $invalidImage = $nextImage('image-invalid');
+        foreach ([$unknownImage, $invalidImage] as $needsReview) {
+            check($needsReview['status'] === 'needs_review' && $needsReview['reason'] === 'upstream_unknown'
+                && $needsReview['actual_units'] === null && $needsReview['charged_points'] === '0.00'
+                && !isset($needsReview['images']), '归档失败或图片链接无效时保留预占，不展示图片或确认扣费');
+        }
+        check($unknownImage['model_hub_request_id'] === 'req_image_archive'
+            && $nextImage('image-archive') === $unknownImage && count($httpCalls) === $imageCallOffset + 5
+            && $imageBalance() === [30.0, 30.0], '不确定调用保留请求号，相同请求不再次生成');
+
+        $videoPath = 'v1.model_hub/videoTest';
+        $statusPath = 'v1.model_hub/videoTestStatus';
+        $contentPath = 'v1.model_hub/videoTestContent';
+        $videoInput = ['request_id' => 'video-1', 'prompt' => '  海边的日落  '];
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 60]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 60]);
+        $videoCallOffset = count($httpCalls);
+        $videoRows = $db->name('model_hub_call')->count();
+        $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
+        $onlySecret = $send($videoInput, $token, path: $videoPath);
+        unset($GLOBALS['modelHubEnv']['model_hub.notify_secret']);
+        $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'] = 'wh_fixture';
+        $onlyId = $send($videoInput, $token, path: $videoPath);
+        check($onlySecret['code'] === 0 && $onlyId === $onlySecret && str_contains($onlyId['msg'], 'NOTIFY_WEBHOOK_ID')
+            && $db->name('model_hub_call')->count() === $videoRows && count($httpCalls) === $videoCallOffset
+            && $imageBalance() === [60.0, 60.0], '回调 ID 或密钥缺失时，在创建调用和预占前拒绝');
+        $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
+        $replies[] = [202, 'req_video', '', ['id' => 'vid_one', 'status' => 'queued']];
+        $replies[] = [202, 'req_failed_video', '', ['id' => 'vid_two', 'status' => 'queued']];
+        $replies[] = [503, 'req_video_unknown', '', ['error' => ['code' => 'submission_unknown']], '/v1/videos/vid_three'];
+        $replies[] = [404, 'req_rejected_video', '', ['error' => ['code' => 'webhook_not_found']]];
+
+        $videoGets = [];
+        $videoResponses = [
+            [200, 'application/json', json_encode(['id' => 'vid_one', 'status' => 'in_progress'], JSON_THROW_ON_ERROR)],
+            [200, 'application/octet-stream', "\x00\x00\x00\x18ftypmp42"],
+            [200, 'application/json', json_encode(['id' => 'vid_two', 'status' => 'failed', 'error' => ['code' => 'video_failed']], JSON_THROW_ON_ERROR)],
+            [200, 'application/json', json_encode(['id' => 'vid_three', 'status' => 'queued'], JSON_THROW_ON_ERROR)],
+        ];
+        $GLOBALS['modelHubGet'] = static function (string $url, array $headers, array $options) use (&$videoGets, &$videoResponses): Response {
+            $videoGets[] = [$url, $headers, $options];
+            [$status, $type, $body] = array_shift($videoResponses);
+            $response = new Response();
+            $response->status_code = $status;
+            $response->headers['content-type'] = $type;
+            $response->body = $body;
+            return $response;
+        };
+
+        check($send($videoInput, path: $videoPath)['code'] === 0 && count($httpCalls) === $videoCallOffset,
+            '视频生成沿用登录鉴权');
+        $video = $send($videoInput, $token, path: $videoPath)['data'];
+        [$videoEndpoint, $videoHeaders, $videoPayload] = $httpCalls[$videoCallOffset];
+        $videoKey = $videoHeaders['idempotency-key'] ?? '';
+        check($video['request_id'] === 'video-1' && $video['status'] === 'reserved' && $video['video_status'] === 'queued'
+            && $video['reserved_points'] === '10.00' && $video['charged_points'] === '0.00'
+            && $video['gateway_video_id'] === 'vid_one' && $video['model_hub_request_id'] === 'req_video'
+            && $video['provider'] === 'bailian' && $video['model'] === 'wan3.0-video' && $imageBalance() === [50.0, 50.0]
+            && $videoEndpoint === 'https://hub.test/v1/videos' && strlen($videoKey) === 64
+            && $videoHeaders['x-model-hub-webhook-id'] === 'wh_fixture' && !isset($videoHeaders['x-model-hub-notify'])
+            && !in_array('test-webhook-only-secret', $videoHeaders, true)
+            && $videoPayload === ['model' => 'wan3.0-video', 'prompt' => '海边的日落'],
+            '视频先预占再异步派单，仅发送已注册 Webhook ID 和固定幂等键');
+        check($send($videoInput, $token, path: $videoPath)['data'] === $video
+            && $send(array_replace($videoInput, ['prompt' => '换一个']), $token, path: $videoPath)['code'] === 0
+            && count($httpCalls) === $videoCallOffset + 1, '视频重放和变更参数都不会重复派单');
+        $videoQuery = ['call_id' => $video['call_id']];
+        check($send([], $sameTenantOtherToken, 'GET', path: $statusPath, query: $videoQuery)['code'] === 0
+            && $dispatch([], $sameTenantOtherToken, 'GET', path: $contentPath, query: $videoQuery)->getCode() === 404
+            && $send([], $token, 'GET', 1, $statusPath, $videoQuery)['code'] === 0 && $videoGets === [],
+            '查询和媒体下载都先校验用户和租户归属');
+        check($send([], $token, 'GET', path: $statusPath, query: $videoQuery)['data']['video_status'] === 'in_progress'
+            && $imageBalance() === [50.0, 50.0], '网关轮询更新进行中状态，不提前结算');
+
+        $callback = static function (
+            array $event, string $signatureSecret = 'test-webhook-only-secret', int $offset = 0, string $webhookId = 'wh_fixture'
+        ) use ($dispatch): int {
+            $timestamp = (string)(time() + $offset);
+            $body = json_encode($event, JSON_THROW_ON_ERROR);
+            return $dispatch($event, tenantId: 0, path: 'v1.model_hub/notify', headers: [
+                'x-model-hub-webhook-id' => $webhookId,
+                'x-model-hub-timestamp' => $timestamp,
+                'x-model-hub-signature' => hash_hmac('sha256', $timestamp . '.' . $body, $signatureSecret),
+            ])->getCode();
+        };
+        $event = ['event_id' => 'evt_one', 'type' => 'video.completed', 'request_key' => $videoKey, 'video_id' => 'vid_one', 'status' => 'completed'];
+        check($callback($event, 'invalid') === 401 && $callback($event, offset: -360) === 401
+            && $callback($event, webhookId: 'wh_someone_else') === 401
+            && $callback(array_replace($event, ['video_id' => 'vid_wrong'])) === 409 && $imageBalance() === [50.0, 50.0],
+            '回调拒绝错误签名、过期时间、不一致的 Webhook ID 和视频 ID');
+        check($callback($event) === 204 && $callback($event) === 204, '合法回调及重放均成功确认');
+        $done = $send([], $token, 'GET', path: $statusPath, query: $videoQuery)['data'];
+        check($done['status'] === 'settled' && $done['video_status'] === 'completed'
+            && $done['charged_points'] === '10.00' && $imageBalance() === [50.0, 50.0] && count($videoGets) === 1,
+            '回调结算后轮询直接读取同一终态，重复回调不扣第二笔');
+        $media = $dispatch([], $token, 'GET', path: $contentPath, query: $videoQuery);
+        check($media->getCode() === 200 && $media->getHeader('Content-Type') === 'video/mp4'
+            && $media->getHeader('Cache-Control') === 'private, no-store' && $media->getContent() === "\x00\x00\x00\x18ftypmp42"
+            && $videoGets[1][0] === 'https://hub.test/v1/videos/vid_one/content'
+            && $videoGets[1][1]['Authorization'] === 'Bearer fixture-hub-key'
+            && $videoGets[1][2]['follow_redirects'] === false, '已结算视频可通过所有者接口获取二进制内容');
+
+        $nextVideo = static fn(string $id): array =>
+            $send(array_replace($videoInput, ['request_id' => $id]), $token, path: $videoPath)['data'];
+        $failedVideo = $nextVideo('video-2');
+        $failed = $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $failedVideo['call_id']])['data'];
+        $failedKey = $httpCalls[$videoCallOffset + 1][1]['idempotency-key'];
+        $failedEvent = ['event_id' => 'evt_two', 'type' => 'video.failed', 'request_key' => $failedKey, 'video_id' => 'vid_two', 'status' => 'failed'];
+        check($failed['status'] === 'refunded' && $failed['charged_points'] === '0.00'
+            && $callback($failedEvent) === 204 && $imageBalance() === [50.0, 50.0],
+            '轮询先发现失败时退回预占，随后到达的回调不会再次退款');
+        $pendingVideo = $nextVideo('video-3');
+        check($pendingVideo['status'] === 'needs_review' && $pendingVideo['gateway_video_id'] === 'vid_three'
+            && $pendingVideo['reason'] === 'submission_unknown' && $nextVideo('video-3') === $pendingVideo
+            && count($httpCalls) === $videoCallOffset + 3 && $imageBalance() === [40.0, 40.0],
+            '不明确的派单保留回执定位和预占，同请求不重新生成');
+        $pendingQuery = ['call_id' => $pendingVideo['call_id']];
+        check($send([], $token, 'GET', path: $statusPath, query: $pendingQuery)['data'] === $pendingVideo,
+            '网关仅显示本地排队时不能解除未知受理状态');
+        $rejectedVideo = $nextVideo('video-4');
+        check($rejectedVideo['status'] === 'refunded' && $rejectedVideo['reason'] === 'webhook_not_found'
+            && $imageBalance() === [40.0, 40.0], '网关拒绝通知配置时确认未派单并退回预占');
+        // 模拟进程在保存上游响应前退出，原调用与预占仍在库中。
+        $db->name('model_hub_call')->where('id', $pendingVideo['call_id'])->update([
+            'status' => 'running', 'reason' => '', 'create_time' => time() - 61,
+            'result' => json_encode(['request_id' => 'video-3', 'provider' => 'bailian', 'video_status' => 'queued'], JSON_THROW_ON_ERROR),
+        ]);
+        $aged = $send([], $token, 'GET', path: $statusPath, query: $pendingQuery)['data'];
+        check($aged['status'] === 'needs_review' && $aged['video_status'] === 'submission_unknown'
+            && $aged['gateway_video_id'] === '' && count($httpCalls) === $videoCallOffset + 4 && count($videoGets) === 4
+            && $imageBalance() === [40.0, 40.0], '进程中断遗留的无任务号预占进入待核对，查询不会重新派单');
+        $lateEvent = [
+            'event_id' => 'evt_three', 'type' => 'video.completed', 'request_key' => $httpCalls[$videoCallOffset + 2][1]['idempotency-key'],
+            'video_id' => 'vid_three', 'status' => 'completed',
+        ];
+        check($callback($lateEvent) === 204, '唯有有效晚到回调能补记遗留调用单的视频 ID');
+        $recovered = $send([], $token, 'GET', path: $statusPath, query: $pendingQuery)['data'];
+        check($recovered['status'] === 'settled' && $recovered['gateway_video_id'] === 'vid_three'
+            && $recovered['charged_points'] === '10.00' && $imageBalance() === [40.0, 40.0],
+            '有效晚到回调认领原调用单，按已有预占完成结算');
+        unset($GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'], $GLOBALS['modelHubEnv']['model_hub.notify_secret']);
+        $replies[] = [202, 'req_video_no_webhook', '', ['id' => 'vid_four', 'status' => 'queued']];
+        $videoResponses[] = [200, 'application/json', json_encode(['id' => 'vid_four', 'status' => 'completed'], JSON_THROW_ON_ERROR)];
+        $noWebhook = $nextVideo('video-5');
+        $unsignedStatus = $callback($lateEvent);
+        $polled = $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $noWebhook['call_id']])['data'];
+        check($noWebhook['status'] === 'reserved' && !isset($httpCalls[$videoCallOffset + 4][1]['x-model-hub-webhook-id'])
+            && $unsignedStatus === 401 && $polled['status'] === 'settled' && $imageBalance() === [30.0, 30.0],
+            '两项留空时可提交并轮询视频，通知入口仍要求登记验签');
+
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
         check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),
@@ -393,9 +608,10 @@ PROMPT;
             '分表租户能更新共享表中的本租户调用单');
     } finally {
         $cache->delete($cacheKey);
+        $cache->delete($otherCacheKey);
         if (is_dir($cachePath)) {
             rmdir($cachePath);
         }
     }
-    echo "PASS: Model Hub v1 对话与文案路由、请求格式、实报用量结算和失败处理\n";
+    echo "PASS: Model Hub v1 对话、文案和媒体路由、预占结算、回调和下载\n";
 }
