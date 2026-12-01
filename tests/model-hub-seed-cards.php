@@ -136,7 +136,7 @@ namespace {
             ...array_map(static fn (int $index): string => ($index + 5) . '. ' . $titles[$index], range(0, 4)),
         ]),
         json_encode([$titles[5]], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-        "1. #短\n2、#" . str_repeat('长', 16) . "\n3) ＃手冲体验\n4. 河岸周末",
+        "1. #短\n2、#" . str_repeat('长', 16) . "\n3) ＃手冲体验\n4. # 手冲体验\n5. 河岸周末",
     ];
     $httpCalls = [];
     $GLOBALS['seedCardFixturePost'] = static function (string $url, array $headers, string $body, array $options) use (
@@ -233,12 +233,13 @@ namespace {
             && $db->name('model_hub_call')->where($owner + ['status' => 'needs_review', 'reason' => 'upstream_unknown'])->count() === 1,
             '未确认受理的第二批保留预占供核对');
 
-        $replies = [$paragraph];
+        // 整批裁到 400 字会把最后一条裁成看似合规的 24 字标题。
+        $replies = [str_repeat('长', 375) . "\n" . str_repeat('字', 55)];
         check($send('submit', 'POST', $copy, $token)['data']['status'] === 'pending', '提交需要分两批的文案任务');
         $GLOBALS['seedCardFixtureRequest'] = $workerRequest;
         $app->instance('request', $workerRequest);
         check(ModelHubSeedCardJobService::work() && !ModelHubSeedCardJobService::work(),
-            '首批只返回长段落时停止，后续 Worker 不补发或重试');
+            '首批只返回超长内容时停止，后续 Worker 不补发或重试');
         $invalidCopy = $send('status', 'GET', ['store_id' => 8, 'mode' => 'copy'], $token)['data'];
         check($invalidCopy['status'] === 'failed' && $invalidCopy['items'] === []
             && $db->name('merchant_copy')->where($owner)->count() === 6
