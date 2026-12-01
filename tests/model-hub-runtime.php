@@ -21,11 +21,23 @@ namespace WpOrg\Requests {
     {
         public static function post(string $url, array $headers, string $body, array $options): Response
         {
+            if ($url === 'https://hub.test/v1/billing/quote') {
+                return ($GLOBALS['modelHubQuote'])($headers, $body, $options);
+            }
             return ($GLOBALS['modelHubPost'])($url, $headers, $body, $options);
         }
 
         public static function get(string $url, array $headers, array $options): Response
         {
+            if (str_starts_with($url, 'https://hub.test/v1/billing/charges/')) {
+                return ($GLOBALS['modelHubCharge'])(basename($url), $headers, $options);
+            }
+            if (str_starts_with($url, 'https://hub.test/v1/images/tasks/')) {
+                return ($GLOBALS['modelHubImageTask'])(basename($url), $headers, $options);
+            }
+            if ($url === 'https://hub.test/v1/images/tasks') {
+                return ($GLOBALS['modelHubImageLookup'])($headers, $options);
+            }
             return ($GLOBALS['modelHubGet'])($url, $headers, $options);
         }
     }
@@ -212,6 +224,48 @@ namespace {
         [502, 'req_unknown', '', ['error' => ['code' => 'upstream_error']]],
     ];
     $httpCalls = [];
+    $quoteCalls = [];
+    $chargeCalls = [];
+    $quoteNano = 100_000_000;
+    $quoteStatus = 200;
+    $jsonResponse = static function (int $status, array $body): Response {
+        $response = new Response();
+        $response->status_code = $status;
+        $response->success = $status >= 200 && $status < 300;
+        $response->body = json_encode($body, JSON_THROW_ON_ERROR);
+        return $response;
+    };
+    $GLOBALS['modelHubQuote'] = static function (array $headers, string $body, array $options)
+        use (&$quoteCalls, &$quoteNano, &$quoteStatus, $jsonResponse): Response {
+        $headers = array_change_key_case($headers);
+        $spec = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+        $quoteCalls[] = [$headers, $spec, $options];
+        return $jsonResponse($quoteStatus, [
+            'estimated_amount_nano' => (string)$quoteNano, 'sku_id' => 'sku_' . $spec['capability'],
+            'price_version' => 7, 'provider' => $headers['x-model-hub-provider'] ?? '',
+        ]);
+    };
+    $bill = static function (string $id, string $requestId, string $status, ?int $nano = null): array {
+        $data = ['id' => $id, 'request_id' => $requestId, 'status' => $status];
+        if ($nano !== null) {
+            $data['charged_amount_nano'] = (string)$nano;
+        }
+        return $data;
+    };
+    $charges = [
+        'req_image' => $bill('req_image', 'req_image', 'settled', 100_000_000),
+        'req_image_no_archive' => $bill('req_image_no_archive', 'req_image_no_archive', 'settled', 100_000_000),
+        'vid_one' => $bill('vid_one', 'req_video', 'settled', 100_000_000),
+        'vid_two' => $bill('vid_two', 'req_failed_video', 'released', 0),
+        'vid_four' => $bill('vid_four', 'req_video_no_webhook', 'settled', 100_000_000),
+    ];
+    $GLOBALS['modelHubCharge'] = static function (string $id, array $headers, array $options)
+        use (&$chargeCalls, &$charges, $jsonResponse): Response {
+        $chargeCalls[] = $id;
+        check($headers['Authorization'] === 'Bearer fixture-hub-key' && $options['follow_redirects'] === false,
+            '最终账单查询须携带网关密钥，凭据不得随重定向转发');
+        return isset($charges[$id]) ? $jsonResponse(200, $charges[$id]) : $jsonResponse(404, []);
+    };
     $GLOBALS['modelHubPost'] = static function (string $url, array $headers, string $body, array $options) use (&$replies, &$httpCalls): Response {
         $httpCalls[] = [$url, array_change_key_case($headers), json_decode($body, true, 512, JSON_THROW_ON_ERROR), $options];
         [$status, $id, $source, $body] = $reply = array_shift($replies);
@@ -407,7 +461,7 @@ PROMPT;
         check($send(array_replace($imageInput, ['prompt' => str_repeat('字', 2001)]), $token, path: $imagePath)['code'] === 0
             && count($httpCalls) === $imageCallOffset, '无效生图参数不发往网关');
 
-        // 每张测试图 10 点。重置为足以覆盖多种结算分支的余额。
+        // 此处网关报价和最终账单都为 10 点。后面另测实际差价。
         $GLOBALS['modelHubEnv']['model_hub.base_url'] = 'https://hub.test/';
         $db->name('tenant')->where('id', 2)->update(['point_balance' => 70]);
         $db->name('user')->where('id', 2)->update(['user_money' => 70]);
@@ -416,13 +470,43 @@ PROMPT;
             (float)$db->name('user')->where('id', 2)->value('user_money'),
         ];
         $imageURL = 'https://oss.example.test/example.png?signature=fixture';
-        $replies[] = [200, 'req_image', '', ['created' => 123, 'data' => [['id' => 'img_fixture', 'url' => $imageURL]]]];
-        $replies[] = [200, 'req_image_no_archive', '', ['created' => 123, 'data' => [['url' => 'https://cdn.example.test/sample.png']]]];
+        $imageTaskReply = static fn(string $requestId, array $images = [], string $state = 'completed'): array => [
+            202, $requestId, '', ['id' => 'imgt_' . substr($requestId, 4), 'request_id' => $requestId, 'status' => $state, 'data' => $images],
+        ];
+        $imageTaskGets = [];
+        $imageTasks = [];
+        $imageLookupKeys = [];
+        $imageTasksByKey = [];
+        $GLOBALS['modelHubImageLookup'] = static function (array $headers, array $options) use (&$imageLookupKeys, &$imageTasksByKey, $jsonResponse): Response {
+            $key = $headers['Idempotency-Key'] ?? '';
+            check($headers['Authorization'] === 'Bearer fixture-hub-key' && preg_match('/\A[a-f0-9]{64}\z/', $key)
+                && !$options['follow_redirects'], '按原幂等键查询需要携带网关 Key');
+            $imageLookupKeys[] = $key;
+            return isset($imageTasksByKey[$key]) ? $jsonResponse(200, $imageTasksByKey[$key]) : $jsonResponse(404, []);
+        };
+        $GLOBALS['modelHubImageTask'] = static function (string $id, array $headers, array $options) use (&$imageTaskGets, &$imageTasks, $jsonResponse): Response {
+            $imageTaskGets[] = $id;
+            check($headers['Authorization'] === 'Bearer fixture-hub-key' && !$options['follow_redirects'], '服务端凭原 Key 查询图片任务');
+            return isset($imageTasks[$id]) ? $jsonResponse(200, $imageTasks[$id]) : $jsonResponse(404, []);
+        };
+        $imageStatusPath = 'v1.model_hub/imageTestStatus';
+        check($send([], $token, 'GET', path: $imageStatusPath)['data'] === [], '尚无图片任务时最新记录为空');
+        $replies[] = $imageTaskReply('req_image', [], 'queued');
+        $replies[] = $imageTaskReply('req_image_no_archive', [['url' => 'https://cdn.example.test/sample.png']]);
         $replies[] = [402, 'req_image_balance', '', ['error' => ['code' => 'insufficient_balance']]];
         $replies[] = [502, 'req_image_archive', '', ['error' => ['code' => 'object_storage_error']]];
-        $replies[] = [200, 'req_image_invalid', '', ['created' => 123, 'data' => [['url' => 'javascript:alert(1)']]]];
+        $replies[] = $imageTaskReply('req_image_invalid', [['url' => 'javascript:alert(1)']]);
 
-        $image = $send($imageInput, $token, path: $imagePath)['data'];
+        $queued = $send($imageInput, $token, path: $imagePath)['data'];
+        check($queued['status'] === 'reserved' && $queued['image_status'] === 'queued'
+            && $queued['gateway_image_task_id'] === 'imgt_image' && $imageTaskGets === []
+            && $send([], $sameTenantOtherToken, 'GET', path: $imageStatusPath)['data'] === [],
+            '提交即返回网关任务号，其他登录用户无法恢复此任务');
+        $imageTasks['imgt_image'] = $imageTaskReply('req_image', [], 'in_progress')[3];
+        check($send([], $token, 'GET', path: $imageStatusPath)['data']['image_status'] === 'in_progress',
+            '重新打开页面可从最新图片任务恢复生成进度');
+        $imageTasks['imgt_image'] = $imageTaskReply('req_image', [['id' => 'img_fixture', 'url' => $imageURL]])[3];
+        $image = $send([], $token, 'GET', path: $imageStatusPath)['data'];
         check($image['status'] === 'settled' && $image['reason'] === '' && $image['call_id'] !== $data['call_id']
             && $image['request_id'] === 'frontend-1' && $image['model_hub_request_id'] === 'req_image'
             && $image['estimated_units'] === 1 && $image['actual_units'] === 1 && $image['reserved_points'] === '10.00'
@@ -430,10 +514,15 @@ PROMPT;
             && $imageBalance() === [60.0, 60.0] && !str_contains(json_encode($image), 'fixture-hub-key'),
             '接口返回可预览图片，按实际一张结算，密钥只留在 Server');
         [$imageEndpoint, $imageHeaders, $imagePayload, $imageOptions] = $httpCalls[$imageCallOffset];
-        check($imageEndpoint === 'https://hub.test/v1/images/generations'
+        [$quoteHeaders, $quoteSpec, $quoteOptions] = $quoteCalls[0];
+        check($quoteSpec === ['capability' => 'image', 'model' => 'qwen-image-3.0-pro', 'n' => 1]
+            && $quoteHeaders['authorization'] === 'Bearer fixture-hub-key' && $quoteHeaders['x-model-hub-provider'] === 'bailian'
+            && $quoteOptions['follow_redirects'] === false && $chargeCalls === ['req_image'],
+            '生图按选定供应商、模型和张数报价，并按网关请求号取真实账单');
+        check($imageEndpoint === 'https://hub.test/v1/images/tasks' && strlen($imageHeaders['idempotency-key']) === 64
             && $imageHeaders['authorization'] === 'Bearer fixture-hub-key' && $imageHeaders['x-model-hub-provider'] === 'bailian'
             && $imagePayload === ['model' => 'qwen-image-3.0-pro', 'prompt' => '生成一张海报', 'n' => 1, 'response_format' => 'url']
-            && $imageOptions['connect_timeout'] === 5 && $imageOptions['timeout'] === 120
+            && $imageOptions['connect_timeout'] === 5 && $imageOptions['timeout'] === 30
             && $imageOptions['follow_redirects'] === false, '使用固定供应商、模型及单张 URL 输出格式');
         check($send($imageInput, $token, path: $imagePath)['data'] === $image
             && $send(array_replace($imageInput, ['prompt' => '换一张']), $token, path: $imagePath)['code'] === 0
@@ -544,6 +633,10 @@ PROMPT;
         check($send($videoInput, path: $videoPath)['code'] === 0 && count($httpCalls) === $videoCallOffset,
             '视频生成沿用登录鉴权');
         $video = $send($videoInput, $token, path: $videoPath)['data'];
+        [$quoteHeaders, $quoteSpec] = end($quoteCalls);
+        check($quoteHeaders['x-model-hub-provider'] === 'bailian' && $quoteSpec === [
+            'capability' => 'video', 'model' => 'wan3.0-video', 'size' => '1280x720', 'seconds' => 5,
+        ], '视频按生成所选供应商、模型、尺寸和时长取报价');
         [$videoEndpoint, $videoHeaders, $videoPayload] = $httpCalls[$videoCallOffset];
         $videoKey = $videoHeaders['idempotency-key'] ?? '';
         check($video['request_id'] === 'video-1' && $video['status'] === 'reserved' && $video['video_status'] === 'queued'
@@ -620,6 +713,7 @@ PROMPT;
         // 模拟进程在保存上游响应前退出，原调用与预占仍在库中。
         $db->name('model_hub_call')->where('id', $pendingVideo['call_id'])->update([
             'status' => 'running', 'reason' => '', 'create_time' => time() - 61,
+            'unit_price' => 10, // 旧版调用没有网关报价，保留原始单位价格。
             'result' => json_encode(['request_id' => 'video-3', 'provider' => 'bailian', 'video_status' => 'queued'], JSON_THROW_ON_ERROR),
         ]);
         $aged = $send([], $token, 'GET', path: $statusPath, query: $pendingQuery)['data'];
@@ -634,8 +728,8 @@ PROMPT;
         check($callback($lateEvent) === 204, '唯有有效晚到回调能补记遗留调用单的视频 ID');
         $recovered = $send([], $token, 'GET', path: $statusPath, query: $pendingQuery)['data'];
         check($recovered['status'] === 'settled' && $recovered['gateway_video_id'] === 'vid_three'
-            && $recovered['charged_points'] === '10.00' && $imageBalance() === [40.0, 40.0],
-            '有效晚到回调认领原调用单，按已有预占完成结算');
+            && $recovered['charged_points'] === '10.00' && $imageBalance() === [40.0, 40.0]
+            && !in_array('vid_three', $chargeCalls, true), '有效晚到回调认领旧版调用单，按原单价结算');
         unset($GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'], $GLOBALS['modelHubEnv']['model_hub.notify_secret']);
         $replies[] = [202, 'req_video_no_webhook', '', ['id' => 'vid_four', 'status' => 'queued']];
         $videoResponses[] = [200, 'application/json', json_encode(['id' => 'vid_four', 'status' => 'completed'], JSON_THROW_ON_ERROR)];
@@ -664,6 +758,199 @@ PROMPT;
                 && $imageBalance() === [$tenantBefore - 10.0, $userBefore - 10.0],
                 "$capability 网关返回未确认派单阶段的 503 时，保留租户和用户的预占");
         }
+
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 100]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 100]);
+        $initialMediaPosts = count($httpCalls);
+        $initialMediaRows = $db->name('model_hub_call')->count();
+        $initialQuoteCount = count($quoteCalls);
+        $quoteStatus = 503;
+        foreach ([[$imagePath, $imageInput], [$videoPath, $videoInput]] as [$path, $input]) {
+            $result = $send(array_replace($input, ['request_id' => 'quote-unavailable']), $token, path: $path);
+            check($result['code'] === 0 && count($httpCalls) === $initialMediaPosts
+                && $db->name('model_hub_call')->count() === $initialMediaRows && $imageBalance() === [100.0, 100.0],
+                '报价不可用时，两端不预占、不建单、不派发生成');
+        }
+        check(count($quoteCalls) === $initialQuoteCount + 2, '两个媒体接口分别访问网关询价');
+        $quoteStatus = 200;
+        $quoteNano = 50_000_001;
+        $generatedImage = static fn(string $id): array => $imageTaskReply($id, [['url' => $imageURL]]);
+        $replies[] = $generatedImage('req_discounted');
+        $deferred = $nextImage('image-discount');
+        $query = ['call_id' => $deferred['call_id']];
+        check($deferred['reason'] === 'billing_pending' && $deferred['status'] === 'needs_review'
+            && $deferred['reserved_points'] === '5.01' && $deferred['charged_points'] === '0.00'
+            && !isset($deferred['images']) && $imageBalance() === [94.99, 94.99],
+            '报价向上取到百分之一点；已有图片但账单未出时保留预占');
+        $getsBefore = count($chargeCalls);
+        check($send([], $sameTenantOtherToken, 'GET', path: $imageStatusPath, query: $query)['code'] === 0
+            && count($chargeCalls) === $getsBefore, '同租户其他用户不能读取或对账此图片');
+        // 账单身份必须匹配当前调用；不能用其他请求的实扣金额结算。
+        $charges['req_discounted'] = $bill('req_another', 'req_another', 'settled', 10);
+        check($send([], $token, 'GET', path: $imageStatusPath, query: $query)['data'] === $deferred,
+            '错误账单仍保留原预占');
+        foreach ([['id' => 'req_discounted'], ['charged_amount_nano' => '0'],
+            ['id' => 'req_discounted', 'charged_amount_nano' => PHP_INT_MAX . '0'],
+            ['id' => 'req_discounted', 'charged_amount_nano' => 0]] as $invalidFields) {
+            $charges['req_discounted'] = ['status' => 'settled', 'request_id' => 'req_discounted'] + $invalidFields;
+            check($nextImage('image-discount') === $deferred && $imageBalance() === [94.99, 94.99],
+                '账单缺少 ID 或金额、金额超限或不是十进制字符串时不能按零元结算');
+        }
+        $charges['req_discounted'] = $bill('req_discounted', 'req_discounted', 'settled', 31_649_999);
+        $released = $nextImage('image-discount');
+        check($released['call_id'] === $deferred['call_id'] && $released['status'] === 'settled'
+            && $released['charged_points'] === '3.16' && $released['images'] === [['url' => $imageURL]]
+            && $imageBalance() === [96.84, 96.84], '同请求重试取回原图，按实际账单返还差额');
+        $getsBefore = count($chargeCalls);
+        check($send([], $token, 'GET', path: $imageStatusPath, query: $query)['data'] === $released
+            && count($chargeCalls) === $getsBefore && count($quoteCalls) === $initialQuoteCount + 3
+            && count($httpCalls) === $initialMediaPosts + 1, '图片对账和终态重放不重复生成、询价或结算');
+        $replies[] = $generatedImage('req_surcharge');
+        $charges['req_surcharge'] = $bill('req_surcharge', 'req_surcharge', 'settled', 70_050_000);
+        $surcharge = $nextImage('image-surcharge');
+        check($surcharge['charged_points'] === '7.01' && $surcharge['reserved_points'] === '5.01'
+            && $imageBalance() === [89.83, 89.83], '生图实扣在半分点时进位，只补扣差额');
+
+        $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
+        $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'] = 'wh_fixture';
+        $quoteNano = 80_000_001;
+        $replies[] = [202, 'req_video_discount', '', ['id' => 'vid_discount', 'status' => 'queued']];
+        $discountVideo = $nextVideo('video-discount');
+        $discountEvent = [
+            'event_id' => 'evt_discount', 'type' => 'video.completed', 'status' => 'completed',
+            'request_key' => end($httpCalls)[1]['idempotency-key'], 'video_id' => 'vid_discount',
+        ];
+        $charges['vid_discount'] = $bill('vid_discount', 'req_video_discount', 'reserved');
+        check($discountVideo['reserved_points'] === '8.01' && $callback($discountEvent) === 503
+            && $imageBalance() === [81.82, 81.82], '视频完成但账单仍预占时，回调请求重试，两端保留预占');
+        $charges['vid_discount'] = $bill('vid_discount', 'req_video_discount', 'settled', 26_550_000);
+        check($callback($discountEvent) === 204 && $callback($discountEvent) === 204, '账单确认后重复通知幂等成功');
+        $discountVideo = $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $discountVideo['call_id']])['data'];
+        check($discountVideo['charged_points'] === '2.66' && $discountVideo['status'] === 'settled'
+            && $imageBalance() === [87.17, 87.17] && count($httpCalls) === $initialMediaPosts + 3,
+            '视频依照 vid 对应的真实账单退款，回调和轮询不会重复结算');
+        $replies[] = [202, 'req_video_surcharge', '', ['id' => 'vid_surcharge', 'status' => 'queued']];
+        $surchargeVideo = $nextVideo('video-surcharge');
+        $videoResponses[] = [200, 'application/json', '{"id":"vid_surcharge","status":"completed"}'];
+        $charges['vid_surcharge'] = $bill('vid_surcharge', 'req_video_surcharge', 'settled', 99_040_000);
+        $surchargeVideo = $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $surchargeVideo['call_id']])['data'];
+        check($surchargeVideo['charged_points'] === '9.90' && $surchargeVideo['reserved_points'] === '8.01'
+            && $imageBalance() === [77.27, 77.27], '轮询也按视频最终费用补扣差额');
+
+        $replies[] = [202, 'req_video_release', '', ['id' => 'vid_release', 'status' => 'queued']];
+        $releaseVideo = $nextVideo('video-release');
+        $releaseEvent = [
+            'event_id' => 'evt_release', 'type' => 'video.failed', 'status' => 'failed',
+            'request_key' => end($httpCalls)[1]['idempotency-key'], 'video_id' => 'vid_release',
+        ];
+        check($callback($releaseEvent) === 503 && $imageBalance() === [69.26, 69.26],
+            '确认视频失败但账单尚缺时继续预占，等待回调重试');
+        $charges['vid_release'] = $bill('vid_release', 'req_video_release', 'released', 0);
+        check($callback($releaseEvent) === 204 && $callback($releaseEvent) === 204
+            && $nextVideo('video-release')['status'] === 'refunded' && $imageBalance() === [77.27, 77.27],
+            '确认账单已释放后才全额退款，重复通知和提交无重复流水');
+        $replies[] = $generatedImage('req_free_image');
+        $charges['req_free_image'] = $bill('req_free_image', 'req_free_image', 'settled', 0);
+        $free = $nextImage('free-image');
+        check($free['status'] === 'settled' && $free['charged_points'] === '0.00'
+            && $free['images'] === [['url' => $imageURL]] && $imageBalance() === [77.27, 77.27],
+            '真实零实扣的成功图片可交付且全额释放预占');
+
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 7]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 7]);
+        $quoteNano = 50_000_000;
+        $replies[] = $generatedImage('req_extra_funds');
+        $charges['req_extra_funds'] = $bill('req_extra_funds', 'req_extra_funds', 'settled', 123_500_000);
+        $waitForFunds = $nextImage('extra-funds');
+        $getsBefore = count($chargeCalls);
+        $postsBefore = count($httpCalls);
+        $tenantLogCount = $db->name('tenant_point_log')->count();
+        $userLogCount = $db->name('user_account_log')->count();
+        check($waitForFunds['status'] === 'needs_review' && $waitForFunds['reason'] === 'settlement_failed'
+            && $waitForFunds['charged_points'] === '0.00' && $waitForFunds['reserved_points'] === '5.00'
+            && $nextImage('extra-funds') === $waitForFunds && $imageBalance() === [2.0, 2.0]
+            && $db->name('tenant_point_log')->count() === $tenantLogCount && $db->name('user_account_log')->count() === $userLogCount,
+            '补款余额不足时只保留预占，重试不会留下额外的扣费流水');
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 17]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 17]);
+        $topUp = $nextImage('extra-funds');
+        $query = ['call_id' => $topUp['call_id']];
+        check($topUp['status'] === 'settled' && $topUp['charged_points'] === '12.35'
+            && $send([], $token, 'GET', path: $imageStatusPath, query: $query)['data'] === $topUp
+            && count($httpCalls) === $postsBefore && count($chargeCalls) === $getsBefore
+            && $db->name('tenant_point_log')->count() === $tenantLogCount + 1
+            && $db->name('user_account_log')->count() === $userLogCount + 1 && $imageBalance() === [9.65, 9.65],
+            '充值后复用已确认账单，两方各新增一笔 7.35 点的差额流水');
+
+        $quoteNano = 10_000_000;
+        $beforeCallback = $imageBalance();
+        $replies[] = [503, 'req_lost_trace', '', ['error' => ['code' => 'upstream_error']]];
+        $lost = $nextImage('image-lost-submit');
+        $imageHeaders = end($httpCalls)[1];
+        $event = ['event_id' => 'evt_image_lost', 'type' => 'image.completed', 'status' => 'completed',
+            'request_key' => $imageHeaders['idempotency-key'], 'image_task_id' => 'imgt_lost',
+            'data' => [['url' => 'https://signed-event.invalid/ignored.jpg']]];
+        $postCount = count($httpCalls);
+        check(($imageHeaders['x-model-hub-webhook-id'] ?? '') === 'wh_fixture' && $lost['reason'] === 'upstream_unknown'
+            && $nextImage('image-lost-submit') === $lost && count($httpCalls) === $postCount
+            && $callback($event, 'wrong') === 401 && $callback($event) === 503,
+            '派单结果丢失不重发；只有已签名的通知可尝试用网关任务号认领原调用');
+        $imageTasks['imgt_lost'] = $imageTaskReply('req_lost', [], 'in_progress')[3];
+        check($callback($event) === 503, '签名通知不能绕过真实任务状态或提前结算');
+        $imageTasks['imgt_lost'] = $imageTaskReply('req_lost', [['url' => $imageURL]])[3];
+        check($callback($event) === 503, '确认生成成功但尚无账单时请求回调重试');
+        $charges['req_lost'] = $bill('req_lost', 'req_lost', 'settled', 0);
+        check($callback($event) === 204 && $callback($event) === 204
+            && $callback(array_replace($event, ['image_task_id' => 'imgt_other'])) === 409,
+            '原始账单确认后幂等应答，拒绝其他任务号覆盖原绑定');
+        $restored = $send([], $token, 'GET', path: $imageStatusPath)['data'];
+        check($restored['images'] === [['url' => $imageURL]] && $restored['model_hub_request_id'] === 'req_lost'
+            && $restored['image_status'] === 'completed' && $imageBalance() === $beforeCallback,
+            '重开页面恢复服务端原图和原计费请求号，回调不能注入外部媒体或重复扣费');
+        $replies[] = $imageTaskReply('req_async_failed', [], 'queued');
+        $failedImage = $nextImage('image-async-failed');
+        $failedEvent = ['event_id' => 'evt_image_failed', 'type' => 'image.failed', 'status' => 'failed',
+            'request_key' => end($httpCalls)[1]['idempotency-key'], 'image_task_id' => 'imgt_async_failed'];
+        $imageTasks['imgt_async_failed'] = $imageTaskReply('req_async_failed', [], 'failed')[3] + ['error' => ['code' => 'image_rejected']];
+        check($callback($failedEvent) === 503 && $imageBalance()[0] === $beforeCallback[0] - 1,
+            '异步失败任务仍须等待冻结的账单释放');
+        $charges['req_async_failed'] = $bill('req_async_failed', 'req_async_failed', 'released', 0);
+        check($callback($failedEvent) === 204 && $callback($failedEvent) === 204
+            && $send([], $token, 'GET', path: $imageStatusPath, query: ['call_id' => $failedImage['call_id']])['data']['reason'] === 'image_rejected'
+            && $imageBalance() === $beforeCallback, '真实任务失败并释放账单后，租户与用户均退款一次');
+
+        $oldResult = ['model_hub_request_id' => 'req_image', 'images' => $image['images']];
+        $db->name('model_hub_call')->where('id', $image['call_id'])->update(['result' => json_encode($oldResult, JSON_THROW_ON_ERROR)]);
+        $beforeReads = [count($imageTaskGets), count($chargeCalls)];
+        $oldImage = $send([], $token, 'GET', path: $imageStatusPath, query: ['call_id' => $image['call_id']])['data'];
+        check($oldImage['status'] === 'settled' && $oldImage['images'] === $image['images'] && !isset($oldImage['gateway_image_task_id'])
+            && $beforeReads === [count($imageTaskGets), count($chargeCalls)], '同步时期的已结算图片仍能原样读取');
+
+        unset($GLOBALS['modelHubEnv']['model_hub.notify_secret'], $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id']);
+        $replies[] = [503, 'req_trace_only', '', ['error' => ['code' => 'upstream_error']]];
+        $uncertain = $nextImage('lookup-without-webhook');
+        $lookupKey = end($httpCalls)[1]['idempotency-key'];
+        $afterSubmit = count($httpCalls);
+        check($uncertain['reason'] === 'upstream_unknown' && !isset(end($httpCalls)[1]['x-model-hub-webhook-id'])
+            && $send([], $token, 'GET', path: $imageStatusPath)['data'] === $uncertain && end($imageLookupKeys) === $lookupKey,
+            '未启用回调且首次响应丢失，重开页面只按幂等键查询，暂未找到时保留原预占');
+        $imageTasksByKey[$lookupKey] = $imageTaskReply('req_recovered_lookup', [], 'in_progress')[3];
+        $found = $send([], $token, 'GET', path: $imageStatusPath)['data'];
+        check($found['gateway_image_task_id'] === 'imgt_recovered_lookup' && $found['model_hub_request_id'] === 'req_recovered_lookup'
+            && $found['status'] === 'reserved' && $found['image_status'] === 'in_progress', '按幂等键找回原图任务和原始账单号');
+        $imageTasks['imgt_recovered_lookup'] = $generatedImage('req_recovered_lookup')[3];
+        $charges['req_recovered_lookup'] = $bill('req_recovered_lookup', 'req_recovered_lookup', 'settled', 10_000_000);
+        $completed = $send([], $token, 'GET', path: $imageStatusPath)['data'];
+        $walletAfter = [$imageBalance(), count($chargeCalls), $db->name('user_account_log')->count()];
+        $renewedUrl = 'https://oss.example.test/example.png?signature=renewed';
+        $imageTasks['imgt_recovered_lookup']['data'] = [['url' => $renewedUrl]];
+        $renewed = $send([], $token, 'GET', path: $imageStatusPath)['data'];
+        unset($imageTasks['imgt_recovered_lookup']);
+        $offline = $send([], $token, 'GET', path: $imageStatusPath)['data'];
+        check($completed['images'] === [['url' => $imageURL]] && $renewed['images'] === [['url' => $renewedUrl]] && $offline === $renewed
+            && $renewed['charged_points'] === $completed['charged_points'] && count($httpCalls) === $afterSubmit
+            && [$imageBalance(), count($chargeCalls), $db->name('user_account_log')->count()] === $walletAfter,
+            '已结算任务重开时更新签名 URL，网关暂不可读时返回最后可用链接，全程不重新生成或改账');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);

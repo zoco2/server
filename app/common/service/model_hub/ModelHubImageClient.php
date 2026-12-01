@@ -6,81 +6,87 @@ namespace app\common\service\model_hub;
 
 use InvalidArgumentException;
 use WpOrg\Requests\Requests;
+use WpOrg\Requests\Response;
 
-final class ModelHubImageClient
+final class ModelHubImageClient extends ModelHubBillingClient
 {
-    private string $endpoint;
-    private string $apiKey;
-
-    public function __construct(string $baseUrl, string $apiKey)
+    public function submit(string $key, string $model, string $prompt, string $webhookId): array
     {
-        $baseUrl = rtrim(trim($baseUrl), '/');
-        $parts = parse_url($baseUrl);
-        $apiKey = trim($apiKey);
-        if ($parts === false || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
-            || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])
-            || isset($parts['query']) || isset($parts['fragment'])
-            || $apiKey === '' || preg_match('/[\r\n\x00]/', $apiKey)
-        ) {
-            throw new InvalidArgumentException('Model Hub 地址或密钥配置无效');
+        $headers = $this->headers() + ['Content-Type' => 'application/json',
+            'X-Model-Hub-Provider' => 'bailian', 'Idempotency-Key' => $key];
+        if ($webhookId !== '') {
+            $headers['X-Model-Hub-Webhook-ID'] = $webhookId;
+        }
+        $response = Requests::post($this->baseUrl . '/images/tasks', $headers, json_encode([
+            'model' => $model, 'prompt' => $prompt, 'n' => 1, 'response_format' => 'url',
+        ], JSON_THROW_ON_ERROR), self::options());
+        if ((int)$response->status_code === 202) {
+            return self::task($response) ?? ['image_status' => 'submission_unknown'];
         }
 
-        $this->endpoint = $baseUrl . '/v1/images/generations';
-        $this->apiKey = $apiKey;
+        $http = (int)$response->status_code;
+        $body = json_decode($response->body, true);
+        $error = ModelHubVideoClient::errorCode($body['error'] ?? null);
+        $rejected = $error !== '' && (($http >= 400 && $http < 500 && !in_array($http, [408, 409, 499], true))
+            || ($http === 503 && in_array($error, ['request_log_unavailable', 'billing_unavailable'], true)));
+        return ['image_status' => $rejected ? 'failed' : 'submission_unknown', 'error_code' => $error,
+            'submission_rejected' => $rejected, 'model_hub_request_id' => (string)($response->headers['x-request-id'] ?? '')];
     }
 
-    /** @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array} */
-    public function generate(string $model, string $prompt): array
+    public static function isTaskId(mixed $id): bool
     {
-        $response = Requests::post($this->endpoint, [
-            'Authorization' => 'Bearer ' . $this->apiKey,
-            'Content-Type' => 'application/json',
-            'Accept' => 'application/json',
-            'X-Model-Hub-Provider' => 'bailian',
-        ], json_encode([
-            'model' => $model,
-            'prompt' => $prompt,
-            'n' => 1,
-            'response_format' => 'url',
-        ], JSON_THROW_ON_ERROR), [
-            'connect_timeout' => 5,
-            'timeout' => 120,
-            'follow_redirects' => false,
-            'max_bytes' => 64 * 1024,
-        ]);
+        return is_string($id) && preg_match('/\Aimgt_[a-zA-Z0-9_-]{1,80}\z/', $id) === 1;
+    }
 
-        $result = ['model_hub_request_id' => (string)($response->headers['x-request-id'] ?? '')];
+    public function status(string $id): ?array
+    {
+        if (!self::isTaskId($id)) {
+            throw new InvalidArgumentException('无效的网关图片任务号');
+        }
+        $response = Requests::get($this->baseUrl . '/images/tasks/' . $id, $this->headers(), self::options());
+        return (int)$response->status_code === 200 ? self::task($response, $id) : null;
+    }
+
+    public function lookupByKey(string $key): ?array
+    {
+        if (!preg_match('/\A[a-f0-9]{64}\z/', $key)) {
+            return null;
+        }
+        $response = Requests::get($this->baseUrl . '/images/tasks', $this->headers() + ['Idempotency-Key' => $key], self::options());
+        return (int)$response->status_code === 200 ? self::task($response) : null;
+    }
+
+    private static function task(Response $response, ?string $expectedId = null): ?array
+    {
         $body = json_decode($response->body, true);
-        $status = (int)$response->status_code;
-        $errorCode = $body['error']['code'] ?? '';
-        if (is_string($errorCode) && $errorCode !== '') {
-            $result['error_code'] = $errorCode;
-            // 网关在派单前返回计费或日志错误时，可以直接退回预占。
-            $failed = ($status >= 400 && $status < 500 && !in_array($status, [408, 499], true))
-                || ($status === 503 && in_array($errorCode, ['billing_unavailable', 'request_log_unavailable'], true));
-            return ['status' => $failed ? 'failed' : 'unknown', 'result' => $result];
+        $id = $body['id'] ?? null;
+        $requestId = $body['request_id'] ?? null;
+        $state = $body['status'] ?? null;
+        if (!self::isTaskId($id) || ($expectedId !== null && $id !== $expectedId)
+            || !is_string($requestId) || !preg_match('/\Areq_[a-zA-Z0-9_-]{1,96}\z/', $requestId)
+            || !in_array($state, ['queued', 'in_progress', 'completed', 'failed'], true)) {
+            return null;
         }
-
+        $result = ['gateway_image_task_id' => $id, 'model_hub_request_id' => $requestId, 'image_status' => $state];
+        if ($state === 'failed') {
+            return $result + ['error_code' => ModelHubVideoClient::errorCode($body['error'] ?? null) ?: 'image_failed'];
+        }
+        if ($state !== 'completed') {
+            return $result;
+        }
         $items = $body['data'] ?? null;
-        if ($status !== 200 || !is_array($items) || !array_is_list($items) || count($items) !== 1) {
-            return ['status' => 'unknown', 'result' => $result];
-        }
-        $item = $items[0];
+        $item = $items[0] ?? null;
         $url = $item['url'] ?? null;
-        if (!is_string($url) || filter_var($url, FILTER_VALIDATE_URL) === false) {
-            return ['status' => 'unknown', 'result' => $result];
+        $parts = is_string($url) && filter_var($url, FILTER_VALIDATE_URL) ? parse_url($url) : false;
+        if (!is_array($items) || !array_is_list($items) || count($items) !== 1 || !$parts
+            || ($parts['scheme'] ?? '') !== 'https' || isset($parts['user']) || isset($parts['pass'])) {
+            $result['image_status'] = 'submission_unknown';
+            return $result;
         }
-        $parts = parse_url($url);
-        if (($parts['scheme'] ?? '') !== 'https' || isset($parts['user']) || isset($parts['pass'])) {
-            return ['status' => 'unknown', 'result' => $result];
-        }
-
-        // 返回已交付图片的链接，按已确认张数结算。签名链接无需携带网关密钥。
         $image = ['url' => $url];
         if (is_string($item['id'] ?? null) && $item['id'] !== '') {
             $image['id'] = $item['id'];
         }
-        $result['images'] = [$image];
-        return ['status' => 'success', 'usage_units' => count($result['images']), 'result' => $result];
+        return $result + ['images' => [$image]];
     }
 }

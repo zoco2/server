@@ -1,0 +1,116 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\common\service\model_hub;
+
+use InvalidArgumentException;
+use RuntimeException;
+use WpOrg\Requests\Exception as RequestException;
+use WpOrg\Requests\Requests;
+
+class ModelHubBillingClient
+{
+    protected string $baseUrl;
+    protected string $apiKey;
+
+    public function __construct(string $baseUrl, string $apiKey)
+    {
+        $baseUrl = rtrim(trim($baseUrl), '/');
+        $parts = parse_url($baseUrl);
+        $apiKey = trim($apiKey);
+        if ($parts === false || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
+            || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['query']) || isset($parts['fragment']) || $apiKey === '' || preg_match('/[\r\n\x00]/', $apiKey)) {
+            throw new InvalidArgumentException('Model Hub 地址或密钥配置无效');
+        }
+        $this->baseUrl = $baseUrl . '/v1';
+        $this->apiKey = $apiKey;
+    }
+
+    public static function configured(): static
+    {
+        $key = trim((string)env('model_hub.api_key', ''));
+        if ($key === '') {
+            throw new InvalidArgumentException('请在 Server 配置 Model Hub 的 API Key');
+        }
+        return new static((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $key);
+    }
+
+    protected function headers(): array
+    {
+        return ['Authorization' => 'Bearer ' . $this->apiKey, 'Accept' => 'application/json'];
+    }
+
+    protected static function options(): array
+    {
+        return ['connect_timeout' => 5, 'timeout' => 30, 'follow_redirects' => false, 'max_bytes' => 64 * 1024];
+    }
+
+    public function quote(string $provider, array $spec): array
+    {
+        try {
+            $response = Requests::post($this->baseUrl . '/billing/quote', $this->headers() + [
+                'Content-Type' => 'application/json', 'X-Model-Hub-Provider' => $provider,
+            ], json_encode($spec, JSON_THROW_ON_ERROR), self::options());
+        } catch (RequestException $e) {
+            throw new RuntimeException('无法连接 Model Hub 获取报价', 0, $e);
+        }
+        $body = json_decode($response->body, true);
+        if ((int)$response->status_code !== 200) {
+            $code = $body['error']['code'] ?? '';
+            $detail = is_string($code) && preg_match('/\A[a-zA-Z0-9_.-]{1,48}\z/', $code) ? '，' . $code : '';
+            throw new RuntimeException('Model Hub 报价失败（HTTP ' . (int)$response->status_code . $detail . '）');
+        }
+        $amount = self::parseNano($body['estimated_amount_nano'] ?? null);
+        if ($amount === null
+            || !is_string($body['sku_id'] ?? null) || $body['sku_id'] === ''
+            || !is_int($body['price_version'] ?? null) || $body['price_version'] < 1 || ($body['provider'] ?? null) !== $provider) {
+            throw new RuntimeException('Model Hub 未返回有效报价');
+        }
+        $body['estimated_amount_nano'] = $amount;
+        return array_intersect_key($body, array_flip(['estimated_amount_nano', 'sku_id', 'price_version', 'provider']));
+    }
+
+    /** 只接受本网关账号对应调用的终态账单；暂缺、非终态或数据不一致均保留预占。 */
+    public function finalCharge(string $id): ?array
+    {
+        if (!preg_match('/\A(?:req|vid)_[A-Za-z0-9_-]{1,96}\z/', $id)) {
+            return null;
+        }
+        try {
+            $response = Requests::get($this->baseUrl . '/billing/charges/' . $id, $this->headers(), self::options());
+        } catch (RequestException) {
+            return null;
+        }
+        $bill = json_decode($response->body, true);
+        $amount = self::parseNano($bill['charged_amount_nano'] ?? null);
+        if ((int)$response->status_code !== 200 || ($bill['id'] ?? null) !== $id
+            || !is_string($bill['request_id'] ?? null) || !preg_match('/\Areq_[A-Za-z0-9_-]{1,96}\z/', $bill['request_id'])
+            || (str_starts_with($id, 'req_') && $bill['request_id'] !== $id)
+            || !in_array($bill['status'] ?? null, ['settled', 'released'], true)
+            || $amount === null || ($bill['status'] === 'released' && $amount !== 0)) {
+            return null;
+        }
+        $bill['charged_amount_nano'] = $amount;
+        return array_intersect_key($bill, array_flip(['id', 'request_id', 'status', 'charged_amount_nano']));
+    }
+
+    /** 只接受规范的非负十进制字符串，往返比较同时排除溢出、符号、小数与前导零。 */
+    private static function parseNano(mixed $value): ?int
+    {
+        if (!is_string($value)) {
+            return null;
+        }
+        $amount = (int)$value;
+        return $amount >= 0 && (string)$amount === $value ? $amount : null;
+    }
+
+    /** 一分人民币等于一点，十万纳元等于 0.01 点；先做整数舍入。 */
+    public static function points(int $nano, bool $reserve): float
+    {
+        $remainder = $nano % 100000;
+        $hundredths = intdiv($nano, 100000) + (int)($reserve ? $remainder > 0 : $remainder >= 50000);
+        return $hundredths / 100;
+    }
+}

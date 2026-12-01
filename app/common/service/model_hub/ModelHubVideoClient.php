@@ -11,30 +11,10 @@ use WpOrg\Requests\Requests;
 use WpOrg\Requests\Response;
 
 /** 只向配置的网关发送请求。视频地址始终由网关任务 ID 构造。 */
-final class ModelHubVideoClient
+final class ModelHubVideoClient extends ModelHubBillingClient
 {
     private const MEDIA_LIMIT = 32 * 1024 * 1024;
     private const VIDEO_STATES = ['queued', 'in_progress', 'completed', 'failed'];
-
-    private string $baseUrl;
-    private string $apiKey;
-
-    public function __construct(string $baseUrl, string $apiKey)
-    {
-        $baseUrl = rtrim(trim($baseUrl), '/');
-        $parts = parse_url($baseUrl);
-        $apiKey = trim($apiKey);
-        if ($parts === false || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
-            || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])
-            || isset($parts['query']) || isset($parts['fragment'])
-            || $apiKey === '' || preg_match('/[\r\n\x00]/', $apiKey)
-        ) {
-            throw new InvalidArgumentException('Model Hub 地址或密钥配置无效');
-        }
-
-        $this->baseUrl = $baseUrl . '/v1';
-        $this->apiKey = $apiKey;
-    }
 
     /** 公开目录按供应商分别声明规格，同一模型在不同供应商可以有不同的尺寸或时长。 */
     public function textVideoModels(): array
@@ -155,16 +135,6 @@ final class ModelHubVideoClient
         return $id;
     }
 
-    private function headers(): array
-    {
-        return ['Authorization' => 'Bearer ' . $this->apiKey, 'Accept' => 'application/json'];
-    }
-
-    private static function options(): array
-    {
-        return ['connect_timeout' => 5, 'timeout' => 30, 'follow_redirects' => false, 'max_bytes' => 64 * 1024];
-    }
-
     private function receipt(Response $response, int $successStatus, string $expectedVideoId = ''): array
     {
         $body = json_decode($response->body, true);
@@ -197,6 +167,7 @@ final class ModelHubVideoClient
         return $result + [
             'video_status' => $rejected ? 'failed' : 'submission_unknown',
             'error_code' => $error,
+            'rejected_submission' => $rejected,
         ];
     }
 }

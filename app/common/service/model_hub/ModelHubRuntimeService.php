@@ -14,16 +14,14 @@ use think\facade\Db;
 
 final class ModelHubRuntimeService
 {
-    // 生图按交付张数，视频试点按交付任务数。租户成本和用户售价暂用同一测试价。
     private const TEST_PRICES = [
         'chat' => ['qwen3.8-flash' => 0.001],
-        'image' => ['qwen-image-3.0-pro' => 10.0],
     ];
 
     /** @return array{unit_price:float,reserved_points:float} */
     public static function reservationQuote(string $capability, string $model, int $estimatedUnits): array
     {
-        $unitPrice = $capability === 'video' ? 10.0 : (self::TEST_PRICES[$capability][$model] ?? null);
+        $unitPrice = self::TEST_PRICES[$capability][$model] ?? null;
         if ($estimatedUnits <= 0 || $unitPrice === null) {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
@@ -97,7 +95,7 @@ final class ModelHubRuntimeService
      * @param array{capability:string,model:string,estimated_units:int,parameters:array} $request
      * @return array{ModelHubCall,bool}
      */
-    public static function reserveCall(int $userId, string $requestKey, array $request, array $initialResult = []): array
+    public static function reserveCall(int $userId, string $requestKey, array $request, array $initialResult = [], ?callable $mediaQuote = null): array
     {
         $tenantId = (int)(request()->tenantId ?? 0);
         if ($tenantId <= 0 || $userId <= 0) {
@@ -111,11 +109,21 @@ final class ModelHubRuntimeService
         if (trim($requestKey) === '') {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
-        ['unit_price' => $unitPrice, 'reserved_points' => $reservedPoints] =
-            self::reservationQuote($capability, $model, $estimatedUnits);
-
         $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
         $requestHash = hash('sha256', json_encode([$capability, $model, $estimatedUnits, $parameters], JSON_THROW_ON_ERROR));
+        if ($mediaQuote !== null) {
+            $existing = ModelHubCall::where('user_id', $userId)->where('call_key', $callKey)->find();
+            if ($existing) {
+                return self::replay($existing, $requestHash);
+            }
+            // 报价在预占事务以外读取；账单以网关终态金额为准，价格版本留在原调用单。
+            $initialResult['billing_quote'] = $mediaQuote();
+            $reservedPoints = ModelHubBillingClient::points($initialResult['billing_quote']['estimated_amount_nano'], true);
+            $unitPrice = 0;
+        } else {
+            ['unit_price' => $unitPrice, 'reserved_points' => $reservedPoints] =
+                self::reservationQuote($capability, $model, $estimatedUnits);
+        }
         $pointSource = 'MH-' . substr($callKey, 0, 48);
         // 调用单和预占一起提交，事务成功后才允许执行模型。
         try {
@@ -150,22 +158,27 @@ final class ModelHubRuntimeService
             if ($existing->isEmpty()) {
                 throw $error;
             }
-            if ($existing['request_hash'] !== $requestHash) {
-                throw new InvalidArgumentException('该请求号已用于其他模型参数');
-            }
-            return [$existing, false];
+            return self::replay($existing, $requestHash);
         }
         return [$call, true];
     }
 
+    private static function replay(ModelHubCall $existing, string $requestHash): array
+    {
+        if ($existing['request_hash'] !== $requestHash) {
+            throw new InvalidArgumentException('该请求号已用于其他模型参数');
+        }
+        return [$existing, false];
+    }
+
     /** 调用方须在事务中持有调用单写锁，或确定自己是唯一同步执行者。 */
-    public static function finishReservedCall(ModelHubCall $call, int $actualUnits, bool $failed, string $reason = ''): void
+    public static function finishReservedCall(ModelHubCall $call, int $actualUnits, bool $failed, string $reason = '', ?float $chargedPoints = null): void
     {
         $tenantId = (int)$call['tenant_id'];
         $userId = (int)$call['user_id'];
         $pointSource = 'MH-' . substr($call['call_key'], 0, 48);
         $reservedPoints = (float)$call['reserved_points'];
-        $actualPoints = round($actualUnits * (float)$call['unit_price'], 2);
+        $actualPoints = $chargedPoints ?? round($actualUnits * (float)$call['unit_price'], 2);
         $extra = ['model_hub_call_id' => (int)$call['id']];
         if ($failed) {
             PointService::releaseReservedBusinessAmountsInCurrentTransaction(
