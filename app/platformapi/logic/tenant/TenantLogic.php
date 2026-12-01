@@ -65,6 +65,7 @@ class TenantLogic extends BaseLogic
             'domain_alias'        => $domain_alias,
             'domain_alias_enable' => 0,
             'access_mode'         => TenantUrlService::ACCESS_ALIAS,
+            'max_store_count'     => (int)($params['max_store_count'] ?? Tenant::DEFAULT_MAX_STORE_COUNT),
             'disable'             => $params['disable'] ?? 0,
             'notes'               => $params['notes'] ?? '',
             'tactics'             => (int)($params['tactics'] ?? 0) === 1 ? 1 : 0,
@@ -96,7 +97,7 @@ class TenantLogic extends BaseLogic
     public static function detail(int $userId)
     {
         try {
-            $field = "id,sn,name,avatar,tel,domain_alias,domain_alias_enable,access_mode,disable,create_time,notes,allow_custom_storage,allow_local_storage,point_balance,contract_package_id,contract_package_name,contract_start_time,contract_expire_time,contract_renew_time,contract_status,parent_tenant_id,source_tenant_id";
+            $field = "id,sn,name,avatar,tel,domain_alias,domain_alias_enable,access_mode,disable,max_store_count,create_time,notes,allow_custom_storage,allow_local_storage,point_balance,contract_package_id,contract_package_name,contract_start_time,contract_expire_time,contract_renew_time,contract_status,parent_tenant_id,source_tenant_id";
 
             $user = Tenant::where(['id' => $userId])->field($field)->findOrEmpty();
             $user['user_total'] = User::where(['tenant_id' => $userId])->count();
@@ -131,7 +132,7 @@ class TenantLogic extends BaseLogic
             $contractStatus = $expireTime > 0
                 ? ($expireTime > time() ? TenantContractService::STATUS_ACTIVE : TenantContractService::STATUS_EXPIRED)
                 : TenantContractService::STATUS_UNSIGNED;
-            Tenant::update([
+            $fields = [
                 'name'                => $params['name'],
                 'avatar'              => $params['avatar'],
                 'disable'             => $params['disable'] ?? 0,
@@ -150,7 +151,11 @@ class TenantLogic extends BaseLogic
                 'contract_status'      => $contractStatus,
                 'source_tenant_id'     => (int)($params['source_tenant_id'] ?? 0),
                 'parent_tenant_id'     => (int)($params['parent_tenant_id'] ?? 0),
-            ], ['id' => $params['id']]);
+            ];
+            if (isset($params['max_store_count'])) {
+                $fields['max_store_count'] = (int)$params['max_store_count'];
+            }
+            Tenant::update($fields, ['id' => $tenantId]);
             StorageConfigService::clearCache($tenantId);
             self::syncCustomStorageMenu($tenantId, (int)($params['allow_custom_storage'] ?? 0) === 1);
             return true;

@@ -5,6 +5,7 @@ namespace app\api\logic\merchant;
 use app\common\logic\BaseLogic;
 use app\common\model\merchant\MerchantBrand;
 use app\common\model\merchant\MerchantStore;
+use app\common\model\tenant\Tenant;
 use think\facade\Db;
 use Throwable;
 
@@ -50,6 +51,15 @@ class StoreLogic extends BaseLogic
     {
         try {
             Db::transaction(static function () use ($params): void {
+                // 锁定租户记录，避免并发创建超出上限。
+                $tenant = Tenant::where('id', (int)request()->tenantId)->lock(true)->findOrEmpty();
+                if ($tenant->isEmpty()) {
+                    throw new \InvalidArgumentException('租户不存在');
+                }
+                $limit = (int)$tenant->max_store_count;
+                if (MerchantStore::count() >= $limit) {
+                    throw new \InvalidArgumentException("门店数量已达上限（{$limit} 家）");
+                }
                 self::lockOwnedBrand((int)$params['brand_id']);
                 MerchantStore::create(self::fields($params));
             });

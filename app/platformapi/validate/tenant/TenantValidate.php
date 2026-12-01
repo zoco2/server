@@ -30,8 +30,21 @@ class TenantValidate extends BaseValidate
     protected $rule = [
         'id'   => 'require|checkUser',
         'name' => 'require',
+        'max_store_count' => 'requireValidStoreLimit',
         'domain_alias' => 'checkDomainAlias'
     ];
+
+    public function requireValidStoreLimit($value, $rule, array $data): bool|string
+    {
+        if (!array_key_exists('max_store_count', $data)) {
+            return true;
+        }
+
+        return filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 2147483647]]) !== false
+            && (is_int($value) || is_string($value))
+            ? true
+            : '门店最大数量必须为 1 至 2147483647 之间的整数';
+    }
 
     protected $message = [
         'id.require'   => '请选择用户',
@@ -113,7 +126,7 @@ class TenantValidate extends BaseValidate
      */
     public function sceneEdit()
     {
-        return $this->only(['id', 'name', 'domain_alias']);
+        return $this->only(['id', 'name', 'domain_alias', 'max_store_count']);
     }
 
     /**

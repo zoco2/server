@@ -32,6 +32,8 @@ class Tenant extends BaseModel
 {
     use SoftDelete;
 
+    public const DEFAULT_MAX_STORE_COUNT = 50;
+
     protected $deleteTime = 'delete_time';
 
     /**
