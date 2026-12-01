@@ -1290,6 +1290,7 @@ CREATE TABLE `la_tenant`
     `disable`             tinyint(1) UNSIGNED                                           NULL     DEFAULT 0 COMMENT '是否禁用：0-否；1-是；',
     `tactics`             tinyint(1) UNSIGNED                                           NOT NULL DEFAULT 0 COMMENT '分表策略: [0=否, 1=是]',
     `allow_custom_storage` tinyint(1) UNSIGNED                                          NOT NULL DEFAULT 0 COMMENT '允许租户自定义存储',
+    `max_store_count` int NOT NULL DEFAULT 50 COMMENT '门店最大数量',
     `allow_local_storage`  tinyint(1) UNSIGNED                                          NOT NULL DEFAULT 1 COMMENT '允许租户使用本地存储',
     `point_balance`       decimal(10, 2)                                                NOT NULL DEFAULT 0.00 COMMENT '租户点数余额',
     `notes`               varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL     DEFAULT NULL COMMENT '租户备注',
