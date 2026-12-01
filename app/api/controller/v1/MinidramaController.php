@@ -7,6 +7,7 @@ namespace app\api\controller\v1;
 use app\api\controller\BaseApiController;
 use app\common\service\minidrama\MiniDramaLibrary;
 use app\common\service\minidrama\MiniDramaRoleImages;
+use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\model_hub\ModelHubImageClient;
 use InvalidArgumentException;
 use RuntimeException;
@@ -27,6 +28,16 @@ final class MinidramaController extends BaseApiController
             $data = $this->request->post();
             return MiniDramaLibrary::save((string)($data['kind'] ?? ''), $user, $data);
         });
+    }
+
+    public function scripts(): Json
+    {
+        return $this->run(false, static fn(int $user): array => ['items' => MiniDramaScripts::list($user)]);
+    }
+
+    public function saveScript(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaScripts::save($user, $this->request->post()));
     }
 
     public function imageModels(): Json

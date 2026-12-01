@@ -1013,6 +1013,11 @@ PROMPT;
             '安装和升级的短剧资料表定义相同');
         $statements = \app\common\service\database\SqlMigrationExecutor::split($ddl);
         check(count($statements) === 4, '首版只新增人物、商品、资料素材和任务四张表');
+        $projectMigration = file_get_contents(dirname(__DIR__) . '/upgrade/20261201_minidrama_script.sql');
+        $projectDefinition = \app\common\service\database\SqlMigrationExecutor::split($projectMigration)[0];
+        check(str_contains(str_replace("\r\n", "\n", $install), str_replace("\r\n", "\n", $projectDefinition)),
+            '安装和升级使用相同的剧本项目表定义');
+        $statements[] = $projectDefinition;
         foreach ($statements as $statement) {
             // 在无需 MySQL 服务的本地测试中使用相同列、唯一约束和检查约束。
             $sqlite = preg_replace([
@@ -1116,6 +1121,40 @@ PROMPT;
             && $roleList['cover_asset_id'] === $role['cover_asset_id'], '一次登记一个归档素材，生成不会覆盖已选封面');
         $changedRole = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $doneRole['asset']['id']], $token, path: $mini . 'save')['data'];
         check($changedRole['cover_asset_id'] === $doneRole['asset']['id'], '用户可显式把生成图片设为封面');
+
+        $scriptDraft = ['name' => '沏茶短剧', 'script_text' => '', 'role_ids' => [], 'product_id' => null];
+        check($send($scriptDraft, path: $mini . 'saveScript')['code'] === 0, '剧本保存需要登录');
+        $script = $send($scriptDraft, $token, path: $mini . 'saveScript')['data'];
+        check($script['name'] === $scriptDraft['name'] && $script['script_text'] === ''
+            && $script['role_ids'] === [] && $script['product_id'] === null
+            && $db->name('minidrama_project')->where('id', $script['id'])->value('template_id') === null,
+            '允许创建没有模板、正文和资料关联的剧本草稿');
+        $scriptEdit = ['id' => $script['id'], 'name' => '茶铺的一天', 'script_text' => "店主拿起水壶。\n水雾升起。",
+            'role_ids' => [$role['id'], $role['id']], 'product_id' => $product['id']];
+        $script = $send($scriptEdit, $token, path: $mini . 'saveScript')['data'];
+        check($script['name'] === $scriptEdit['name'] && $script['script_text'] === $scriptEdit['script_text']
+            && $script['role_ids'] === [$role['id']] && $script['product_id'] === $product['id'], '保存剧本正文及人物和商品关联');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'scripts')['data']['items'] === []
+            && $send($scriptEdit, $sameTenantOtherToken, path: $mini . 'saveScript')['code'] === 0
+            && $send($scriptDraft + ['id' => $script['id']], $token, tenantId: 1, path: $mini . 'saveScript')['code'] === 0,
+            '拒绝越权读取和编辑剧本');
+        $foreignRole = $send(['kind' => 'role', 'name' => '其他人物'], $sameTenantOtherToken, path: $mini . 'save')['data'];
+        $foreignProduct = $send(['kind' => 'product', 'name' => '其他商品'], $sameTenantOtherToken, path: $mini . 'save')['data'];
+        foreach ([['role_ids' => [$foreignRole['id']]], ['product_id' => $foreignProduct['id']]] as $foreignReference) {
+            check($send(array_replace($scriptEdit, $foreignReference), $token, path: $mini . 'saveScript')['code'] === 0,
+                '拒绝关联其他用户的人物或商品');
+        }
+        $legacy = ['product' => ['image_asset_id' => 17], 'extra' => ['notes' => '旧模板数据']];
+        $db->name('minidrama_project')->where('id', $script['id'])->update([
+            'template_id' => 42, 'form_values_json' => json_encode($legacy, JSON_THROW_ON_ERROR),
+        ]);
+        $send($scriptEdit, $token, path: $mini . 'saveScript');
+        $stored = $db->name('minidrama_project')->where('id', $script['id'])->find();
+        check($stored['template_id'] === 42
+            && json_decode($stored['form_values_json'], true, flags: JSON_THROW_ON_ERROR)
+                === $legacy + ['role_ids' => [$role['id']], 'product_id' => $product['id']],
+            '编辑设计稿项目时保留原模板及其他表单值');
+        check($send([], $token, 'GET', path: $mini . 'scripts')['data']['items'][0]['id'] === $script['id'], '重新打开后加载已保存剧本');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
