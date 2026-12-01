@@ -7,6 +7,7 @@ namespace app\api\controller\v1;
 use app\api\controller\BaseApiController;
 use app\common\service\model_hub\ModelHubChatClient;
 use app\common\model\ai\ModelHubCall;
+use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubImageTestService;
 use app\common\service\model_hub\ModelHubMediaWebhook;
 use app\common\service\model_hub\ModelHubRuntimeService;
@@ -87,6 +88,19 @@ final class ModelHubController extends BaseApiController
         ]);
     }
 
+    public function imageTestModels(): Json
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求');
+        }
+        try {
+            $models = ModelHubImageClient::configured()->textImageModels();
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        return $this->data(['models' => $models])->header(['Cache-Control' => 'no-store']);
+    }
+
     public function imageTest(): Json
     {
         if (!$this->request->isPost()) {
@@ -98,6 +112,9 @@ final class ModelHubController extends BaseApiController
 
         $requestId = $this->request->post('request_id');
         $prompt = $this->request->post('prompt');
+        $provider = $this->request->post('provider', null, null);
+        $model = $this->request->post('model', null, null);
+        $size = $this->request->post('size', null, null);
         if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
             return $this->fail('request_id 必须是 1 至 64 位字母、数字或 . _ : -');
         }
@@ -105,9 +122,15 @@ final class ModelHubController extends BaseApiController
         if ($prompt === '' || mb_strlen($prompt, 'UTF-8') > 2000) {
             return $this->fail('请填写 1 至 2000 字的提示词');
         }
+        if ($provider === null && $model === null && $size === null) {
+            $provider = 'bailian';
+            $model = self::IMAGE_TEST_MODEL;
+        } elseif (!ModelHubImageClient::isRoute($provider, $model) || !ModelHubImageClient::isSize($size)) {
+            return $this->fail('请选择有效的供应商、模型和生图分辨率');
+        }
 
         try {
-            $call = ModelHubImageTestService::submit((int)$this->request->userId, $requestId, self::IMAGE_TEST_MODEL, $prompt);
+            $call = ModelHubImageTestService::submit((int)$this->request->userId, $requestId, $provider, $model, $prompt, $size);
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }
@@ -151,7 +174,7 @@ final class ModelHubController extends BaseApiController
             'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
             'model_hub_request_id' => (string)($result['model_hub_request_id'] ?? ''),
         ];
-        $data += array_intersect_key($result, ['image_status' => true, 'gateway_image_task_id' => true]);
+        $data += array_intersect_key($result, ['image_status' => true, 'gateway_image_task_id' => true, 'provider' => true, 'size' => true]);
         if ($call['status'] === 'settled' && isset($result['images'])) {
             $data['images'] = $result['images'];
         }

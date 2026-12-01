@@ -62,12 +62,6 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         return $models;
     }
 
-    public static function isRoute(mixed $provider, mixed $model): bool
-    {
-        return is_string($provider) && preg_match('/\A[a-z0-9_-]{1,64}\z/', $provider) === 1
-            && is_string($model) && preg_match('/\A[a-zA-Z0-9._:-]{1,160}\z/', $model) === 1;
-    }
-
     public static function isSize(mixed $size): bool
     {
         return is_string($size) && strlen($size) <= 64 && preg_match('/\A[1-9][0-9]*x[1-9][0-9]*\z/', $size) === 1;

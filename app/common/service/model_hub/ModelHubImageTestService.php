@@ -11,25 +11,44 @@ use WpOrg\Requests\Exception as RequestException;
 
 final class ModelHubImageTestService
 {
-    public static function submit(int $userId, string $requestId, string $model, string $prompt): ModelHubCall
+    public static function submit(int $userId, string $requestId, string $provider, string $model, string $prompt, ?string $size): ModelHubCall
     {
         [$webhookId] = ModelHubMediaWebhook::config();
         $client = ModelHubImageClient::configured();
+        // 旧测试页省略规格，沿用原请求摘要。显式选择的供应商与尺寸参与幂等校验。
+        $selection = $size === null ? [] : ['provider' => $provider, 'size' => $size];
         [$call, $fresh] = ModelHubRuntimeService::reserveCall($userId, 'image-test:' . $requestId, [
-            'capability' => 'image', 'model' => $model, 'estimated_units' => 1, 'parameters' => ['prompt' => $prompt],
-        ], ['request_id' => $requestId, 'image_status' => 'queued'], static fn() => $client->quote('bailian', [
-            'capability' => 'image', 'model' => $model, 'n' => 1,
-        ]));
+            'capability' => 'image', 'model' => $model, 'estimated_units' => 1, 'parameters' => ['prompt' => $prompt] + $selection,
+        ], ['request_id' => $requestId, 'image_status' => 'queued', 'provider' => $provider] + $selection,
+            static function () use ($client, $provider, $model, $size): array {
+                $spec = ['capability' => 'image', 'model' => $model, 'n' => 1];
+                // 已受理的同一请求会先恢复原任务，因此规格下架也不影响已有记录。
+                if ($size !== null) {
+                    self::requireAvailableSize($client, $provider, $model, $size);
+                    $spec['size'] = $size;
+                }
+                return $client->quote($provider, $spec);
+            });
         if (!$fresh) {
             return self::refresh($call);
         }
 
         try {
-            $receipt = $client->submit((string)$call['call_key'], $model, $prompt, $webhookId);
+            $receipt = $client->submit((string)$call['call_key'], $provider, $model, $prompt, $size, $webhookId);
         } catch (RequestException) {
             $receipt = ['image_status' => 'submission_unknown'];
         }
         return self::applyReceipt($call, $client, $receipt);
+    }
+
+    private static function requireAvailableSize(ModelHubImageClient $client, string $provider, string $model, string $size): void
+    {
+        foreach ($client->textImageModels() as $offer) {
+            if ($offer['provider'] === $provider && $offer['model'] === $model && in_array($size, $offer['sizes'], true)) {
+                return;
+            }
+        }
+        throw new InvalidArgumentException('所选供应商、模型或生图分辨率当前不可用');
     }
 
     private static function owned(int $userId): \think\db\Query
