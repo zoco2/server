@@ -37,7 +37,7 @@ final class ModelHubSeedCardService
 
     /**
      * @param array{tenant_id:int|string,user_id:int|string,id:int|string,processed:int|string} $job
-     * @param array{text:string,hint:string,max_length:int} $params
+     * @param array{text:string,hint:string} $params
      */
     public static function generate(array $job, array $params): string
     {
@@ -105,7 +105,7 @@ final class ModelHubSeedCardService
 
         try {
             return WenanEnhanceService::normalizeSeedCardReply(
-                (string)($call['result']['reply'] ?? ''), $params['text'], $params['max_length']
+                (string)($call['result']['reply'] ?? ''), $params['text']
             );
         } catch (Exception $error) {
             throw new InvalidArgumentException($error->getMessage(), 0, $error);
