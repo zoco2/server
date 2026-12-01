@@ -49,6 +49,11 @@ class GeoDiagProvider
         return $this->request('GET', '/usage')['data'];
     }
 
+    public function accountBalanceCents(): ?int
+    {
+        return $this->request('GET', '/usage', [], [], 5)['reported_balance_cents'];
+    }
+
     /**
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
@@ -102,9 +107,9 @@ class GeoDiagProvider
     /**
      * @param array<string, mixed> $body
      * @param string[] $extraHeaders
-     * @return array{data:mixed,status:int,request_id:string,charged_cents:?int,balance_cents:int}
+     * @return array{data:mixed,status:int,request_id:string,charged_cents:?int,balance_cents:int,reported_balance_cents:?int}
      */
-    private function request(string $method, string $path, array $body = [], array $extraHeaders = []): array
+    private function request(string $method, string $path, array $body = [], array $extraHeaders = [], int $timeout = 45): array
     {
         $headers = array_merge([
             'Authorization: Bearer ' . $this->apiKey,
@@ -116,8 +121,8 @@ class GeoDiagProvider
             CURLOPT_URL => self::BASE_URL . $path,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HEADER => true,
-            CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_TIMEOUT => 45,
+            CURLOPT_CONNECTTIMEOUT => min(10, $timeout),
+            CURLOPT_TIMEOUT => $timeout,
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
@@ -153,6 +158,7 @@ class GeoDiagProvider
             $requestId = trim((string)($payload['requestId'] ?? ($headersMap['x-request-id'] ?? '')));
             throw new GeoDiagProviderException($message, $status, $code, $requestId, $payload, $headersMap);
         }
+        $balance = filter_var($headersMap['x-balance-cents'] ?? null, FILTER_VALIDATE_INT);
         return [
             'data' => $payload,
             'status' => $status,
@@ -160,6 +166,7 @@ class GeoDiagProvider
             'charged_cents' => isset($headersMap['x-billing-charged-cents']) && ctype_digit($headersMap['x-billing-charged-cents'])
                 ? (int)$headersMap['x-billing-charged-cents'] : null,
             'balance_cents' => (int)($headersMap['x-balance-cents'] ?? 0),
+            'reported_balance_cents' => $balance === false ? null : $balance,
         ];
     }
 
