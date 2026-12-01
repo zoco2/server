@@ -127,7 +127,17 @@ namespace {
         '把河景装进周末，沿河咖啡店的手冲体验等你参加', '沿河咖啡店的手冲时光，给亲友安排一场周末小聚',
         '河岸路的周末仪式，在沿河咖啡店亲手冲一杯咖啡', '趁周末去河岸路，体验一杯属于自己的手冲咖啡'];
     $topics = ['#手冲体验', '#河岸周末'];
-    $replies = [implode("\n", array_slice($titles, 0, 5)), $titles[5], implode("\n", $topics)];
+    $paragraph = str_repeat('沿河咖啡店的周末手冲体验提供交流、聚会与休闲的机会。', 4);
+    $replies = [
+        implode("\n", [
+            '1. 短标题', '2、' . $paragraph,
+            '3) 周末到河岸路和朋友们一起体验手冲咖啡#周末手冲',
+            '4) 周末到河岸路和家人们一起体验手冲咖啡＃河岸手冲',
+            ...array_map(static fn (int $index): string => ($index + 5) . '. ' . $titles[$index], range(0, 4)),
+        ]),
+        json_encode([$titles[5]], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+        "1. #短\n2、#" . str_repeat('长', 16) . "\n3) ＃手冲体验\n4. 河岸周末",
+    ];
     $httpCalls = [];
     $GLOBALS['seedCardFixturePost'] = static function (string $url, array $headers, string $body, array $options) use (
         &$replies, &$httpCalls, $balance
@@ -173,7 +183,8 @@ namespace {
         $app->instance('request', $workerRequest);
         check(ModelHubSeedCardJobService::work(), 'Worker 认领文案第一批');
         $partial = ModelHubSeedCardJobService::latest(3, 7, 8, 'copy');
-        check($partial['items'] === array_slice($titles, 0, 5) && $partial['status'] === 'pending', '已生成的五条文案可查询');
+        check($partial['items'] === array_slice($titles, 0, 5) && $partial['status'] === 'pending',
+            '编号列表保留五条合规标题，过滤长段落、短标题和带话题的标题');
         check(ModelHubSeedCardJobService::work(), 'Worker 认领文案第二批');
         check(ModelHubSeedCardJobService::work() && !ModelHubSeedCardJobService::work(), 'Worker 完成话题后没有剩余任务');
         check(($workerRequest->tenantId ?? null) === null && ($workerRequest->source ?? null) === null,
@@ -189,15 +200,20 @@ namespace {
             && $db->name('merchant_topic')->where($owner)->count() === 2, '结果入原作品组和话题库');
 
         $copyMessages = $httpCalls[0][2]['messages'];
+        $nextCopyMessages = $httpCalls[1][2]['messages'];
         $topicMessages = $httpCalls[2][2]['messages'];
+        $storeContext = "门店：沿河咖啡店\n门店简介：周末提供手冲体验\n门店地址：河岸路 3 号\n用户提示词：周末咖啡体验\n避免重复：";
         check($httpCalls[0][0] === 'https://hub.example.test/v1/chat/completions'
             && $httpCalls[0][1]['authorization'] === 'Bearer fixture-hub-key' && $httpCalls[0][2]['model'] === 'qwen3.8-flash'
-            && $copyMessages[0]['role'] === 'system' && str_contains($copyMessages[1]['content'], '沿河咖啡店')
-            && str_contains($copyMessages[1]['content'], '生成 5 条可直接用于视频发布的不同标题')
-            && str_contains($httpCalls[1][2]['messages'][1]['content'], '生成 1 条可直接用于视频发布的不同标题')
-            && str_contains($httpCalls[1][2]['messages'][1]['content'], $titles[0])
-            && str_contains($topicMessages[1]['content'], '生成 2 条适用于视频发布的不同 #话题'),
-            '保留门店资料、原批量提示词和上一批去重内容，使用 Model Hub 发送');
+            && $copyMessages[0]['role'] === 'system'
+            && str_contains($copyMessages[0]['content'], '生成 5 条可直接用于视频发布的不同标题')
+            && str_contains($copyMessages[0]['content'], '每条 15–50 字，不含话题标签。每行一条')
+            && $copyMessages[1] === ['role' => 'user', 'content' => $storeContext]
+            && str_contains($nextCopyMessages[0]['content'], '生成 1 条可直接用于视频发布的不同标题')
+            && $nextCopyMessages[1]['content'] === $storeContext . implode('、', array_slice($titles, 0, 5))
+            && str_contains($topicMessages[0]['content'], '生成 2 条适用于视频发布的不同 #话题，每条 2–15 字。')
+            && $topicMessages[1]['content'] === $storeContext,
+            '专用系统消息传原批量提示，用户消息只包含门店背景和去重内容');
         check(array_column($httpCalls, 3) === [[30.0, 30.0], [29.9, 29.9], [29.8, 29.8]]
             && $db->name('model_hub_call')->where($owner + ['status' => 'settled', 'actual_units' => 100])->count() === 3
             && $balance() === [39.7, 39.7], '每批按报价预占 10 点，收到可信用量后各批实际扣 0.10 点');
@@ -216,6 +232,21 @@ namespace {
         check(count($httpCalls) === 5 && $balance() === [29.6, 29.6]
             && $db->name('model_hub_call')->where($owner + ['status' => 'needs_review', 'reason' => 'upstream_unknown'])->count() === 1,
             '未确认受理的第二批保留预占供核对');
+
+        $replies = [$paragraph];
+        check($send('submit', 'POST', $copy, $token)['data']['status'] === 'pending', '提交需要分两批的文案任务');
+        $GLOBALS['seedCardFixtureRequest'] = $workerRequest;
+        $app->instance('request', $workerRequest);
+        check(ModelHubSeedCardJobService::work() && !ModelHubSeedCardJobService::work(),
+            '首批只返回长段落时停止，后续 Worker 不补发或重试');
+        $invalidCopy = $send('status', 'GET', ['store_id' => 8, 'mode' => 'copy'], $token)['data'];
+        check($invalidCopy['status'] === 'failed' && $invalidCopy['items'] === []
+            && $db->name('merchant_copy')->where($owner)->count() === 6
+            && $db->name('work_item')->where($owner + ['type' => 'copy', 'group_id' => 9])->count() === 6,
+            '整段文案不入文案库或作品组，先前的合规结果保留');
+        check(count($httpCalls) === 6 && $balance() === [29.5, 29.5]
+            && $db->name('model_hub_call')->where($owner + ['status' => 'settled', 'actual_units' => 100])->count() === 5,
+            '格式不合规的已执行批次仅按确认用量结算一次');
 
         echo "PASS: Model Hub 种草卡接口、独立队列、批量结果和结算\n";
     } finally {
