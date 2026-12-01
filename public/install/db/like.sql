@@ -9755,7 +9755,7 @@ CREATE TABLE IF NOT EXISTS `la_geo_diag_sample` (
   `mention_position` int unsigned NOT NULL DEFAULT 0,
   `sentiment` varchar(20) NOT NULL DEFAULT '',
   `citations_json` text NULL COMMENT '实际引用[{url,title}]',
-  `references_json` text NULL COMMENT '额外来源集合',
+  `references_json` longtext NULL COMMENT '额外来源集合',
   `competitors_json` text NULL COMMENT '竞品排行',
   `goods_json` text NULL COMMENT '商品卡',
   `provider_result_json` mediumtext NULL,
