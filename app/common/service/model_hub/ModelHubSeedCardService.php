@@ -47,7 +47,14 @@ final class ModelHubSeedCardService
         }
 
         $client = new ModelHubChatClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $apiKey);
-        $messages = WenanEnhanceService::seedCardMessages($params['text'], $params['hint'], $params['max_length']);
+        // 通用帮写要求一条正文。种草卡需要按原批次规则逐条输出。
+        $messages = [
+            [
+                'role' => 'system',
+                'content' => "按本批要求逐条生成可直接用于视频发布的标题文案或话题。\n" . $params['hint'],
+            ],
+            ['role' => 'user', 'content' => $params['text']],
+        ];
         $request = request();
         $tenantId = $request->tenantId ?? null;
         $source = $request->source ?? null;

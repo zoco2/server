@@ -100,7 +100,7 @@ class SeedCardJobService
                 'text' => $job['context'] . "\n避免重复：" . implode('、', array_slice($items, -20)),
                 'hint' => $hint . '每行一条，不加编号、引号或解释。只使用提供的事实。',
             ]);
-            $next = array_slice(array_values(array_diff(self::parse($text, $topic), $items)), 0, $amount);
+            $next = array_slice(array_values(array_diff(static::parse($text, $topic), $items)), 0, $amount);
             if (!$next) throw new InvalidArgumentException('本批未返回有效的新内容，请调整提示词后重试');
             $processed = $job['processed'] + $amount;
             $items = array_merge($items, $next);
@@ -191,7 +191,7 @@ class SeedCardJobService
         return $items;
     }
 
-    private static function parse(string $text, bool $topic): array
+    protected static function parse(string $text, bool $topic): array
     {
         $clean = trim(preg_replace('/^\x60\x60\x60[^\n]*\n?|\x60\x60\x60$/m', '', $text));
         $decoded = json_decode($clean, true);

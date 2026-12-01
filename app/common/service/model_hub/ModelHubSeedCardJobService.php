@@ -15,4 +15,17 @@ final class ModelHubSeedCardJobService extends SeedCardJobService
     {
         return ModelHubSeedCardService::generate($job, $params);
     }
+
+    /** 模型输出要符合旧版提示词的单条字数，整段正文不能作为一条标题入库。 */
+    protected static function parse(string $text, bool $topic): array
+    {
+        return array_filter(parent::parse($text, $topic), static function (string $item) use ($topic): bool {
+            if ($topic) {
+                $length = mb_strlen(substr($item, 1), 'UTF-8'); // 解析后话题统一带一个半角 #。
+                return $length >= 2 && $length <= 15;
+            }
+            $length = mb_strlen($item, 'UTF-8');
+            return $length >= 15 && $length <= 50 && !preg_match('/[#＃]/u', $item);
+        });
+    }
 }
