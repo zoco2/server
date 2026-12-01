@@ -132,7 +132,7 @@ final class ModelHubVideoClient
         // 只有提交能明确被拒绝。查询失败无法证明原任务在供应商侧失败。
         $rejected = $expectedVideoId === '' && $error !== '' && (
             ($httpStatus >= 400 && $httpStatus < 500 && !in_array($httpStatus, [408, 499], true))
-            || ($httpStatus === 503 && $error === 'request_log_unavailable')
+            || ($httpStatus === 503 && in_array($error, ['billing_unavailable', 'request_log_unavailable'], true))
         );
         return $result + [
             'video_status' => $rejected ? 'failed' : 'submission_unknown',

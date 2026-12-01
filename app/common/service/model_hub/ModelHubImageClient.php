@@ -55,8 +55,9 @@ final class ModelHubImageClient
         $errorCode = $body['error']['code'] ?? '';
         if (is_string($errorCode) && $errorCode !== '') {
             $result['error_code'] = $errorCode;
-            // 归档失败等 5xx 可能发生在供应商已生成图片之后，保留预占供核对。
-            $failed = $status >= 400 && $status < 500 && !in_array($status, [408, 499], true);
+            // 网关在派单前返回计费或日志错误时，可以直接退回预占。
+            $failed = ($status >= 400 && $status < 500 && !in_array($status, [408, 499], true))
+                || ($status === 503 && in_array($errorCode, ['billing_unavailable', 'request_log_unavailable'], true));
             return ['status' => $failed ? 'failed' : 'unknown', 'result' => $result];
         }
 

@@ -599,6 +599,25 @@ PROMPT;
             && $unsignedStatus === 401 && $polled['status'] === 'settled' && $imageBalance() === [30.0, 30.0],
             '两项留空时可提交并轮询视频，通知入口仍要求登记验签');
 
+        foreach (['image' => $nextImage, 'video' => $nextVideo] as $capability => $submit) {
+            [$tenantBefore, $userBefore] = $imageBalance();
+            foreach (['billing_unavailable', 'request_log_unavailable'] as $code) {
+                $requestId = $capability . '-' . $code;
+                $replies[] = [503, $requestId, '', ['error' => ['code' => $code]]];
+                $refunded = $submit($requestId);
+                check($refunded['status'] === 'refunded' && $refunded['reason'] === $code
+                    && $refunded['reserved_points'] === '10.00' && $refunded['charged_points'] === '0.00'
+                    && $imageBalance() === [$tenantBefore, $userBefore],
+                    "$capability 网关在派单前返回 503 $code 时，租户和用户的预占均全额返还");
+            }
+            $requestId = $capability . '-unknown-503';
+            $replies[] = [503, $requestId, '', ['error' => ['code' => 'upstream_error']]];
+            $unknown = $submit($requestId);
+            check($unknown['status'] === 'needs_review' && $unknown['charged_points'] === '0.00'
+                && $imageBalance() === [$tenantBefore - 10.0, $userBefore - 10.0],
+                "$capability 网关返回未确认派单阶段的 503 时，保留租户和用户的预占");
+        }
+
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
         check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),
