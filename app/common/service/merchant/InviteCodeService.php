@@ -91,6 +91,36 @@ final class InviteCodeService
     public static function adminLists(array $input): array
     {
         $query = Db::name(self::TABLE);
+        self::applyFilters($query, $input);
+        $status = $input['status'] ?? '';
+        if ($status === 'platform_stock') {
+            $query->whereNull('tenant_id');
+        } elseif ($status === 'assigned') {
+            $query->whereNotNull('tenant_id');
+        }
+
+        ['count' => $count, 'lists' => $rows] = self::paginate($query, $input);
+        foreach ($rows as &$row) {
+            $row['status'] = $row['tenant_id'] === null ? 'platform_stock' : 'assigned';
+        }
+        return ['count' => $count, 'lists' => $rows];
+    }
+
+    public static function tenantLists(int $tenantId, array $input): array
+    {
+        if ($tenantId <= 0) {
+            throw new DomainException('租户上下文无效');
+        }
+
+        // Invite inventory is shared even for tenants with separate business tables.
+        $query = Db::name(self::TABLE)->where('tenant_id', $tenantId)
+            ->field('id,code,batch_no,tenant_assigned_at');
+        self::applyFilters($query, $input);
+        return self::paginate($query, $input);
+    }
+
+    private static function applyFilters(\think\db\Query $query, array $input): void
+    {
         $code = $input['code'] ?? '';
         if ($code !== '') {
             $query->where('code', strtoupper(trim(is_string($code) ? $code : '')));
@@ -99,20 +129,14 @@ final class InviteCodeService
         if (is_string($batchNo) && $batchNo !== '') {
             $query->where('batch_no', trim($batchNo));
         }
-        $status = $input['status'] ?? '';
-        if ($status === 'platform_stock') {
-            $query->whereNull('tenant_id');
-        } elseif ($status === 'assigned') {
-            $query->whereNotNull('tenant_id');
-        }
+    }
 
+    private static function paginate(\think\db\Query $query, array $input): array
+    {
         $page = min(1000000, self::positiveId($input['page_no'] ?? 1, '页码无效'));
         $size = min(100, self::positiveId($input['page_size'] ?? 20, '每页数量无效'));
         $count = (clone $query)->count();
         $rows = $query->order('id', 'desc')->page($page, $size)->select()->toArray();
-        foreach ($rows as &$row) {
-            $row['status'] = $row['tenant_id'] === null ? 'platform_stock' : 'assigned';
-        }
         return ['count' => $count, 'lists' => $rows];
     }
 
