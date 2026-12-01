@@ -6,9 +6,11 @@ use app\common\service\brand\BrandCatalogService;
 use InvalidArgumentException;
 use think\facade\Db;
 
-final class SeedCardJobService
+class SeedCardJobService
 {
-    private const TABLE = 'wenan_seed_card_job';
+    public const BATCH_SIZE = 5;
+
+    protected const TABLE = 'wenan_seed_card_job';
 
     private static function scope(int $tenant, int $user, int $store, string $mode): array
     {
@@ -40,7 +42,7 @@ final class SeedCardJobService
             ])->whereNull('delete_time')->lock(true)->find();
             if (!$store) throw new InvalidArgumentException('门店不存在或无权限');
 
-            $latest = self::latest($tenant, $user, $storeId, $mode);
+            $latest = static::latest($tenant, $user, $storeId, $mode);
             if ($latest && in_array($latest['status'], ['pending', 'running'], true)) return $latest;
 
             self::assertOutputGroup($tenant, $user, $mode, $outputGroupId);
@@ -51,14 +53,14 @@ final class SeedCardJobService
                 'output_group_id' => $outputGroupId, 'quantity' => $count, 'context' => $context,
                 'items' => '[]', 'error' => '', 'status' => 'pending',
             ];
-            $row['id'] = Db::name(self::TABLE)->insertGetId($row);
+            $row['id'] = Db::name(static::TABLE)->insertGetId($row);
             return self::present($row);
         });
     }
 
     public static function latest(int $tenant, int $user, int $store, string $mode): ?array
     {
-        $row = Db::name(self::TABLE)->where(self::scope($tenant, $user, $store, $mode))->order('id', 'desc')->find();
+        $row = Db::name(static::TABLE)->where(self::scope($tenant, $user, $store, $mode))->order('id', 'desc')->find();
         return $row ? self::present($row) : null;
     }
 
@@ -75,30 +77,30 @@ final class SeedCardJobService
     public static function work(): bool
     {
         $now = time();
-        Db::name(self::TABLE)->where('status', 'running')->where('lease_until', '<=', $now)
+        Db::name(static::TABLE)->where('status', 'running')->where('lease_until', '<=', $now)
             ->update(['status' => 'failed', 'error' => '任务执行中断，已保留生成结果']);
-        $job = Db::name(self::TABLE)->where('status', 'pending')->order('id')->find();
+        $job = Db::name(static::TABLE)->where('status', 'pending')->order('id')->find();
         if (!$job) return false;
 
         $lease = $now + 300;
-        $query = static fn () => Db::name(self::TABLE)->where('id', $job['id']);
+        $query = static fn () => Db::name(static::TABLE)->where('id', $job['id']);
         if (!$query()->where('status', 'pending')->where('processed', $job['processed'])->update(['status' => 'running', 'lease_until' => $lease])) {
             return false;
         }
 
         try {
             $items = self::libraryItems($job);
-            $amount = min(5, $job['quantity'] - $job['processed']);
+            $amount = min(self::BATCH_SIZE, $job['quantity'] - $job['processed']);
             $topic = $job['mode'] === 'topic';
             $hint = $topic
                 ? "生成 {$amount} 条适用于视频发布的不同 #话题，每条 2–15 字。"
                 : "生成 {$amount} 条可直接用于视频发布的不同标题，每条 15–50 字，不含话题标签。";
-            $response = WenanEnhanceService::write((int)$job['tenant_id'], (int)$job['user_id'], [
+            $text = static::generate($job, [
                 'scene' => 'general', 'max_length' => $amount * ($topic ? 24 : 80),
                 'text' => $job['context'] . "\n避免重复：" . implode('、', array_slice($items, -20)),
                 'hint' => $hint . '每行一条，不加编号、引号或解释。只使用提供的事实。',
             ]);
-            $next = array_slice(array_values(array_diff(self::parse($response['text'], $topic), $items)), 0, $amount);
+            $next = array_slice(array_values(array_diff(self::parse($text, $topic), $items)), 0, $amount);
             if (!$next) throw new InvalidArgumentException('本批未返回有效的新内容，请调整提示词后重试');
             $processed = $job['processed'] + $amount;
             $items = array_merge($items, $next);
@@ -145,6 +147,12 @@ final class SeedCardJobService
             $query()->where('status', 'running')->where('lease_until', $lease)->update($update + ['lease_until' => 0]);
         }
         return true;
+    }
+
+    /** 同一份任务规则可分别调用旧中转和 Model Hub。 */
+    protected static function generate(array $job, array $params): string
+    {
+        return WenanEnhanceService::write((int)$job['tenant_id'], (int)$job['user_id'], $params)['text'];
     }
 
     private static function assertOutputGroup(int $tenant, int $user, string $mode, int $groupId, bool $lock = false): void
