@@ -224,6 +224,9 @@ class DefaultAppService
                 $id = (int)Db::name($table)->insertGetId($data);
             } else {
                 if (($row['source'] ?? '') === 'tenant') return;
+                if ($appCode === 'open_platform') {
+                    unset($data['is_show']);
+                }
                 Db::name($table)->where('id', (int)$row['id'])->update($data);
                 $id = (int)$row['id'];
             }
