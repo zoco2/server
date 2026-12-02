@@ -108,14 +108,62 @@ final class InviteCodeService
         if ($status === 'platform_stock') {
             $query->whereNull('tenant_id');
         } elseif ($status === 'assigned') {
-            $query->whereNotNull('tenant_id');
+            $query->whereNotNull('tenant_id')->whereNull('used_tenant_id');
+        } elseif ($status === 'used') {
+            $query->whereNotNull('used_tenant_id');
         }
 
-        ['count' => $count, 'lists' => $rows] = self::paginate($query, $input);
-        foreach ($rows as &$row) {
-            $row['status'] = $row['tenant_id'] === null ? 'platform_stock' : 'assigned';
+        $result = self::paginate($query, $input);
+        $result['lists'] = self::withUsageDetails($result['lists']);
+        return $result;
+    }
+
+    private static function withUsageDetails(array $rows): array
+    {
+        if ($rows === []) {
+            return [];
         }
-        return ['count' => $count, 'lists' => $rows];
+
+        $ownerIds = array_filter(array_column($rows, 'tenant_id'));
+        $childIds = array_filter(array_column($rows, 'used_tenant_id'));
+        $tenantIds = array_unique(array_merge($ownerIds, $childIds));
+        $tenants = $tenantIds === [] ? [] : Db::name('tenant')
+            ->whereIn('id', $tenantIds)->column('id,name,sn,tactics', 'id');
+        $childAccounts = $childIds === [] ? [] : Db::name('tenant_admin')
+            ->whereIn('tenant_id', array_unique($childIds))->where('root', 1)
+            ->whereNull('delete_time')->column('account', 'tenant_id');
+
+        $operators = [];
+        foreach ($rows as $row) {
+            if ($row['used_admin_id'] !== null) {
+                $operators[(int) $row['tenant_id']][] = (int) $row['used_admin_id'];
+            }
+        }
+        foreach ($operators as $ownerId => $adminIds) {
+            $owner = $tenants[$ownerId] ?? null;
+            $table = 'tenant_admin';
+            if ((int) ($owner['tactics'] ?? 0) === 1) {
+                $sn = (string) $owner['sn'];
+                if (!preg_match('/\A[A-Za-z0-9_]+\z/', $sn)) {
+                    $operators[$ownerId] = [];
+                    continue;
+                }
+                $table .= '_' . $sn;
+            }
+            $operators[$ownerId] = Db::name($table)->where('tenant_id', $ownerId)
+                ->whereIn('id', array_unique($adminIds))->column('account', 'id');
+        }
+
+        foreach ($rows as &$row) {
+            $ownerId = (int) $row['tenant_id'];
+            $childId = (int) $row['used_tenant_id'];
+            $row['status'] = $childId > 0 ? 'used' : ($ownerId > 0 ? 'assigned' : 'platform_stock');
+            $row['tenant_name'] = $tenants[$ownerId]['name'] ?? null;
+            $row['used_admin_account'] = $operators[$ownerId][(int) $row['used_admin_id']] ?? null;
+            $row['used_tenant_name'] = $tenants[$childId]['name'] ?? null;
+            $row['used_tenant_admin_account'] = $childAccounts[$childId] ?? null;
+        }
+        return $rows;
     }
 
     public static function tenantLists(int $tenantId, array $input): array
@@ -186,14 +234,12 @@ final class InviteCodeService
                 'name' => $name,
                 'avatar' => '',
                 'tel' => '',
-                'domain_alias' => 'invite-' . bin2hex(random_bytes(12)) . '.invalid',
                 'source_tenant_id' => $ownerId,
                 'parent_tenant_id' => $ownerId,
                 'tactics' => 0,
-            ]);
+            ], requireAlias: false);
             $id = (int) $tenant['id'];
             $sn = (string) $tenant['sn'];
-            Db::name('tenant')->where('id', $id)->update(['access_mode' => TenantUrlService::ACCESS_ID]);
 
             ArticleLogic::initialization($id);
             $admin = TenantAdminLogic::initialization($id, $sn, ['account' => $account, 'password' => $password]);

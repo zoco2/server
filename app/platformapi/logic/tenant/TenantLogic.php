@@ -40,7 +40,7 @@ class TenantLogic extends BaseLogic
      * @author JXDN
      * @date 2024/09/03 14:42
      */
-    public static function add(array $params)
+    public static function add(array $params, bool $requireAlias = true)
     {
         $domain_alias = TenantUrlService::normalizeHost((string)($params['domain_alias'] ?? ''));
         $aliases = (array)($params['domain_aliases'] ?? []);
@@ -50,7 +50,7 @@ class TenantLogic extends BaseLogic
             throw new Exception('主机名已被占用，请更换');
         }
         $normalizedAliases = TenantDomainAliasService::normalizeAliasList($aliases, $domain_alias);
-        TenantDomainAliasService::validateAliases($normalizedAliases, 0, true);
+        TenantDomainAliasService::validateAliases($normalizedAliases, 0, $requireAlias);
         $domain_alias = (string)($normalizedAliases[0]['domain'] ?? $domain_alias);
         $contract = self::resolveContractFields($params);
         $expireTime = (int)$contract['expire_time'];
@@ -63,8 +63,8 @@ class TenantLogic extends BaseLogic
             'avatar'              => $params['avatar'],
             'tel'                 => $params['tel'],
             'domain_alias'        => $domain_alias,
-            'domain_alias_enable' => 0,
-            'access_mode'         => TenantUrlService::ACCESS_ALIAS,
+            'domain_alias_enable' => $requireAlias ? 0 : 1,
+            'access_mode'         => $requireAlias ? TenantUrlService::ACCESS_ALIAS : TenantUrlService::ACCESS_ID,
             'max_store_count'     => (int)($params['max_store_count'] ?? Tenant::DEFAULT_MAX_STORE_COUNT),
             'disable'             => $params['disable'] ?? 0,
             'notes'               => $params['notes'] ?? '',
@@ -80,7 +80,7 @@ class TenantLogic extends BaseLogic
             'source_tenant_id'     => (int)($params['source_tenant_id'] ?? 0),
             'parent_tenant_id'     => (int)($params['parent_tenant_id'] ?? 0),
         ]);
-        $primaryAlias = TenantDomainAliasService::syncTenantAliases((int)$tenant['id'], $normalizedAliases, $domain_alias, true);
+        $primaryAlias = TenantDomainAliasService::syncTenantAliases((int)$tenant['id'], $normalizedAliases, $domain_alias, $requireAlias);
         if ($primaryAlias !== $domain_alias) {
             $tenant->save(['domain_alias' => $primaryAlias]);
         }
