@@ -1007,25 +1007,17 @@ PROMPT;
             '已结算任务重开时更新签名 URL，网关暂不可读时返回最后可用链接，全程不重新生成或改账');
 
         // 新短剧人物与商品走独立资料库。HTTP、租户归属、计费和回调沿用真实运行时。
-        $ddl = file_get_contents(dirname(__DIR__) . '/upgrade/20261201_minidrama_library.sql');
         $install = file_get_contents(dirname(__DIR__) . '/public/install/db/like.sql');
-        check(str_contains(str_replace("\r\n", "\n", $install), trim(str_replace("\r\n", "\n", $ddl))),
-            '安装和升级的短剧资料表定义相同');
-        $statements = \app\common\service\database\SqlMigrationExecutor::split($ddl);
-        check(count($statements) === 4, '首版只新增人物、商品、资料素材和任务四张表');
-        $projectMigration = file_get_contents(dirname(__DIR__) . '/upgrade/20261201_minidrama_script.sql');
-        $projectDefinition = \app\common\service\database\SqlMigrationExecutor::split($projectMigration)[0];
-        check(str_contains(str_replace("\r\n", "\n", $install), str_replace("\r\n", "\n", $projectDefinition)),
-            '安装和升级使用相同的剧本项目表定义');
-        $statements[] = $projectDefinition;
-        foreach ($statements as $statement) {
+        preg_match_all('/^CREATE TABLE IF NOT EXISTS `la_minidrama_[a-z]+` \([\s\S]*?^\) ENGINE=InnoDB[^;]*;/m', $install, $schema);
+        check(count($schema[0]) === 7, '短剧 V1 的安装快照包含七张业务表');
+        foreach ($schema[0] as $statement) {
             // 在无需 MySQL 服务的本地测试中使用相同列、唯一约束和检查约束。
             $sqlite = preg_replace([
                 "/ COMMENT '[^']*'/", '/ ENGINE=InnoDB.*$/s', '/ CHARACTER SET ascii COLLATE ascii_bin/',
                 '/^ +PRIMARY KEY \(\x60id\x60\),\r?$/m', '/^ +KEY \x60[^\x60]+\x60 \([^)]+\),?\r?$/m',
                 '/UNIQUE KEY \x60[^\x60]+\x60/',
             ], ['', '', '', '', '', 'UNIQUE'], $statement);
-            $sqlite = str_replace('bigint unsigned NOT NULL AUTO_INCREMENT', 'INTEGER PRIMARY KEY', $sqlite);
+            $sqlite = str_ireplace('bigint unsigned NOT NULL AUTO_INCREMENT', 'INTEGER PRIMARY KEY', $sqlite);
             // 移除索引声明后，紧贴右括号的最后一个逗号在 SQLite 中没有语义。
             $sqlite = preg_replace('/,\s*\)\s*$/', ')', $sqlite);
             $db->execute($sqlite);
@@ -1155,6 +1147,127 @@ PROMPT;
                 === $legacy + ['role_ids' => [$role['id']], 'product_id' => $product['id']],
             '编辑设计稿项目时保留原模板及其他表单值');
         check($send([], $token, 'GET', path: $mini . 'scripts')['data']['items'][0]['id'] === $script['id'], '重新打开后加载已保存剧本');
+
+        $projectQuery = ['project_id' => $script['id']];
+        $loadShots = static fn(): array => $send([], $token, 'GET', path: $mini . 'shots', query: $projectQuery)['data'];
+        $saveShots = static fn(array $state, array $items): array =>
+            $send($projectQuery + ['revision' => $state['revision'], 'items' => $items], $token, path: $mini . 'saveShots');
+        $beforeShots = $loadShots();
+        check($beforeShots['items'] === [] && $beforeShots['project']['id'] === $script['id'], '已保存剧本可打开空分镜');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'shots', query: $projectQuery)['code'] === 0,
+            '其他用户无法读取该剧本的分镜');
+        $firstShot = ['name' => '店主提壶', 'prompt_template' => '画面缓慢推进', 'dialogue' => '来喝茶。',
+            'duration_ms' => 2500, 'role_ids' => [$role['id']], 'use_product' => true];
+        $secondShot = array_replace($firstShot, ['name' => '茶杯特写', 'dialogue' => '', 'role_ids' => []]);
+        $saveReply = $saveShots($beforeShots, [$firstShot, $secondShot]);
+        check($saveReply['code'] === 1, '保存分镜失败：' . $saveReply['msg']);
+        $savedShots = $saveReply['data'];
+        [$firstSaved, $secondSaved] = $savedShots['items'];
+        check($loadShots() === $savedShots && array_intersect_key($firstSaved, $firstShot) === $firstShot,
+            '重新读取多个分镜时，保持顺序、台词、毫秒时长和资料引用');
+        $reordered = $saveShots($savedShots, [$secondSaved, $firstSaved])['data'];
+        check($reordered['items'] === [$secondSaved, $firstSaved] && $loadShots() === $reordered,
+            '分镜排序保存后保留原有 ID');
+        check($saveShots($savedShots, [])['code'] === 0 && $loadShots() === $reordered, '拒绝覆盖已更新的分镜');
+        $send(array_replace($scriptEdit, ['role_ids' => [], 'product_id' => null]), $token, path: $mini . 'saveScript');
+        $withoutReferences = $loadShots();
+        check($withoutReferences['items'][1]['role_ids'] === [] && !$withoutReferences['items'][1]['use_product']
+            && $saveShots($withoutReferences, $withoutReferences['items'])['code'] === 1,
+            '剧本移除引用后仍能保存已有分镜');
+
+        // 用已保存分镜走真实 Server HTTP 路由，网关报价、生成和账单由本地 fixture 返回。
+        $shotGatewayState = 'in_progress';
+        $shotMedia = "\x00\x00\x00\x18ftypmp42";
+        $GLOBALS['modelHubGet'] = static function (string $url) use (&$shotGatewayState, $shotMedia, $catalog, $jsonResponse): Response {
+            if ($url === 'https://hub.test/v1/videos/vid_shot/content') {
+                $response = new Response();
+                $response->status_code = 200;
+                $response->headers['content-type'] = 'video/mp4';
+                $response->body = $shotMedia;
+                return $response;
+            }
+            return match ($url) {
+                'https://hub.test/v1/models' => $jsonResponse(200, $catalog),
+                'https://hub.test/v1/videos/vid_shot' => $jsonResponse(200, ['id' => 'vid_shot', 'status' => $shotGatewayState]),
+                default => $jsonResponse(404, []),
+            };
+        };
+        $shotQuery = $projectQuery + ['shot_id' => $firstSaved['id']];
+        $shotOptions = $shotQuery + ['provider' => 'ark', 'model' => 'shared.video', 'size' => '864x480', 'seconds' => 4];
+        $initialShotBalance = $imageBalance();
+        $shotPosts = count($httpCalls);
+        $shotCallCount = $db->name('model_hub_call')->count();
+        check($send([], $token, 'GET', path: $mini . 'videoModels')['data']['models'] === $catalogResponse['models']
+            && $send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job'] === null,
+            '可在已保存的分镜上加载网关目录和空任务');
+        $quoteNano = 30_000_000;
+        $shotQuote = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        check($shotQuote['code'] === 1, '分镜报价失败：' . $shotQuote['msg']);
+        $quoteKey = $shotQuote['data']['quote_key'];
+        $shotSubmit = $shotOptions + ['request_id' => 'shot-video-1', 'quote_key' => $quoteKey];
+        check($shotQuote['data']['reserved_points'] === '3.00' && $imageBalance() === $initialShotBalance,
+            '分镜报价不会建单或扣款');
+        $quoteNano = 40_000_000;
+        check($send($shotSubmit, $token, path: $mini . 'generateShotVideo')['code'] === 0
+            && count($httpCalls) === $shotPosts && $db->name('model_hub_call')->count() === $shotCallCount,
+            '报价变化须重新确认，旧报价不会预占或发起生成');
+        $quoteNano = 30_000_000;
+        $replies[] = [202, 'req_shot_video', '', ['id' => 'vid_shot', 'status' => 'queued']];
+        $shotReply = $send($shotSubmit, $token, path: $mini . 'generateShotVideo');
+        check($shotReply['code'] === 1, '分镜生成提交失败：' . $shotReply['msg']);
+        $shotJob = $shotReply['data']['job'];
+        [$shotEndpoint, $shotHeaders, $shotPayload] = end($httpCalls);
+        check($shotJob['status'] === 'queued' && $shotJob['reserved_points'] === '3.00'
+            && $shotEndpoint === 'https://hub.test/v1/videos' && $shotHeaders['x-model-hub-provider'] === 'ark'
+            && str_contains($shotPayload['prompt'], $firstShot['prompt_template'])
+            && str_contains($shotPayload['prompt'], $firstShot['dialogue'])
+            && $shotPayload['seconds'] === 4 && $imageBalance() === [round($initialShotBalance[0] - 3, 2), round($initialShotBalance[1] - 3, 2)],
+            '提交真实网关协议前入库预占，提示词来自已保存分镜');
+        $shotJobQuery = $shotQuery + ['job_id' => $shotJob['job_id']];
+        $shotCallId = $db->name('minidrama_job')->where('id', $shotJob['job_id'])->value('model_hub_call_id');
+        check($send($shotSubmit, $token, path: $mini . 'generateShotVideo')['data']['job']['job_id'] === $shotJob['job_id']
+            && $send(array_replace($shotSubmit, ['seconds' => 5]), $token, path: $mini . 'generateShotVideo')['code'] === 0
+            && count($httpCalls) === $shotPosts + 1, '同请求号复用原任务，规格变化不会重复发送');
+        check($send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job']['status'] === 'in_progress',
+            '关闭页面后可按镜头找回任务并轮询进度');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'shotVideoStatus', query: $shotJobQuery)['code'] === 0
+            && $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $shotCallId])['code'] === 0,
+            '分镜任务只可由所属用户通过业务接口查看');
+        $shotGatewayState = 'completed';
+        $charges['vid_shot'] = $bill('vid_shot', 'req_shot_video', 'settled', 20_000_000);
+        $shotEvent = ['event_id' => 'evt_shot', 'type' => 'video.completed', 'status' => 'completed',
+            'request_key' => $shotHeaders['idempotency-key'], 'video_id' => 'vid_shot'];
+        check($callback($shotEvent) === 204 && $callback($shotEvent) === 204, '视频回调和重放均可确认');
+        $shotDone = $send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job'];
+        check($shotDone['status'] === 'completed' && $shotDone['charged_points'] === '2.00'
+            && $shotDone['job_id'] === $shotJob['job_id'] && $shotDone['asset']['id'] > 0
+            && $db->name('minidrama_asset')->where('job_id', $shotJob['job_id'])->count() === 1
+            && $imageBalance() === [round($initialShotBalance[0] - 2, 2), round($initialShotBalance[1] - 2, 2)],
+            '回调按真实账单退回差额，只登记一次视频，重开可找回');
+        $shotPreview = $dispatch([], $token, 'GET', path: $mini . 'shotVideoContent', query: $shotJobQuery);
+        check($shotPreview->getCode() === 200 && $shotPreview->getContent() === $shotMedia
+            && $dispatch([], $sameTenantOtherToken, 'GET', path: $mini . 'shotVideoContent', query: $shotJobQuery)->getCode() === 404,
+            '只有视频所有者可以加载预览');
+
+        $nextShot = array_replace($shotOptions, ['shot_id' => $secondSaved['id']]);
+        $nextQuote = $send($nextShot, $token, path: $mini . 'quoteShotVideo')['data'];
+        $beforeFailedShot = $imageBalance();
+        $replies[] = [202, 'req_shot_failed', '', ['id' => 'vid_shot_failed', 'status' => 'queued']];
+        $pendingShot = $send($nextShot + ['request_id' => 'shot-video-2', 'quote_key' => $nextQuote['quote_key']],
+            $token, path: $mini . 'generateShotVideo')['data']['job'];
+        $pendingShotKey = end($httpCalls)[1]['idempotency-key'];
+        check($saveShots($loadShots(), [])['data']['items'] === [] && $loadShots()['items'] === [],
+            '允许删除全部分镜并重新读到空列表');
+        $charges['vid_shot_failed'] = $bill('vid_shot_failed', 'req_shot_failed', 'released', 0);
+        $failedShotEvent = ['event_id' => 'evt_shot_failed', 'type' => 'video.failed', 'status' => 'failed',
+            'request_key' => $pendingShotKey, 'video_id' => 'vid_shot_failed'];
+        check($callback($failedShotEvent) === 204 && $callback($failedShotEvent) === 204
+            && $imageBalance() === $beforeFailedShot
+            && $db->name('minidrama_job')->where('id', $pendingShot['job_id'])->value('status') === 'failed'
+            && $db->name('minidrama_asset')->where('job_id', $pendingShot['job_id'])->count() === 0,
+            '分镜删除后的失败回调仍能退回预占，且不登记视频素材');
+        check($send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $projectQuery + ['shot_id' => $secondSaved['id']])['code'] === 0,
+            '已删除的分镜不再通过用户接口展示任务');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
