@@ -12,6 +12,7 @@ use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubMediaSettlement;
 use app\common\service\model_hub\ModelHubMediaWebhook;
 use app\common\service\model_hub\ModelHubRuntimeService;
+use app\common\service\open_platform\OpenPolicy;
 use DateTimeImmutable;
 use DateTimeZone;
 use InvalidArgumentException;
@@ -20,54 +21,61 @@ use WpOrg\Requests\Exception as RequestException;
 
 final class MiniDramaRoleImages
 {
-    public static function quote(int $user, int $roleId, string $provider, string $model, string $size, bool $threeView = false): array
+    private const REFERENCE_URL_TTL_SECONDS = 3600;
+
+    public static function quote(int $user, int $roleId, string $provider, string $model, string $size, bool $threeView = false, ?int $referenceAssetId = null): array
     {
-        self::prompt($user, $roleId, $threeView);
-        $quote = self::findQuote(ModelHubImageClient::configured(), $provider, $model, $size);
+        $role = MiniDramaLibrary::role($user, $roleId);
+        $referenceUrl = self::referenceUrl($user, $roleId, $threeView, $referenceAssetId);
+        self::prompt((string)$role['description'], $threeView, $referenceUrl !== null);
+        $quote = self::findQuote(ModelHubImageClient::configured(), $provider, $model, $size, $referenceUrl !== null);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
             'three_view' => $threeView,
-        ];
+        ] + ($referenceAssetId === null ? [] : ['reference_asset_id' => $referenceAssetId]);
     }
 
-    public static function submit(int $user, int $roleId, string $requestId, string $provider, string $model, string $size, bool $threeView = false): array
+    public static function submit(int $user, int $roleId, string $requestId, string $provider, string $model, string $size, bool $threeView = false, ?int $referenceAssetId = null): array
     {
         if (!preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
             throw new InvalidArgumentException('请求号格式无效');
         }
-        MiniDramaLibrary::role($user, $roleId);
+        $role = MiniDramaLibrary::role($user, $roleId);
         $key = 'minidrama-role-image:' . $requestId;
         $callKey = hash('sha256', (int)request()->tenantId . ':' . $user . ':' . $key);
         $job = MiniDramaJob::where(['user_id' => $user, 'request_key' => $callKey])->findOrEmpty();
         if (!$job->isEmpty()) {
-            $call = self::replayCall($job, $roleId, $provider, $model, $size, $threeView);
+            $call = self::replayCall($job, $roleId, $provider, $model, $size, $threeView, $referenceAssetId);
             return self::refresh($job, $call);
         }
 
-        $prompt = self::prompt($user, $roleId, $threeView);
+        $referenceUrl = self::referenceUrl($user, $roleId, $threeView, $referenceAssetId);
+        $prompt = self::prompt((string)$role['description'], $threeView, $referenceUrl !== null);
         [$webhookId] = ModelHubMediaWebhook::config();
         $client = ModelHubImageClient::configured();
-        $quote = self::findQuote($client, $provider, $model, $size);
+        $quote = self::findQuote($client, $provider, $model, $size, $referenceUrl !== null);
         // 先完成同一笔事务里的本地任务和预占，回调到达时一定能找到业务任务。
         [$job, $call, $fresh] = Db::transaction(static function () use (
-            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $quote
+            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $referenceAssetId, $quote
         ): array {
             MiniDramaLibrary::role($user, $roleId, true);
             $prior = MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId, 'request_key' => $callKey])->findOrEmpty();
             if (!$prior->isEmpty()) {
-                $call = self::replayCall($prior, $roleId, $provider, $model, $size, $threeView);
+                $call = self::replayCall($prior, $roleId, $provider, $model, $size, $threeView, $referenceAssetId);
                 return [$prior, $call, false];
             }
             if (MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])
                 ->whereIn('status', ['queued', 'in_progress', 'needs_review'])->find()) {
                 throw new InvalidArgumentException('请先等待此人物的生成任务结束');
             }
+            // 只保存素材 ID。临时签名地址仅在提交网关时使用。
+            $reference = $referenceAssetId === null ? [] : ['reference_asset_id' => $referenceAssetId];
             [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, $key, [
                 'capability' => 'image', 'model' => $model, 'estimated_units' => 1,
                 'parameters' => [
                     'role_id' => $roleId, 'prompt' => $prompt, 'provider' => $provider, 'size' => $size, 'three_view' => $threeView,
-                ],
-            ], ['minidrama_role_image' => true, 'image_status' => 'queued', 'three_view' => $threeView], static fn() => $quote);
+                ] + $reference,
+            ], ['minidrama_role_image' => true, 'image_status' => 'queued', 'three_view' => $threeView] + $reference, static fn() => $quote);
             $job = $fresh ? MiniDramaJob::create([
                 'user_id' => $user, 'role_id' => $roleId, 'request_key' => $call['call_key'],
                 'model_hub_call_id' => (int)$call['id'], 'provider' => $provider, 'model' => $model, 'size' => $size,
@@ -79,7 +87,7 @@ final class MiniDramaRoleImages
         }
 
         try {
-            $receipt = $client->submit((string)$call['call_key'], $provider, $model, $prompt, $size, $webhookId);
+            $receipt = $client->submit((string)$call['call_key'], $provider, $model, $prompt, $size, $webhookId, $referenceUrl);
         } catch (RequestException) {
             $receipt = ['image_status' => 'submission_unknown'];
         }
@@ -230,6 +238,9 @@ final class MiniDramaRoleImages
             'reserved_points' => self::points((float)$bill['reserved_points']),
             'charged_points' => self::points((float)$bill['charged_points']), 'reason' => $current['reason'],
         ];
+        if (isset($bill['result']['reference_asset_id'])) {
+            $result['reference_asset_id'] = (int)$bill['result']['reference_asset_id'];
+        }
         if ($asset !== null) {
             $result['asset'] = MiniDramaLibrary::assetDto($asset, $imageUrl);
         }
@@ -299,12 +310,45 @@ final class MiniDramaRoleImages
         return in_array($call['status'], ['settled', 'refunded'], true);
     }
 
-    private static function prompt(int $user, int $roleId, bool $threeView): string
+    private static function referenceUrl(int $user, int $roleId, bool $threeView, ?int $referenceAssetId): ?string
     {
-        $role = MiniDramaLibrary::role($user, $roleId);
-        $prompt = trim((string)$role['description']);
-        if ($prompt === '') {
+        if ($referenceAssetId === null) {
+            return null;
+        }
+        if (!$threeView) {
+            throw new InvalidArgumentException('使用参考照片时请选择生成三视图');
+        }
+        $asset = MiniDramaLibrary::assets('role', $user, $roleId)->where('id', $referenceAssetId)->findOrEmpty();
+        if ($asset->isEmpty() || (int)$asset['file_id'] <= 0) {
+            throw new InvalidArgumentException('请选择当前人物已上传的照片');
+        }
+
+        // 异步网关可能排队，参考图签名需要覆盖排队和供应商读取时间。
+        $url = MiniDramaLibrary::assetDto($asset, signedUrlTtlSeconds: self::REFERENCE_URL_TTL_SECONDS)['url'];
+        $parts = filter_var($url, FILTER_VALIDATE_URL) ? parse_url($url) : false;
+        $host = strtolower(trim((string)($parts['host'] ?? ''), '[].'));
+        $publicHost = filter_var($host, FILTER_VALIDATE_IP) !== false ? OpenPolicy::isPublicIp($host)
+            : preg_match('/\.[a-z][a-z0-9-]*\z/', $host) === 1
+                && !str_ends_with($host, '.local') && !str_ends_with($host, '.localhost');
+        if (!$parts || ($parts['scheme'] ?? '') !== 'https' || !$publicHost
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])) {
+            throw new InvalidArgumentException('参考照片需要供应商可访问的 HTTPS 图片地址');
+        }
+        return $url;
+    }
+
+    private static function prompt(string $description, bool $threeView, bool $withReference): string
+    {
+        $description = trim($description);
+        if (!$withReference && $description === '') {
             throw new InvalidArgumentException('请先填写人物描述');
+        }
+        $prompt = $description;
+        if ($withReference) {
+            $prompt = '以参考照片为准，保持同一人物的面容、发型、服装和配饰。与照片冲突时以照片为准。';
+            if ($description !== '') {
+                $prompt .= "\n人物描述补充：" . $description;
+            }
         }
         if ($threeView) {
             // 沿用角色库展示图布局，五个视角排在同一张图内。
@@ -314,18 +358,18 @@ final class MiniDramaRoleImages
         return $prompt;
     }
 
-    private static function findQuote(ModelHubImageClient $client, string $provider, string $model, string $size): array
+    private static function findQuote(ModelHubImageClient $client, string $provider, string $model, string $size, bool $withReference): array
     {
-        $client->requireAvailableSize($provider, $model, $size);
+        $client->requireAvailableSize($provider, $model, $size, $withReference);
         return $client->quote($provider, ['capability' => 'image', 'model' => $model, 'size' => $size, 'n' => 1]);
     }
 
-    private static function replayCall(MiniDramaJob $job, int $roleId, string $provider, string $model, string $size, bool $threeView): ModelHubCall
+    private static function replayCall(MiniDramaJob $job, int $roleId, string $provider, string $model, string $size, bool $threeView, ?int $referenceAssetId): ModelHubCall
     {
         $call = self::call($job);
         $wasThreeView = ($call['result']['three_view'] ?? false) === true;
         if ((int)$job['role_id'] !== $roleId || $job['provider'] !== $provider || $job['model'] !== $model
-            || $job['size'] !== $size || $wasThreeView !== $threeView) {
+            || $job['size'] !== $size || $wasThreeView !== $threeView || ($call['result']['reference_asset_id'] ?? null) !== $referenceAssetId) {
             throw new InvalidArgumentException('该请求号已用于其他人物生成参数');
         }
         return $call;

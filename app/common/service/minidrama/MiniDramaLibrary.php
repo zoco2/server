@@ -136,14 +136,15 @@ final class MiniDramaLibrary
         return MiniDramaAsset::where(['target_kind' => $kind, 'target_id' => $itemId, 'user_id' => $user])->whereNull('delete_time');
     }
 
-    public static function assetDto(MiniDramaAsset $asset, ?string $currentUrl = null): array
+    public static function assetDto(MiniDramaAsset $asset, ?string $currentUrl = null, ?int $signedUrlTtlSeconds = null): array
     {
         $fileId = (int)$asset['file_id'];
         if ($fileId > 0) {
             // 文件归属取上传回执，预览地址由存储配置生成。
             $file = self::file((int)$asset['user_id'], $fileId, false);
             $url = $file->isEmpty() ? '' : FileService::getFileUrlByStorage(
-                $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? ''
+                $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? '',
+                $signedUrlTtlSeconds
             );
             return ['id' => (int)$asset['id'], 'file_id' => $fileId, 'url' => $url];
         }
