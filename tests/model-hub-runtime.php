@@ -1062,8 +1062,15 @@ PROMPT;
         $quoteNano = 30_000_000;
         $initialLibraryBalance = $imageBalance();
         $quoteResult = $send($roleOptions, $token, path: $mini . 'quoteRoleImage');
-        check($quoteResult['data']['reserved_points'] === '3.00' && $imageBalance() === $initialLibraryBalance
-            && $db->name('minidrama_job')->count() === 0, '报价不创建任务、不预占');
+        $threeViewOptions = $roleOptions + ['three_view' => true];
+        $threeViewQuote = $send($threeViewOptions, $token, path: $mini . 'quoteRoleImage');
+        check($quoteResult['data'] === ['reserved_points' => '3.00', 'three_view' => false]
+            && $threeViewQuote['data'] === ['reserved_points' => '3.00', 'three_view' => true]
+            && $imageBalance() === $initialLibraryBalance && $db->name('minidrama_job')->count() === 0,
+            '报价回显三视图选项且不创建任务、不预占');
+        check($send($roleOptions + ['three_view' => 'false'], $token, path: $mini . 'quoteRoleImage')['code'] === 0
+            && $send($roleOptions + ['three_view' => null, 'request_id' => 'invalid-flag'], $token,
+                path: $mini . 'generateRoleImage')['code'] === 0, '三视图仅接受 JSON 布尔值');
         $callCount = $db->name('model_hub_call')->count();
         $beforeSubmit = count($httpCalls);
         $db->execute("CREATE TRIGGER minidrama_job_abort BEFORE INSERT ON la_minidrama_job
@@ -1082,11 +1089,12 @@ PROMPT;
         $replies[] = [503, 'req_role_trace', '', ['error' => ['code' => 'upstream_error']]];
         $job = $send($roleOptions + ['request_id' => 'role-1'], $token, path: $mini . 'generateRoleImage')['data']['job'];
         $roleKey = end($httpCalls)[1]['idempotency-key'];
-        check($job['status'] === 'needs_review' && $job['reserved_points'] === '3.00'
+        check($job['status'] === 'needs_review' && $job['reserved_points'] === '3.00' && $job['three_view'] === false
             && end($httpCalls)[2] === ['model' => $selectedModel, 'prompt' => $saveRole['description'],
                 'n' => 1, 'response_format' => 'url', 'size' => '1.5K']
             && $imageBalance() === [$initialLibraryBalance[0] - 3, $initialLibraryBalance[1] - 3], '真实调用前预占、入库，提交丢失保留原任务');
-        check($send($roleOptions + ['request_id' => 'role-1'], $token, path: $mini . 'generateRoleImage')['data']['job']['job_id'] === $job['job_id']
+        check($send($roleOptions + ['request_id' => 'role-1', 'three_view' => false], $token,
+            path: $mini . 'generateRoleImage')['data']['job']['job_id'] === $job['job_id']
             && $send($roleOptions + ['request_id' => 'role-dup'], $token, path: $mini . 'generateRoleImage')['code'] === 0
             && count($httpCalls) === $beforeSubmit + 1, '同请求只恢复原任务，其他请求不能重复派单');
 
@@ -1113,6 +1121,30 @@ PROMPT;
             && $roleList['cover_asset_id'] === $role['cover_asset_id'], '一次登记一个归档素材，生成不会覆盖已选封面');
         $changedRole = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $doneRole['asset']['id']], $token, path: $mini . 'save')['data'];
         check($changedRole['cover_asset_id'] === $doneRole['asset']['id'], '用户可显式把生成图片设为封面');
+
+        $threeViewRequest = $threeViewOptions + ['request_id' => 'role-three-view'];
+        $beforeThreeViewPosts = count($httpCalls);
+        $beforeThreeViewBalance = $imageBalance();
+        $replies[] = $imageTaskReply('req_role_three_view', [], 'queued');
+        $threeViewJob = $send($threeViewRequest, $token, path: $mini . 'generateRoleImage')['data']['job'];
+        [$threeViewUrl, $threeViewHeaders, $threeViewPayload] = end($httpCalls);
+        check($threeViewJob['three_view'] === true && $threeViewUrl === 'https://hub.test/v1/images/tasks'
+            && $threeViewPayload['n'] === 1 && $threeViewPayload['size'] === '1.5K'
+            && str_starts_with($threeViewPayload['prompt'], $saveRole['description'])
+            && str_contains($threeViewPayload['prompt'], '侧脸和正脸特写')
+            && str_contains($threeViewPayload['prompt'], '正面、侧面、背面全身图'),
+            '三视图保留人物描述和供应商分辨率，只提交一张组合图');
+        $imageTasks['imgt_role_three_view'] = $imageTaskReply('req_role_three_view', [['id' => 'img_role_views', 'url' => $imageURL]])[3];
+        $charges['req_role_three_view'] = $bill('req_role_three_view', 'req_role_three_view', 'settled', 0);
+        check($callback(['event_id' => 'evt_role_views', 'type' => 'image.completed', 'status' => 'completed',
+            'request_key' => $threeViewHeaders['idempotency-key'], 'image_task_id' => 'imgt_role_three_view']) === 204,
+            '三视图继续使用已有的回调结算');
+        $threeViewDone = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['data']['job'];
+        check($threeViewDone['job_id'] === $threeViewJob['job_id'] && $threeViewDone['three_view'] === true
+            && $threeViewDone['status'] === 'completed' && $threeViewDone['asset']['id'] > 0
+            && $send($threeViewRequest, $token, path: $mini . 'generateRoleImage')['data']['job']['job_id'] === $threeViewJob['job_id']
+            && $send(array_replace($threeViewRequest, ['three_view' => false]), $token, path: $mini . 'generateRoleImage')['code'] === 0
+            && count($httpCalls) === $beforeThreeViewPosts + 1 && $imageBalance() === $beforeThreeViewBalance, '三视图选项可恢复且幂等重放不得修改');
 
         $scriptDraft = ['name' => '沏茶短剧', 'script_text' => '', 'role_ids' => [], 'product_id' => null];
         check($send($scriptDraft, path: $mini . 'saveScript')['code'] === 0, '剧本保存需要登录');
