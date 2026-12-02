@@ -1346,3 +1346,8 @@ WHERE tenant_id={tenantId} AND is_disable=0 AND (
     source_menu_key='core_tenant_base_config'
     OR component IN ('setting/base-config','setting/business-price','smart_edit/config','geo/config','channel/share_setting')
 );
+
+INSERT INTO `la_tenant_system_menu_{tenantSn}`
+    (tenant_id,pid,type,name,icon,sort,perms,paths,component,selected,params,is_cache,is_show,is_disable,app_code,source,source_menu_key,is_core,create_time,update_time)
+SELECT {tenantId},0,'C','邀请码','el-icon-Tickets',690,'merchant.invite_code/lists','invite-code','invite-code/index','','',0,1,0,'','core','core_tenant_invite_code',1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
+WHERE NOT EXISTS (SELECT 1 FROM `la_tenant_system_menu_{tenantSn}` WHERE tenant_id={tenantId} AND source_menu_key='core_tenant_invite_code');
