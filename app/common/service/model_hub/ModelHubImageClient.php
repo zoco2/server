@@ -115,8 +115,9 @@ final class ModelHubImageClient extends ModelHubBillingClient
         $error = ModelHubVideoClient::errorCode($body['error'] ?? null);
         $rejected = $error !== '' && (($http >= 400 && $http < 500 && !in_array($http, [408, 409, 499], true))
             || ($http === 503 && in_array($error, ['request_log_unavailable', 'billing_unavailable'], true)));
-        return ['image_status' => $rejected ? 'failed' : 'submission_unknown', 'error_code' => $error,
+        $receipt = ['image_status' => $rejected ? 'failed' : 'submission_unknown', 'error_code' => $error,
             'submission_rejected' => $rejected, 'model_hub_request_id' => (string)($response->headers['x-request-id'] ?? '')];
+        return $rejected ? $receipt + self::errorMessage($body['error'] ?? null) : $receipt;
     }
 
     public static function isTaskId(mixed $id): bool
@@ -142,6 +143,20 @@ final class ModelHubImageClient extends ModelHubBillingClient
         return (int)$response->status_code === 200 ? self::task($response) : null;
     }
 
+    private static function errorMessage(mixed $error): array
+    {
+        $message = is_array($error) ? ($error['message'] ?? null) : null;
+        if (!is_string($message)) {
+            return [];
+        }
+        // 供应商报错可能带上传照片的签名链接，展示前去除链接及凭证。
+        $message = preg_replace('~https?://[^\s<>"\x27]+~iu', '[链接已隐藏]', $message) ?? '';
+        $message = preg_replace('/\b(?:Bearer|Basic)\s+[^\s,;]+|(?:sk-|whsec_)[a-z0-9_-]+|\b(?:api[_ -]?key|token|secret)\s*[:=]\s*[^\s,;]+/iu',
+            '[凭证已隐藏]', $message) ?? '';
+        $message = trim(preg_replace('/[\x00-\x20\x7f]+/', ' ', $message) ?? '');
+        return $message === '' ? [] : ['error_message' => mb_substr($message, 0, 500, 'UTF-8')];
+    }
+
     private static function task(Response $response, ?string $expectedId = null): ?array
     {
         $body = json_decode($response->body, true);
@@ -155,7 +170,8 @@ final class ModelHubImageClient extends ModelHubBillingClient
         }
         $result = ['gateway_image_task_id' => $id, 'model_hub_request_id' => $requestId, 'image_status' => $state];
         if ($state === 'failed') {
-            return $result + ['error_code' => ModelHubVideoClient::errorCode($body['error'] ?? null) ?: 'image_failed'];
+            return $result + ['error_code' => ModelHubVideoClient::errorCode($body['error'] ?? null) ?: 'image_failed']
+                + self::errorMessage($body['error'] ?? null);
         }
         if ($state !== 'completed') {
             return $result;
