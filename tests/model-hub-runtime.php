@@ -1008,8 +1008,8 @@ PROMPT;
 
         // 新短剧人物与商品走独立资料库。HTTP、租户归属、计费和回调沿用真实运行时。
         $install = file_get_contents(dirname(__DIR__) . '/public/install/db/like.sql');
-        preg_match_all('/^CREATE TABLE IF NOT EXISTS `la_minidrama_[a-z]+` \([\s\S]*?^\) ENGINE=InnoDB[^;]*;/m', $install, $schema);
-        check(count($schema[0]) === 7, '短剧 V1 的安装快照包含七张业务表');
+        preg_match_all('/^CREATE TABLE IF NOT EXISTS `la_minidrama_[a-z_]+` \([\s\S]*?^\) ENGINE=InnoDB[^;]*;/m', $install, $schema);
+        check(count($schema[0]) === 8, '短剧 V1 的安装快照包含模板分类表');
         foreach ($schema[0] as $statement) {
             // 在无需 MySQL 服务的本地测试中使用相同列、唯一约束和检查约束。
             $sqlite = preg_replace([
@@ -1040,7 +1040,8 @@ PROMPT;
             check($send($saveRole + ['file_ids' => [$otherFile]], $token, path: $mini . 'save')['code'] === 0,
                 '不能选其他用户或租户的上传文件');
         }
-        check($db->name('minidrama_role')->count() === 0, '无权图片关联回滚人物创建');
+        check($send($saveRole + ['file_ids' => [101, 102]], $token, path: $mini . 'save')['code'] === 0
+            && $db->name('minidrama_role')->count() === 0, '人物拒绝多图上传，无权图片不会创建资料');
         $role = $send($saveRole + ['file_ids' => [101]], $token, path: $mini . 'save')['data'];
         check($role['images'][0]['file_id'] === 101 && $role['cover_asset_id'] === $role['images'][0]['id'], '首张上传图片成为默认封面');
         $product = $send(['kind' => 'product', 'name' => '水壶', 'brand' => '自有品牌',
@@ -1118,10 +1119,11 @@ PROMPT;
         $doneRole = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['data']['job'];
         $roleList = $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'][0];
         check($doneRole['status'] === 'completed' && $doneRole['charged_points'] === '2.00'
-            && $doneRole['asset']['url'] === $imageURL && count($roleList['images']) === 2
-            && $roleList['cover_asset_id'] === $role['cover_asset_id'], '一次登记一个归档素材，生成不会覆盖已选封面');
-        $changedRole = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $doneRole['asset']['id']], $token, path: $mini . 'save')['data'];
-        check($changedRole['cover_asset_id'] === $doneRole['asset']['id'], '用户可显式把生成图片设为封面');
+            && $doneRole['asset']['url'] === $imageURL && $doneRole['current_image']
+            && $roleList['images'] === [$doneRole['asset']] && $roleList['cover_asset_id'] === $doneRole['asset']['id'],
+            '普通形象生成后替换人物当前图');
+        $changedRole = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $role['cover_asset_id']], $token, path: $mini . 'save')['data'];
+        check($changedRole['cover_asset_id'] === $doneRole['asset']['id'], '旧客户端修改资料不会恢复历史封面');
 
         $threeViewRequest = $threeViewOptions + ['request_id' => 'role-three-view'];
         $beforeThreeViewPosts = count($httpCalls);
@@ -1142,14 +1144,14 @@ PROMPT;
             '三视图继续使用已有的回调结算');
         $threeViewDone = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['data']['job'];
         check($threeViewDone['job_id'] === $threeViewJob['job_id'] && $threeViewDone['three_view'] === true
-            && $threeViewDone['status'] === 'completed' && $threeViewDone['asset']['id'] > 0
+            && $threeViewDone['status'] === 'completed' && $threeViewDone['asset']['id'] > 0 && $threeViewDone['current_image']
             && $send($threeViewRequest, $token, path: $mini . 'generateRoleImage')['data']['job']['job_id'] === $threeViewJob['job_id']
             && $send(array_replace($threeViewRequest, ['three_view' => false]), $token, path: $mini . 'generateRoleImage')['code'] === 0
             && count($httpCalls) === $beforeThreeViewPosts + 1 && $imageBalance() === $beforeThreeViewBalance, '三视图选项可恢复且幂等重放不得修改');
 
-        $draftCover = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $threeViewDone['asset']['id']],
-            $token, path: $mini . 'save')['data'];
-        check($draftCover['cover_asset_id'] === $threeViewDone['asset']['id'], '可将当前三视图设为角色封面');
+        $draftCover = $send($saveRole + ['id' => $role['id']], $token, path: $mini . 'save')['data'];
+        check($draftCover['cover_asset_id'] === $threeViewDone['asset']['id']
+            && $draftCover['images'] === [$threeViewDone['asset']], '三视图替换旧形象，修改资料时保留当前图');
 
         $beforeRoleFailure = $imageBalance();
         $replies[] = $imageTaskReply('req_role_failed_billing', [], 'queued');
@@ -1172,7 +1174,9 @@ PROMPT;
             && $failedPending['billing_status'] === 'needs_review' && $failedPending['retry_allowed']
             && str_contains($failedPending['error_message'], 'Provider rejected reference')
             && !str_contains($failedPending['error_message'], 'fixture-secret') && !str_contains($failedPending['error_message'], 'demo-credential')
-            && !isset($failedPending['asset']), '生成失败与账单待核对独立显示，返回去除凭证的供应商错误');
+            && !$failedPending['current_image'] && !isset($failedPending['asset'])
+            && $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'][0]['cover_asset_id'] === $draftCover['cover_asset_id'],
+            '生成失败保留当前图并返回去除凭证的供应商错误');
 
         unset($GLOBALS['modelHubEnv']['model_hub.notify_secret'], $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id']);
         check(!$readFailedView()['retry_allowed']
@@ -1199,10 +1203,11 @@ PROMPT;
         $oldView = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $oldViewQuery)['data']['job'];
         check($newViewDone['generation_status'] === 'completed' && $newViewDone['billing_status'] === 'settled'
             && $newViewDone['asset']['three_view'] === true && $latestViews === [$newViewDone['asset']]
-            && count($latestLibrary['images']) === 3
+            && $newViewDone['current_image'] && $latestLibrary['images'] === [$newViewDone['asset']]
             && $latestLibrary['cover_asset_id'] === $newViewDone['asset']['id']
             && (int)$db->name('minidrama_role')->where('id', $role['id'])->value('cover_asset_id') === $newViewDone['asset']['id']
-            && $oldView['asset'] === $threeViewDone['asset'], '图库保留原照、普通生成图和最新三视图，旧封面随视图替换且旧任务仍可回看');
+            && !$oldView['current_image'] && $oldView['asset'] === $threeViewDone['asset'],
+            '人物仅显示最新生成图，旧任务仍能查看旧图');
 
         $charges['req_role_failed_billing'] = $bill('req_role_failed_billing', 'req_role_failed_billing', 'released', 0);
         check($callback($failedViewEvent) === 204 && $callback($failedViewEvent) === 204, '账单释放时失败回调可重放');
@@ -1213,8 +1218,13 @@ PROMPT;
             '失败账单自动全额退款一次，独立保留生成失败状态');
 
         $db->name('tenant_file')->insert(array_replace($file, ['id' => 105, 'uri' => 'https://127.0.0.1/photo.png']));
-        $photoRole = $send(['kind' => 'role', 'name' => '仅上传照片的人物', 'file_ids' => [101, 102, 105]],
-            $token, path: $mini . 'save')['data'];
+        $photoDetails = ['kind' => 'role', 'name' => '仅上传照片的人物'];
+        $photoRole = $send($photoDetails + ['file_ids' => [105]], $token, path: $mini . 'save')['data'];
+        $localPhoto = $photoRole['images'][0];
+        $photoDetails['id'] = $photoRole['id'];
+        $photoRole = $send($photoDetails + ['file_ids' => [101]], $token, path: $mini . 'save')['data'];
+        check(count($photoRole['images']) === 1 && $photoRole['images'][0]['file_id'] === 101,
+            '后一次上传替换当前图');
         $photoOptions = array_replace($threeViewOptions, ['role_id' => $photoRole['id'],
             'reference_asset_id' => $photoRole['images'][0]['id']]);
         $photoQuotePath = $mini . 'quoteRoleImage';
@@ -1233,7 +1243,7 @@ PROMPT;
         foreach ([
             array_replace($photoOptions, ['three_view' => false]),
             array_replace($photoOptions, ['reference_asset_id' => $role['images'][0]['id']]),
-            array_replace($photoOptions, ['reference_asset_id' => $photoRole['images'][2]['id']]),
+            array_replace($photoOptions, ['reference_asset_id' => $localPhoto['id']]),
             $roleOptions + ['three_view' => true, 'reference_asset_id' => $doneRole['asset']['id']],
         ] as $invalidPhoto) {
             check($send($invalidPhoto, $token, path: $photoQuotePath)['code'] === 0
@@ -1259,6 +1269,9 @@ PROMPT;
             && str_contains($photoPayload['prompt'], '正面、侧面、背面全身图')
             && $imageBalance() === [round($beforePhotoBalance[0] - 3, 2), round($beforePhotoBalance[1] - 3, 2)],
             '按真实照片提交一张三视图并预占');
+        $laterUpload = $send($photoDetails + ['file_ids' => [102]], $token, path: $mini . 'save')['data'];
+        check(count($laterUpload['images']) === 1 && $laterUpload['images'][0]['file_id'] === 102,
+            '任务排队期间仍可更换当前图片');
         $imageTasks['imgt_role_photo'] = $imageTaskReply('req_role_photo', [['id' => 'img_role_photo', 'url' => $imageURL]])[3];
         $charges['req_role_photo'] = $bill('req_role_photo', 'req_role_photo', 'settled', 0);
         check($callback(['event_id' => 'evt_role_photo', 'type' => 'image.completed', 'status' => 'completed',
@@ -1267,12 +1280,25 @@ PROMPT;
         $photoDone = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: ['role_id' => $photoRole['id']])['data']['job'];
         $photoCallId = $db->name('minidrama_job')->where('id', $photoJob['job_id'])->value('model_hub_call_id');
         $photoCallResult = json_decode($db->name('model_hub_call')->where('id', $photoCallId)->value('result'), true);
-        check($photoDone['status'] === 'completed' && $photoDone['asset']['id'] > 0
+        $afterPhotoCallback = $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'][0];
+        check($photoDone['status'] === 'completed' && $photoDone['asset']['id'] > 0 && !$photoDone['current_image']
+            && $afterPhotoCallback['images'] === $laterUpload['images'] && $afterPhotoCallback['cover_asset_id'] === $laterUpload['cover_asset_id']
             && $photoDone['reference_asset_id'] === $photoOptions['reference_asset_id'] && !isset($photoCallResult['reference_image'])
             && $send($photoRequest, $token, path: $photoGeneratePath)['data']['job']['job_id'] === $photoJob['job_id']
-            && $send(array_replace($photoRequest, ['reference_asset_id' => $photoRole['images'][1]['id']]), $token,
+            && $send(array_replace($photoRequest, ['reference_asset_id' => $laterUpload['images'][0]['id']]), $token,
                 path: $photoGeneratePath)['code'] === 0 && count($httpCalls) === $beforePhotoPosts + 1
-            && $imageBalance() === $beforePhotoBalance, '重开任务保留素材 ID，重放不可更换照片，也不储存照片地址');
+            && $imageBalance() === $beforePhotoBalance, '迟到回调保留历史产物，后上传的照片仍是当前图且重放不改图');
+
+        // 模拟旧版已记录产物、封面仍指向原参考照片的角色。
+        unset($photoCallResult['role_image_before']);
+        $db->name('model_hub_call')->where('id', $photoCallId)->update(['result' => json_encode($photoCallResult)]);
+        $db->name('minidrama_role')->where('id', $photoRole['id'])->update(['cover_asset_id' => $photoOptions['reference_asset_id']]);
+        $legacyRole = $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'][0];
+        check($legacyRole['cover_asset_id'] === $photoDone['asset']['id'] && $legacyRole['images'] === [$photoDone['asset']],
+            '历史已完成任务在图库显示生成图');
+        $legacyPhoto = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: ['role_id' => $photoRole['id']])['data']['job'];
+        check($legacyPhoto['current_image'] && (int)$db->name('minidrama_role')->where('id', $photoRole['id'])->value('cover_asset_id') === $photoDone['asset']['id']
+            && $imageBalance() === $beforePhotoBalance, '以原参考图为条件补设封面，无须重新生成或扣费');
 
         $scriptDraft = ['name' => '沏茶短剧', 'script_text' => '', 'role_ids' => [], 'product_id' => null];
         check($send($scriptDraft, path: $mini . 'saveScript')['code'] === 0, '剧本保存需要登录');
@@ -1313,22 +1339,45 @@ PROMPT;
             'script_template' => "店主举起商品。\n切到商品特写。",
         ], $token, path: $mini . 'saveTemplate')['data'];
         $templateId = $template['id'];
+        $originalCategoryId = $template['category_id'];
         $db->name('minidrama_template')->where('id', $templateId)->update([
-            'form_schema_json' => '{"category":"古装","fields":[{"key":"product"}]}',
+            'form_schema_json' => '{"fields":[{"key":"product"}]}',
             'shots_json' => '[{"name":"商品特写"}]',
             'canvas_layout_json' => '{"zoom":1}',
         ]);
-        $editedTemplate = $send(array_replace($template, ['category' => '古装带货']), $token, path: $mini . 'saveTemplate')['data'];
-        $listedTemplates = $send([], $token, 'GET', path: $mini . 'templates')['data']['items'];
+        unset($template['shots']);
+        $editedTemplate = $send(array_replace($template, ['category_id' => null, 'category' => '古装带货']),
+            $token, path: $mini . 'saveTemplate')['data'];
+        $templateList = $send([], $token, 'GET', path: $mini . 'templates')['data'];
         $storedTemplate = $db->name('minidrama_template')->where('id', $templateId)->find();
-        check($listedTemplates === [$editedTemplate] && $editedTemplate['category'] === '古装带货'
-            && json_decode($storedTemplate['form_schema_json'], true)['fields'] === [['key' => 'product']]
+        check($templateList['items'] === [$editedTemplate]
+            && $templateList['categories'] === [
+                ['id' => $originalCategoryId, 'name' => '古装', 'scope' => 'user'],
+                ['id' => $editedTemplate['category_id'], 'name' => '古装带货', 'scope' => 'user'],
+            ]
+            && $editedTemplate['category'] === '古装带货' && $editedTemplate['category_id'] === $storedTemplate['category_id']
+            && json_decode($storedTemplate['form_schema_json'], true) === ['fields' => [['key' => 'product']]]
             && $storedTemplate['shots_json'] === '[{"name":"商品特写"}]' && $storedTemplate['canvas_layout_json'] === '{"zoom":1}',
-            '模板列表和分类沿用既有表，编辑保留表单、分镜及画布定义');
-        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'templates')['data']['items'] === []
+            '模板关联独立分类，分类列表保留可复用的原分类，编辑保留表单、分镜及画布定义');
+        $otherLists = $send([], $sameTenantOtherToken, 'GET', path: $mini . 'templates')['data'];
+        check($otherLists['items'] === [] && $otherLists['categories'] === []
             && $send($editedTemplate, $sameTenantOtherToken, path: $mini . 'saveTemplate')['code'] === 0
             && $send($editedTemplate, $token, tenantId: 1, path: $mini . 'saveTemplate')['code'] === 0,
-            '模板列表和编辑按租户、用户隔离');
+            '模板和分类按租户、用户隔离');
+        $categoryTest = ['name' => '分类测试', 'script_template' => '测试分类。'];
+        check($send($categoryTest + ['category_id' => $originalCategoryId], $sameTenantOtherToken, path: $mini . 'saveTemplate')['code'] === 0
+            && $send($categoryTest + ['category_id' => -1], $token, path: $mini . 'saveTemplate')['code'] === 0,
+            '拒绝关联其他用户的分类和无效分类 ID');
+        $otherCategory = $send($categoryTest + ['category' => '古装'], $sameTenantOtherToken, path: $mini . 'saveTemplate')['data'];
+        $linked = $send($categoryTest + ['category_id' => $originalCategoryId], $token, path: $mini . 'saveTemplate')['data'];
+        $reused = $send($categoryTest + ['id' => $linked['id'], 'category' => ' 古装 '], $token, path: $mini . 'saveTemplate')['data'];
+        $preserved = $send($categoryTest + ['id' => $linked['id']], $token, path: $mini . 'saveTemplate')['data'];
+        $cleared = $send($categoryTest + ['id' => $linked['id'], 'category_id' => null], $token, path: $mini . 'saveTemplate')['data'];
+        check($otherCategory['category_id'] !== $originalCategoryId && $linked['category_id'] === $originalCategoryId
+            && $reused['category_id'] === $originalCategoryId && $preserved['category_id'] === $originalCategoryId
+            && $cleared['category_id'] === null && $cleared['category'] === '未分类'
+            && $db->name('minidrama_template_category')->count() === 3,
+            '支持选择、复用、保留和清除分类，不同用户的同名分类独立');
         $fromTemplate = ['template_id' => $templateId, 'name' => '从模板创建', 'script_text' => $editedTemplate['script_template']];
         $applied = $send($fromTemplate, $token, path: $mini . 'saveScript')['data'];
         $createdFromTemplate = $db->name('minidrama_project')->where('id', $applied['id'])->find();
@@ -1337,6 +1386,168 @@ PROMPT;
             && $applied['script_text'] === $editedTemplate['script_template']
             && $send($fromTemplate, $sameTenantOtherToken, path: $mini . 'saveScript')['code'] === 0,
             '使用模板创建独立项目，并保留模板表单定义');
+        $copiedShots = $send([], $token, 'GET', path: $mini . 'shots', query: ['project_id' => $applied['id']])['data']['items'];
+        check(count($copiedShots) === 1 && $copiedShots[0]['name'] === '商品特写' && $copiedShots[0]['duration_ms'] === 3000,
+            '应用已有模板时复制原分镜并补齐可编辑的默认值');
+
+        // 直接写入平台和租户夹具。用户端的保存接口不具备发布共享模板的权限。
+        $scopeCategory = static fn(int $tenant, int $owner): int =>
+            (int)$db->name('minidrama_template_category')->insertGetId([
+                'tenant_id' => $tenant, 'user_id' => $owner, 'name' => '同名题材',
+                'create_time' => 1000, 'update_time' => 1000,
+            ]);
+        $scopeTemplate = static fn(int $tenant, int $owner, string $name, ?int $category, array $patch = []): int =>
+            (int)$db->name('minidrama_template')->insertGetId(array_replace([
+                'tenant_id' => $tenant, 'user_id' => $owner, 'name' => $name, 'category_id' => $category,
+                'script_template' => '模板正文。', 'form_schema_json' => '{"fields":[{"key":"product"}]}',
+                'shots_json' => '[{"name":"商品展示","duration_ms":3000}]',
+                'create_time' => 1000, 'update_time' => 1000,
+            ], $patch));
+        $platformCategoryId = $scopeCategory(0, 2);
+        $tenantCategoryId = $scopeCategory(2, 0);
+        $foreignTenantCategoryId = $scopeCategory(1, 0);
+        $foreignPersonalCategoryId = $scopeCategory(1, 2);
+        $platformTemplateId = $scopeTemplate(0, 2, '平台模板', $platformCategoryId);
+        $tenantTemplateId = $scopeTemplate(2, 0, '当前租户模板', $tenantCategoryId);
+        $foreignTenantTemplateId = $scopeTemplate(1, 0, '其他租户模板', $foreignTenantCategoryId);
+        $foreignPersonalTemplateId = $scopeTemplate(1, 2, '其他租户的同用户 ID 模板', $foreignPersonalCategoryId);
+        $disabledTemplateId = $scopeTemplate(0, 42, '停用的平台模板', null, ['enabled' => 0]);
+        $deletedTemplateId = $scopeTemplate(2, 0, '已删除的租户模板', null, ['delete_time' => 1000]);
+        $mislinkedPlatformId = $scopeTemplate(0, 42, '分类归属不符的平台模板', $platformCategoryId);
+
+        $personalTemplate = $send([
+            'name' => '个人模板', 'script_template' => '个人模板正文。', 'category' => '同名题材',
+            'scope' => 'platform', 'tenant_id' => 0, 'user_id' => 0,
+        ], $token, path: $mini . 'saveTemplate')['data'];
+        $personalTemplateId = $personalTemplate['id'];
+        $personalCategoryId = $personalTemplate['category_id'];
+        $storedPersonal = $db->name('minidrama_template')->where('id', $personalTemplateId)->find();
+        check($personalTemplate['scope'] === 'user' && (int)$storedPersonal['tenant_id'] === 2
+            && (int)$storedPersonal['user_id'] === 2
+            && !in_array($personalCategoryId, [$platformCategoryId, $tenantCategoryId, $foreignTenantCategoryId,
+                $foreignPersonalCategoryId], true),
+            '普通用户提交共享层级和所有者字段时仍只创建本人模板及分类');
+
+        $scopedList = $send([], $token, 'GET', path: $mini . 'templates')['data'];
+        $scopedItems = array_column($scopedList['items'], null, 'id');
+        $scopedCategories = array_column($scopedList['categories'], null, 'id');
+        check($scopedItems[$platformTemplateId]['scope'] === 'platform'
+            && $scopedItems[$platformTemplateId]['category_id'] === $platformCategoryId
+            && $scopedItems[$tenantTemplateId]['scope'] === 'tenant'
+            && $scopedItems[$tenantTemplateId]['category_id'] === $tenantCategoryId
+            && $scopedItems[$personalTemplateId]['scope'] === 'user'
+            && $scopedItems[$mislinkedPlatformId]['scope'] === 'platform'
+            && $scopedItems[$mislinkedPlatformId]['category_id'] === null
+            && $scopedItems[$mislinkedPlatformId]['category'] === '未分类'
+            && !isset($scopedItems[$otherCategory['id']]) && !isset($scopedItems[$foreignTenantTemplateId])
+            && !isset($scopedItems[$foreignPersonalTemplateId])
+            && !isset($scopedItems[$disabledTemplateId]) && !isset($scopedItems[$deletedTemplateId]),
+            '模板列表显示三层有效模板，分类归属不符时不展示该关联');
+        check($scopedCategories[$platformCategoryId] === ['id' => $platformCategoryId, 'name' => '同名题材', 'scope' => 'platform']
+            && $scopedCategories[$tenantCategoryId] === ['id' => $tenantCategoryId, 'name' => '同名题材', 'scope' => 'tenant']
+            && $scopedCategories[$personalCategoryId] === ['id' => $personalCategoryId, 'name' => '同名题材', 'scope' => 'user']
+            && !isset($scopedCategories[$foreignTenantCategoryId]) && !isset($scopedCategories[$otherCategory['category_id']])
+            && !isset($scopedCategories[$foreignPersonalCategoryId]),
+            '分类列表按实际所有者展示三层同名分类，排除其他用户或租户的分类');
+        $colleagueList = $send([], $sameTenantOtherToken, 'GET', path: $mini . 'templates')['data'];
+        $colleagueIds = array_column($colleagueList['items'], 'id');
+        check(in_array($platformTemplateId, $colleagueIds, true)
+            && in_array($tenantTemplateId, $colleagueIds, true)
+            && in_array($otherCategory['id'], $colleagueIds, true)
+            && !in_array($personalTemplateId, $colleagueIds, true),
+            '同租户不同用户共用平台和租户模板，各自读取本人模板');
+
+        foreach ([$platformTemplateId, $tenantTemplateId] as $sharedId) {
+            check($send($categoryTest + ['id' => $sharedId], $token, path: $mini . 'saveTemplate')['code'] === 0,
+                '普通用户不能编辑平台或租户模板，即使平台记录 user_id 恰好与本人相同');
+        }
+        foreach ([$platformCategoryId, $tenantCategoryId, $foreignTenantCategoryId] as $sharedCategoryId) {
+            check($send($categoryTest + ['id' => $personalTemplateId, 'category_id' => $sharedCategoryId],
+                $token, path: $mini . 'saveTemplate')['code'] === 0, '个人模板只能关联自己的分类');
+        }
+        foreach ([$platformTemplateId, $tenantTemplateId] as $sharedId) {
+            $sharedProject = $send(array_replace($fromTemplate, ['template_id' => $sharedId]), $token, path: $mini . 'saveScript')['data'];
+            $storedSharedProject = $db->name('minidrama_project')->where('id', $sharedProject['id'])->find();
+            $sharedShots = $send([], $token, 'GET', path: $mini . 'shots',
+                query: ['project_id' => $sharedProject['id']])['data']['items'];
+            check((int)$storedSharedProject['template_id'] === $sharedId && (int)$storedSharedProject['tenant_id'] === 2
+                && (int)$storedSharedProject['user_id'] === 2 && $sharedShots[0]['name'] === '商品展示',
+                '应用共享模板后生成所属当前用户的新项目和独立分镜');
+        }
+        $projectsBeforeDeniedTemplates = $db->name('minidrama_project')->count();
+        foreach ([$foreignTenantTemplateId, $foreignPersonalTemplateId, $otherCategory['id'],
+            $disabledTemplateId, $deletedTemplateId] as $unavailableId) {
+            check($send(array_replace($fromTemplate, ['template_id' => $unavailableId]),
+                $token, path: $mini . 'saveScript')['code'] === 0, '无法应用越权、停用或已删除的模板');
+        }
+        check($db->name('minidrama_project')->count() === $projectsBeforeDeniedTemplates, '被拒绝的套用不留下项目');
+
+        $templateShots = [
+            ['name' => '展示茶铺', 'prompt_template' => '拉近门头', 'dialogue' => '', 'duration_ms' => 3000, 'use_product' => false,
+                'model' => 'shared.video', 'model_options' => ['provider' => 'ark', 'size' => '864x480']],
+            ['name' => '水壶特写', 'prompt_template' => '展示水壶', 'dialogue' => '这是一升容量。', 'duration_ms' => 2500, 'use_product' => true,
+                'model' => 'shared.video', 'model_options' => ['provider' => 'bailian', 'size' => '1280x720']],
+        ];
+        $inlineTemplate = $send(['name' => '水壶模板', 'script_template' => '以水壶为主角。', 'shots' => $templateShots],
+            $token, path: $mini . 'saveTemplate')['data'];
+        $inlineScript = $send([
+            'template_id' => $inlineTemplate['id'], 'name' => '水壶剧本', 'script_text' => '水壶展示。',
+            'product_id' => $product['id'], 'role_ids' => [$role['id']],
+        ], $token, path: $mini . 'saveScript')['data'];
+        $inlineTemplateQuery = ['project_id' => $inlineScript['id']];
+        $readInline = static fn(): array => $send([], $token, 'GET', path: $mini . 'shots', query: $inlineTemplateQuery)['data'];
+        $inline = $readInline();
+        check(array_column($inlineTemplate['shots'], 'name') === array_column($templateShots, 'name')
+            && array_column($inline['items'], 'name') === array_column($templateShots, 'name')
+            && array_column($inline['items'], 'model_options') === array_column($templateShots, 'model_options')
+            && $inline['items'][1]['use_product'] === true && $inline['project']['update_time'] > 1_700_000_000,
+            '模板保存多个分镜，应用后复制模型渠道、分辨率、时长和商品引用');
+        $inlinePayload = $inlineScript + ['revision' => $inline['revision'], 'shots' => array_reverse($inline['items'])];
+        $inlinePayload['name'] = '调整后的剧本';
+        $inlinePayload['shots'][0]['role_ids'] = [$role['id']];
+        $inlinePayload['shots'][] = array_replace($inline['items'][0], ['id' => null, 'name' => '结尾']);
+        $badInlinePayload = $inlinePayload;
+        $badInlinePayload['shots'][2]['role_ids'] = [$foreignRole['id']];
+        check($send($badInlinePayload, $token, path: $mini . 'saveScript')['code'] === 0 && $readInline() === $inline,
+            '新分镜引用无效时回滚剧本更新');
+        $badInlinePayload = $inlinePayload;
+        $badInlinePayload['shots'][2]['id'] = $copiedShots[0]['id'];
+        check($send($badInlinePayload, $token, path: $mini . 'saveScript')['code'] === 0 && $readInline() === $inline,
+            '跨项目分镜 ID 被拒绝，回滚剧本及前面已改写的分镜');
+
+        $newInline = $send($inlinePayload, $token, path: $mini . 'saveScript')['data'];
+        $updatedInline = $readInline();
+        check($newInline['name'] === '调整后的剧本'
+            && array_slice(array_column($updatedInline['items'], 'id'), 0, 2) === array_reverse(array_column($inline['items'], 'id'))
+            && $updatedInline['items'][0]['role_ids'] === [$role['id']] && $updatedInline['items'][2]['name'] === '结尾'
+            && $send($inlinePayload, $token, path: $mini . 'saveScript')['code'] === 0,
+            '一次保存剧本、移动旧分镜和新增分镜，保留 ID 并拒绝过期快照');
+
+        $inlineShotId = $updatedInline['items'][0]['id'];
+        $db->name('minidrama_shot')->where('id', $inlineShotId)->update([
+            'model_options_json' => '{"size":"1280x720","watermark":false}',
+        ]);
+        $inlineVideoDraft = $updatedInline['items'];
+        $inlineVideoDraft[0]['model_options'] = ['provider' => 'bailian', 'size' => '1920x1080'];
+        $videoSave = static fn(string $revision, array $items): array =>
+            $send($inlineTemplateQuery + ['revision' => $revision, 'items' => $items], $token, path: $mini . 'saveShots');
+        $modelChange = $videoSave($updatedInline['revision'], $inlineVideoDraft)['data'];
+        check($modelChange['items'][0]['model_options']['size'] === '1920x1080'
+            && $modelChange['revision'] !== $updatedInline['revision']
+            && $videoSave($updatedInline['revision'], $inlineVideoDraft)['code'] === 0,
+            '分镜模型配置变更更新快照并拒绝过时保存');
+        $legacyVideoDraft = $modelChange['items'];
+        unset($legacyVideoDraft[0]['model'], $legacyVideoDraft[0]['model_options']);
+        $legacyVideoDraft[0]['dialogue'] = '看这里。';
+        $omitVideo = $videoSave($modelChange['revision'], $legacyVideoDraft)['data'];
+        check($omitVideo['items'][0]['model_options'] === $modelChange['items'][0]['model_options'],
+            '旧页面只提交分镜文字时保留已选视频规格');
+        $clearVideoDraft = $omitVideo['items'];
+        $clearVideoDraft[0]['model'] = $clearVideoDraft[0]['model_options'] = null;
+        $clearedVideo = $videoSave($omitVideo['revision'], $clearVideoDraft)['data'];
+        $storedOptions = json_decode($db->name('minidrama_shot')->where('id', $inlineShotId)->value('model_options_json'), true);
+        check($clearedVideo['items'][0]['model'] === null && $clearedVideo['items'][0]['model_options'] === null
+            && $storedOptions === ['watermark' => false], '清除分镜模型选择时保留其他生成选项');
 
         $projectQuery = ['project_id' => $script['id']];
         $loadShots = static fn(): array => $send([], $token, 'GET', path: $mini . 'shots', query: $projectQuery)['data'];
@@ -1353,6 +1564,10 @@ PROMPT;
         check($saveReply['code'] === 1, '保存分镜失败：' . $saveReply['msg']);
         $savedShots = $saveReply['data'];
         [$firstSaved, $secondSaved] = $savedShots['items'];
+        $legacyItems = array_map(static fn(array $item): array => array_diff_key($item, ['model' => true, 'model_options' => true]),
+            $savedShots['items']);
+        check($savedShots['revision'] === hash('sha256', json_encode([$savedShots['project'], $legacyItems], JSON_THROW_ON_ERROR)),
+            '没有模型配置的分镜继续使用原快照摘要');
         check($loadShots() === $savedShots && array_intersect_key($firstSaved, $firstShot) === $firstShot,
             '重新读取多个分镜时，保持顺序、台词、毫秒时长和资料引用');
         $reordered = $saveShots($savedShots, [$secondSaved, $firstSaved])['data'];
@@ -1451,13 +1666,14 @@ PROMPT;
         $completedRecord = $loadHistory()['items'][0];
         check($completedRecord['job_id'] === $shotDone['job_id'] && $completedRecord['asset'] === $shotDone['asset']
             && $completedRecord['charged_points'] === '2.00' && $completedRecord['shot_name'] === $firstShot['name']
-            && !$completedRecord['shot_deleted'] && $completedRecord['create_time'] > 0,
+            && !$completedRecord['shot_deleted'] && $completedRecord['create_time'] >= 1_000_000_000,
             '项目历史显示已有视频、分镜名称和实际扣费');
         $generationPath = $mini . 'generationRecords';
         $combined = $send([], $token, 'GET', path: $generationPath)['data'];
         $byJob = array_column($combined['items'], null, 'job_id');
         check($byJob[$photoDone['job_id']]['kind'] === 'role_image'
             && $byJob[$photoDone['job_id']]['three_view'] === true
+            && $byJob[$photoDone['job_id']]['create_time'] >= 1_000_000_000
             && $byJob[$shotDone['job_id']]['kind'] === 'shot_video'
             && $byJob[$shotDone['job_id']]['generation_status'] === 'completed'
             && $byJob[$shotDone['job_id']]['billing_status'] === 'settled'
@@ -1517,6 +1733,121 @@ PROMPT;
         $earlierHistory = $loadHistory(['before_id' => $latestHistory['next_before_id']]);
         check(array_column($earlierHistory['items'], 'job_id') === [$shotJob['job_id']] && $earlierHistory['next_before_id'] === null,
             '历史分页没有遗漏或重复');
+
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 20]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 20]);
+        $draftPath = $mini . 'generateScript';
+        $draftRequest = ['request_id' => 'script-draft-1', 'prompt' => '拍一段茶铺故事',
+            'role_ids' => [$role['id']], 'product_id' => $product['id']];
+        $beforeDraftPosts = count($httpCalls);
+        $beforeDraftProjects = $db->name('minidrama_project')->count();
+        $beforeDraftBalance = $imageBalance();
+        $draftOptions = $send([], $token, 'GET', path: $mini . 'scriptGenerationOptions')['data'];
+        check($draftOptions['model'] === 'qwen3.8-flash' && $draftOptions['reserved_points'] === '10.00'
+            && $send($draftRequest, $sameTenantOtherToken, path: $draftPath)['code'] === 0
+            && count($httpCalls) === $beforeDraftPosts && $imageBalance() === $beforeDraftBalance,
+            '估价不预占，其他用户不能使用所选人物与商品');
+        $scriptBody = "场景一：茶铺柜前。\n店主用水壶倒水。";
+        $scriptCompletion = $completion;
+        $scriptCompletion['choices'][0]['message']['content'] = "剧本名称：茶铺故事\n" . $scriptBody;
+        $replies[] = [200, 'req_script_draft', 'upstream', $scriptCompletion];
+        $generated = $send($draftRequest, $token, path: $draftPath)['data'];
+        [$scriptUpstream, , $scriptPayload] = end($httpCalls);
+        $scriptReferences = json_decode($scriptPayload['messages'][1]['content'], true, 512, JSON_THROW_ON_ERROR);
+        check($scriptUpstream === 'https://hub.test/v1/chat/completions'
+            && $scriptReferences['人物'][0]['name'] === '店主' && $scriptReferences['商品']['selling_points'] === '轻巧'
+            && $generated['status'] === 'settled' && $generated['name'] === '茶铺故事'
+            && $generated['script_text'] === $scriptBody && $generated['charged_points'] === '0.10'
+            && $send($draftRequest, $token, path: $draftPath)['data'] === $generated
+            && count($httpCalls) === $beforeDraftPosts + 1
+            && $imageBalance() === [19.9, 19.9] && $db->name('minidrama_project')->count() === $beforeDraftProjects,
+            'AI 起草使用本人资料，结算后返回可编辑剧本，同请求重放不重复扣费或创建项目');
+        $replies[] = [400, 'req_script_rejected', '', ['error' => ['code' => 'invalid_request']]];
+        $rejected = $send(array_replace($draftRequest, ['request_id' => 'script-draft-2']), $token, path: $draftPath)['data'];
+        check($rejected['status'] === 'refunded' && $rejected['reason'] === 'invalid_request'
+            && !isset($rejected['script_text']) && $imageBalance() === [19.9, 19.9],
+            'AI 起草明确失败直接释放预占');
+        $aiProject = $send([
+            'name' => $generated['name'], 'script_text' => $generated['script_text'],
+            'role_ids' => [$role['id']], 'product_id' => $product['id'], 'shots' => [$firstShot, $secondShot],
+        ], $token, path: $mini . 'saveScript')['data'];
+        $aiShots = $send([], $token, 'GET', path: $mini . 'shots', query: ['project_id' => $aiProject['id']])['data']['items'];
+        check($aiProject['script_text'] === $scriptBody && array_column($aiShots, 'name') === [$firstShot['name'], $secondShot['name']]
+            && $aiShots[0]['role_ids'] === [$role['id']] && $aiShots[1]['duration_ms'] === 2500,
+            'AI 草稿可与用户添加的多个分镜一并保存为新项目');
+
+        $productOptions = ['provider' => 'ark', 'model' => $selectedModel, 'size' => '1.5K'];
+        $productInput = $productOptions + ['product_id' => $product['id'], 'reference_asset_id' => $product['images'][0]['id']];
+        $productQuotePath = $mini . 'quoteProductImage';
+        $productGeneratePath = $mini . 'generateProductImage';
+        $productStatusPath = $mini . 'productImageStatus';
+        $productBefore = $imageBalance();
+        $productPosts = count($httpCalls);
+        check($send($productOptions, $token, path: $productQuotePath)['data'] === ['reserved_points' => '3.00']
+            && $send(array_replace($productOptions, ['size' => '1280x720']), $token, path: $productQuotePath)['code'] === 0
+            && $imageBalance() === $productBefore, '商品四视图可在保存前报价，只接受正方形规格且不扣费');
+        check($send($productInput + ['request_id' => 'product-not-owned'], $sameTenantOtherToken,
+                path: $productGeneratePath)['code'] === 0
+            && $send(array_replace($productInput, ['reference_asset_id' => $role['images'][0]['id']])
+                + ['request_id' => 'not-a-product-photo'], $token, path: $productGeneratePath)['code'] === 0
+            && count($httpCalls) === $productPosts && $imageBalance() === $productBefore,
+            '商品生成仅允许已登录用户自己的商品及其上传照片');
+
+        $replies[] = $imageTaskReply('req_product_four_view', [], 'queued');
+        $productRequest = $productInput + ['request_id' => 'product-four-view'];
+        $productJob = $send($productRequest, $token, path: $productGeneratePath)['data']['job'];
+        [$productEndpoint, $productHeaders, $productPayload] = end($httpCalls);
+        check($productJob['product_id'] === $product['id'] && $productJob['four_view'] === true
+            && $productJob['generation_status'] === 'queued' && $productJob['billing_status'] === 'reserved'
+            && $productEndpoint === 'https://hub.test/v1/images/tasks' && $productPayload['n'] === 1
+            && $productPayload['reference_image'] === $file['uri'] && str_contains($productPayload['prompt'], '美食商品的四视图不等于机械产品的四面视图')
+            && str_contains($productPayload['prompt'], '2×2 四宫格')
+            && $imageBalance() === [round($productBefore[0] - 3, 2), round($productBefore[1] - 3, 2)],
+            '使用旧版商品规范提交一张四视图并预占实际规格报价');
+        $productList = fn(): array => $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'product'])['data']['items'][0];
+        check($productList()['image_job']['job_id'] === $productJob['job_id']
+            && $send([], $sameTenantOtherToken, 'GET', path: $productStatusPath, query: ['product_id' => $product['id']])['code'] === 0,
+            '资料列表显示当前任务，其他用户不能查询任务状态');
+        $productCallId = $db->name('minidrama_job')->where('id', $productJob['job_id'])->value('model_hub_call_id');
+        check($send([], $token, 'GET', path: $imageStatusPath, query: ['call_id' => $productCallId])['code'] === 0,
+            '商品正式任务不出现在联调台');
+        $imageTasks['imgt_product_four_view'] = $imageTaskReply(
+            'req_product_four_view', [['id' => 'img_product_four_view', 'url' => $imageURL]]
+        )[3];
+        $charges['req_product_four_view'] = $bill('req_product_four_view', 'req_product_four_view', 'settled', 20_000_000);
+        $productEvent = ['event_id' => 'evt_product_four_view', 'type' => 'image.completed', 'status' => 'completed',
+            'request_key' => $productHeaders['idempotency-key'], 'image_task_id' => 'imgt_product_four_view'];
+        check($callback($productEvent) === 204 && $callback($productEvent) === 204, '商品回调可以重放');
+        $productDone = $send($productRequest, $token, path: $productGeneratePath)['data']['job'];
+        $updatedProduct = $productList();
+        $history = $send([], $token, 'GET', path: $mini . 'generationRecords', query: ['kind' => 'product_image'])['data']['items'];
+        check($productDone['job_id'] === $productJob['job_id'] && $productDone['status'] === 'completed'
+            && $productDone['current_image'] && $productDone['asset']['four_view'] && $productDone['charged_points'] === '2.00'
+            && count($updatedProduct['images']) === 3 && $updatedProduct['cover_asset_id'] === $productDone['asset']['id']
+            && $updatedProduct['image_job']['generation_status'] === 'completed'
+            && count($httpCalls) === $productPosts + 1
+            && $imageBalance() === [round($productBefore[0] - 2, 2), round($productBefore[1] - 2, 2)],
+            '重复回调和重复确认只生成、登记和实扣一次，四视图成为封面，原商品照片保留');
+        check(count($history) === 1 && $history[0]['product_id'] === $product['id'] && $history[0]['has_media']
+            && $history[0]['create_time'] > 1000000000
+            && $send([], $token, 'GET', path: $mini . 'generationImage', query: ['job_id' => $productJob['job_id']])['data']['url'] === $imageURL,
+            '生成记录可按商品筛选并打开四视图');
+
+        $db->name('tenant')->where('id', 2)->update(['point_balance' => 20]);
+        $db->name('user')->where('id', 2)->update(['user_money' => 20]);
+        $productBeforeFailure = $imageBalance();
+        $replies[] = $imageTaskReply('req_product_failed', [], 'queued');
+        $productFailureSubmission = $send($productInput + ['request_id' => 'product-gateway-failed'], $token, path: $productGeneratePath);
+        check(isset($productFailureSubmission['data']['job']), '商品失败样例提交未成功：' . ($productFailureSubmission['msg'] ?? ''));
+        $productFailedJob = $productFailureSubmission['data']['job'];
+        $imageTasks['imgt_product_failed'] = $imageTaskReply('req_product_failed', [], 'failed')[3];
+        $charges['req_product_failed'] = $bill('req_product_failed', 'req_product_failed', 'released', 0);
+        $failedProductEvent = ['event_id' => 'evt_product_failed', 'type' => 'image.failed', 'status' => 'failed',
+            'request_key' => end($httpCalls)[1]['idempotency-key'], 'image_task_id' => 'imgt_product_failed'];
+        check($callback($failedProductEvent) === 204 && $callback($failedProductEvent) === 204
+            && $imageBalance() === $productBeforeFailure
+            && $db->name('minidrama_asset')->where('job_id', $productFailedJob['job_id'])->count() === 0
+            && $productList()['cover_asset_id'] === $productDone['asset']['id'], '生成失败自动释放预占，不登记产物或覆盖商品封面');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);

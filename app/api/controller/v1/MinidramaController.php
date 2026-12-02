@@ -7,7 +7,9 @@ namespace app\api\controller\v1;
 use app\api\controller\BaseApiController;
 use app\common\service\minidrama\MiniDramaGenerationRecords;
 use app\common\service\minidrama\MiniDramaLibrary;
+use app\common\service\minidrama\MiniDramaProductImages;
 use app\common\service\minidrama\MiniDramaRoleImages;
+use app\common\service\minidrama\MiniDramaScriptGeneration;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
@@ -39,17 +41,31 @@ final class MinidramaController extends BaseApiController
 
     public function scripts(): Json
     {
-        return $this->run(false, static fn(int $user): array => ['items' => MiniDramaScripts::list($user)]);
+        return $this->run(false, static fn(int $user): array => [
+            'items' => MiniDramaScripts::list($user),
+            'supports_inline_shots' => true,
+        ]);
     }
 
     public function saveScript(): Json
     {
-        return $this->run(true, fn(int $user): array => MiniDramaScripts::save($user, $this->request->post()));
+        return $this->run(true, fn(int $user): array => MiniDramaScripts::save($user, $this->request->post(false)));
+    }
+
+    public function scriptGenerationOptions(): Json
+    {
+        return $this->run(false, static fn(): array => MiniDramaScriptGeneration::options());
+    }
+
+    public function generateScript(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaScriptGeneration::generate($user, $this->request->post(false)));
     }
 
     public function templates(): Json
     {
-        return $this->run(false, static fn(int $user): array => ['items' => MiniDramaTemplates::list($user)]);
+        return $this->run(false, static fn(int $user): array =>
+            MiniDramaTemplates::list($user) + ['supports_inline_shots' => true]);
     }
 
     public function saveTemplate(): Json
@@ -129,6 +145,35 @@ final class MinidramaController extends BaseApiController
         });
     }
 
+    public function quoteProductImage(): Json
+    {
+        return $this->run(true, fn(): array => MiniDramaProductImages::quote(...$this->imageOptions($this->request->post())));
+    }
+
+    public function generateProductImage(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            $data = $this->request->post();
+            $requestId = $data['request_id'] ?? null;
+            if (!is_string($requestId)) {
+                throw new InvalidArgumentException('请填写请求号');
+            }
+            $referenceAsset = MiniDramaLibrary::id($data['reference_asset_id'] ?? null)
+                ?? throw new InvalidArgumentException('请选择已上传的商品参考照片');
+            return ['job' => MiniDramaProductImages::submit(
+                $user, $this->productId($data), $referenceAsset, $requestId, ...$this->imageOptions($data)
+            )];
+        });
+    }
+
+    public function productImageStatus(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $data = $this->request->get();
+            return ['job' => MiniDramaProductImages::status($user, $this->productId($data), MiniDramaLibrary::id($data['job_id'] ?? null))];
+        });
+    }
+
     public function videoModels(): Json
     {
         return $this->run(false, static fn(): array => ['models' => ModelHubVideoClient::configured()->textVideoModels()]);
@@ -187,22 +232,31 @@ final class MinidramaController extends BaseApiController
         return MiniDramaLibrary::id($data['role_id'] ?? null) ?? throw new InvalidArgumentException('请选择人物');
     }
 
+    private function productId(array $data): int
+    {
+        return MiniDramaLibrary::id($data['product_id'] ?? null) ?? throw new InvalidArgumentException('请选择商品');
+    }
+
     private function options(): array
     {
-        $data = $this->request->post();
-        $provider = $data['provider'] ?? null;
-        $model = $data['model'] ?? null;
-        $size = $data['size'] ?? null;
-        if (!ModelHubImageClient::isRoute($provider, $model) || !ModelHubImageClient::isSize($size)) {
-            throw new InvalidArgumentException('请选择生成模型和分辨率');
-        }
         // 保留 JSON 原始布尔类型，默认 trim 会把它转换为字符串。
         $raw = $this->request->post(false) + ['three_view' => false];
         if (!is_bool($raw['three_view'])) {
             throw new InvalidArgumentException('three_view 必须是布尔值');
         }
         $referenceAssetId = MiniDramaLibrary::id($raw['reference_asset_id'] ?? null);
-        return [$provider, $model, $size, $raw['three_view'], $referenceAssetId];
+        return [...$this->imageOptions($this->request->post()), $raw['three_view'], $referenceAssetId];
+    }
+
+    private function imageOptions(array $data): array
+    {
+        $provider = $data['provider'] ?? null;
+        $model = $data['model'] ?? null;
+        $size = $data['size'] ?? null;
+        if (!ModelHubImageClient::isRoute($provider, $model) || !ModelHubImageClient::isSize($size)) {
+            throw new InvalidArgumentException('请选择生成模型和分辨率');
+        }
+        return [$provider, $model, $size];
     }
 
     private function run(bool $post, callable $action): Json

@@ -164,7 +164,7 @@ final class MiniDramaShotVideos
                 && (int)($asset['target_id'] ?? 0) === $shotId && ModelHubVideoClient::isVideoId($asset['gateway_resource_id'] ?? null);
             $items[] = self::describe($job, $bill, $canPreview ? $asset : null) + [
                 'shot_id' => $shotId, 'shot_name' => (string)($shot['name'] ?? ''), 'shot_deleted' => $shotDeleted,
-                'create_time' => (int)$job['create_time'],
+                'create_time' => (int)$job->getData('create_time'),
             ];
         }
         return ['items' => $items, 'next_before_id' => $hasMore ? (int)end($jobs)['id'] : null];
