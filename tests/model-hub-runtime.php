@@ -1242,6 +1242,36 @@ PROMPT;
             '编辑设计稿项目时保留原模板及其他表单值');
         check($send([], $token, 'GET', path: $mini . 'scripts')['data']['items'][0]['id'] === $script['id'], '重新打开后加载已保存剧本');
 
+        $template = $send([
+            'name' => '茶铺模板', 'description' => '商品展示', 'category' => '古装',
+            'script_template' => "店主举起商品。\n切到商品特写。",
+        ], $token, path: $mini . 'saveTemplate')['data'];
+        $templateId = $template['id'];
+        $db->name('minidrama_template')->where('id', $templateId)->update([
+            'form_schema_json' => '{"category":"古装","fields":[{"key":"product"}]}',
+            'shots_json' => '[{"name":"商品特写"}]',
+            'canvas_layout_json' => '{"zoom":1}',
+        ]);
+        $editedTemplate = $send(array_replace($template, ['category' => '古装带货']), $token, path: $mini . 'saveTemplate')['data'];
+        $listedTemplates = $send([], $token, 'GET', path: $mini . 'templates')['data']['items'];
+        $storedTemplate = $db->name('minidrama_template')->where('id', $templateId)->find();
+        check($listedTemplates === [$editedTemplate] && $editedTemplate['category'] === '古装带货'
+            && json_decode($storedTemplate['form_schema_json'], true)['fields'] === [['key' => 'product']]
+            && $storedTemplate['shots_json'] === '[{"name":"商品特写"}]' && $storedTemplate['canvas_layout_json'] === '{"zoom":1}',
+            '模板列表和分类沿用既有表，编辑保留表单、分镜及画布定义');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'templates')['data']['items'] === []
+            && $send($editedTemplate, $sameTenantOtherToken, path: $mini . 'saveTemplate')['code'] === 0
+            && $send($editedTemplate, $token, tenantId: 1, path: $mini . 'saveTemplate')['code'] === 0,
+            '模板列表和编辑按租户、用户隔离');
+        $fromTemplate = ['template_id' => $templateId, 'name' => '从模板创建', 'script_text' => $editedTemplate['script_template']];
+        $applied = $send($fromTemplate, $token, path: $mini . 'saveScript')['data'];
+        $createdFromTemplate = $db->name('minidrama_project')->where('id', $applied['id'])->find();
+        check($createdFromTemplate['template_id'] === $templateId
+            && json_decode($createdFromTemplate['form_schema_json'], true)['fields'] === [['key' => 'product']]
+            && $applied['script_text'] === $editedTemplate['script_template']
+            && $send($fromTemplate, $sameTenantOtherToken, path: $mini . 'saveScript')['code'] === 0,
+            '使用模板创建独立项目，并保留模板表单定义');
+
         $projectQuery = ['project_id' => $script['id']];
         $loadShots = static fn(): array => $send([], $token, 'GET', path: $mini . 'shots', query: $projectQuery)['data'];
         $saveShots = static fn(array $state, array $items): array =>
@@ -1357,6 +1387,28 @@ PROMPT;
             && $completedRecord['charged_points'] === '2.00' && $completedRecord['shot_name'] === $firstShot['name']
             && !$completedRecord['shot_deleted'] && $completedRecord['create_time'] > 0,
             '项目历史显示已有视频、分镜名称和实际扣费');
+        $generationPath = $mini . 'generationRecords';
+        $combined = $send([], $token, 'GET', path: $generationPath)['data'];
+        $byJob = array_column($combined['items'], null, 'job_id');
+        check($byJob[$photoDone['job_id']]['kind'] === 'role_image'
+            && $byJob[$photoDone['job_id']]['three_view'] === true
+            && $byJob[$shotDone['job_id']]['kind'] === 'shot_video'
+            && $byJob[$shotDone['job_id']]['generation_status'] === 'completed'
+            && $byJob[$shotDone['job_id']]['billing_status'] === 'settled'
+            && $byJob[$shotDone['job_id']]['has_media'] === true,
+            '独立记录列表集中显示人物图片和分镜视频，生成与结算状态独立');
+        $projectRecords = $send([], $token, 'GET', path: $generationPath, query: $projectQuery)['data']['items'];
+        $pastRecords = $send([], $token, 'GET', path: $generationPath,
+            query: ['kind' => 'role_image', 'before_id' => $photoDone['job_id']])['data']['items'];
+        check(array_column($projectRecords, 'job_id') === [$shotDone['job_id']]
+            && in_array($doneRole['job_id'], array_column($pastRecords, 'job_id'), true)
+            && !in_array($photoDone['job_id'], array_column($pastRecords, 'job_id'), true)
+            && $send([], $sameTenantOtherToken, 'GET', path: $generationPath, query: $projectQuery)['code'] === 0,
+            '独立列表支持项目及类型筛选、任务游标，拒绝读取其他用户的项目');
+        $imageQuery = ['job_id' => $photoDone['job_id']];
+        check($send([], $token, 'GET', path: $mini . 'generationImage', query: $imageQuery)['data']['url'] === $imageURL
+            && $send([], $sameTenantOtherToken, 'GET', path: $mini . 'generationImage', query: $imageQuery)['code'] === 0,
+            '历史图片按任务读取且只对所属用户可见');
         check($send([], $sameTenantOtherToken, 'GET', path: $historyPath, query: $projectQuery)['code'] === 0
             && $send([], $token, 'GET', 1, $historyPath, $projectQuery)['code'] === 0,
             '生成记录按租户和项目所有者隔离');
