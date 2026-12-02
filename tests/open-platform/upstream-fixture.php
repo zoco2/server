@@ -2,6 +2,11 @@
 // Loopback-only contract fixture. Never use this as an upstream production service.
 if(($_SERVER['REMOTE_ADDR']??'')!=='127.0.0.1'){http_response_code(403);exit;}
 $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+if($path==='/v1/chat/completions'&&($_SERVER['REQUEST_METHOD']??'')==='POST'){
+    header('Content-Type: application/json');
+    echo json_encode(['object'=>'chat.completion','received'=>json_decode(file_get_contents('php://input'),true),'authenticated'=>($_SERVER['HTTP_AUTHORIZATION']??'')==='Bearer fixture-model-hub-key']);
+    exit;
+}
 if(str_starts_with($path,'/api/v1/tasks/music-operation-')){
     header('Content-Type: application/json');$id=basename($path);
     if(str_ends_with($id,'query-error')){http_response_code(503);echo '{"code":0,"msg":"fixture query unavailable"}';exit;}

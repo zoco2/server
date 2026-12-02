@@ -188,6 +188,13 @@ final class OpenGateway
             }
             if(($op['executor']??'')==='directory'){$wire=OpenDirectory::execute(OpenStore::table('key')->where('id',$row['key_id'])->find(),$row['path'],$params);if($row['path']==='/api/v1/tools')$wire['body']=OpenStore::encode(['request_id'=>$row['request_id']]+OpenStore::json($wire['body']));OpenAdmission::finish($row['request_id'],['status'=>self::wireFailed($wire['status'],OpenStore::json($wire['body']),$op)?'failed':'success','billing_status'=>'none','active'=>0,'response_blob'=>OpenVault::seal($wire['body']),'response_type'=>$wire['headers']['content-type']??'application/json','response_code'=>$wire['status'],'duration_ms'=>(int)((microtime(true)-$start)*1000),'next_run_time'=>0]);return response($wire['body'],$wire['status'],$wire['headers']+['X-Request-Id'=>$row['request_id']]);}
             $source=UpdateSourceClient::getSource();$transportSource=['base_url'=>$source['active_base_url'],'api_key'=>$source['active_api_key'],'ssl_verify'=>UpdateSourceClient::sslVerify($source)];if(!empty($op['history'])){$owner=self::ownedTask(['tenant_id'=>$row['tenant_id'],'user_id'=>$row['user_id']],$op);$ownerSnapshot=OpenStore::json($owner['snapshot']);if(!empty($ownerSnapshot['source_blob']))$transportSource=OpenStore::json(OpenVault::open($ownerSnapshot['source_blob']));}
+            if ($row['method'] === 'POST' && $row['path'] === OpenTransport::CHAT_PATH) {
+                $hubUrl = trim((string)env('model_hub.base_url', ''));
+                $hubKey = trim((string)env('model_hub.api_key', ''));
+                if ($hubUrl !== '' || $hubKey !== '') {
+                    $transportSource = ['base_url' => $hubUrl, 'api_key' => $hubKey, 'ssl_verify' => true, 'model_hub_chat' => true];
+                }
+            }
             if(empty($transportSource['base_url'])||empty($transportSource['api_key']))throw new OpenException('source_unavailable','上游渠道未配置',503);
             OpenMarketBilling::reserve($row,$budget);$snapshot=array_replace(OpenStore::json(OpenStore::table('request')->where('id',$row['id'])->value('snapshot')),$budget['snapshot']);$snapshot['source_blob']=OpenVault::seal(OpenStore::encode($transportSource));OpenAdmission::finish($row['request_id'],['snapshot'=>OpenStore::encode($snapshot)]);
             $headers=[];foreach(['accept','anthropic-version','anthropic-beta','openai-beta','idempotency-key'] as $name){$value=(string)$request->header($name,'');if($value!=='')$headers[$name]=$value;}

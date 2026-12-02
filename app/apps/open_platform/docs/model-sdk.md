@@ -40,6 +40,18 @@ const response = await client.chat.completions.create({
 console.log(response.choices[0].message.content);
 ```
 
+## 部署时接入 ModelHub 算力中心
+
+在 Server 的 `.env` 中加入以下配置。地址填写部署的 ModelHub 服务根地址。
+
+```ini
+[MODEL_HUB]
+BASE_URL = https://model-hub.example.com
+API_KEY = your-model-hub-api-key
+```
+
+配置后，本站的 `POST /api/v1/chat/completions` 会转发至 ModelHub 的 `POST /v1/chat/completions`。在本站能力目录发布聊天模型时，模型编码须与 ModelHub 已上架的公开模型名一致。调用方继续使用本站 API Key。两项均留空时沿用当前上游渠道，只填写一项时接口返回上游未配置。
+
 ## 流式输出
 
 只有文档声明支持流式及用量事件的接口才可使用下面的参数。流结束后核对最终用量和账单；断流不表示上游未执行。

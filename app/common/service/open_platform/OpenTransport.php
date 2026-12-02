@@ -3,11 +3,14 @@ namespace app\common\service\open_platform;
 /** Wire transport never follows redirects or forwards client credentials/cookies. */
 class OpenTransport
 {
+    public const CHAT_PATH = '/api/v1/chat/completions';
+
     public function send(array $source,string $method,string $path,array $payload,array $files=[],?callable $chunk=null,array $clientHeaders=[],string $contentType='application/json',bool $captureInterruptedWire=false): array
     {
         $parts=parse_url((string)$source['base_url']);if(!$parts||!in_array($parts['scheme']??'',['https','http'],true)||empty($parts['host'])||(isset($parts['user'])||isset($parts['pass'])))throw new OpenException('source_unavailable','上游渠道配置无效',503);
         if(!str_starts_with($path,'/api/v1/')||str_contains($path,'..')||str_contains($path,'://'))throw new OpenException('invalid_route','上游路径无效');
-        $base=$parts['scheme'].'://'.$parts['host'].(isset($parts['port'])?':'.(int)$parts['port']:'');$url=$base.$path;
+        $base=$parts['scheme'].'://'.$parts['host'].(isset($parts['port'])?':'.(int)$parts['port']:'');
+        $url=$base.(!empty($source['model_hub_chat']) && $method==='POST' && $path===self::CHAT_PATH ? '/v1/chat/completions' : $path);
         $accept=(string)($clientHeaders['accept']??'application/json');if(preg_match('/[\r\n\x00]/',$accept))throw new OpenException('invalid_request','Accept 请求头无效');
         $headers=['Authorization: Bearer '.$source['api_key'],'Accept: '.$accept];
         foreach(['anthropic-version','anthropic-beta','openai-beta','idempotency-key'] as $name)if(isset($clientHeaders[$name])&&!preg_match('/[\r\n]/',$clientHeaders[$name]))$headers[]=$name.': '.$clientHeaders[$name];
