@@ -1178,7 +1178,9 @@ PROMPT;
         // 用已保存分镜走真实 Server HTTP 路由，网关报价、生成和账单由本地 fixture 返回。
         $shotGatewayState = 'in_progress';
         $shotMedia = "\x00\x00\x00\x18ftypmp42";
-        $GLOBALS['modelHubGet'] = static function (string $url) use (&$shotGatewayState, $shotMedia, $catalog, $jsonResponse): Response {
+        $shotGatewayReads = 0;
+        $GLOBALS['modelHubGet'] = static function (string $url) use (&$shotGatewayState, &$shotGatewayReads, $shotMedia, $catalog, $jsonResponse): Response {
+            $shotGatewayReads++;
             if ($url === 'https://hub.test/v1/videos/vid_shot/content') {
                 $response = new Response();
                 $response->status_code = 200;
@@ -1194,6 +1196,9 @@ PROMPT;
         };
         $shotQuery = $projectQuery + ['shot_id' => $firstSaved['id']];
         $shotOptions = $shotQuery + ['provider' => 'ark', 'model' => 'shared.video', 'size' => '864x480', 'seconds' => 4];
+        $historyPath = $mini . 'projectVideoRecords';
+        $loadHistory = static fn(array $query = []): array => $send([], $token, 'GET', path: $historyPath, query: $projectQuery + $query)['data'];
+        check($loadHistory() === ['items' => [], 'next_before_id' => null], '新项目可以查看空生成记录');
         $initialShotBalance = $imageBalance();
         $shotPosts = count($httpCalls);
         $shotCallCount = $db->name('model_hub_call')->count();
@@ -1230,6 +1235,11 @@ PROMPT;
             && count($httpCalls) === $shotPosts + 1, '同请求号复用原任务，规格变化不会重复发送');
         check($send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job']['status'] === 'in_progress',
             '关闭页面后可按镜头找回任务并轮询进度');
+        $readsBeforeHistory = $shotGatewayReads;
+        $activeRecord = $loadHistory()['items'][0];
+        check($activeRecord['status'] === 'in_progress' && $activeRecord['shot_id'] === $firstSaved['id']
+            && $shotGatewayReads === $readsBeforeHistory && count($httpCalls) === $shotPosts + 1,
+            '生成记录显示已保存进度，打开列表不会查询或提交网关任务');
         check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'shotVideoStatus', query: $shotJobQuery)['code'] === 0
             && $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $shotCallId])['code'] === 0,
             '分镜任务只可由所属用户通过业务接口查看');
@@ -1248,6 +1258,14 @@ PROMPT;
         check($shotPreview->getCode() === 200 && $shotPreview->getContent() === $shotMedia
             && $dispatch([], $sameTenantOtherToken, 'GET', path: $mini . 'shotVideoContent', query: $shotJobQuery)->getCode() === 404,
             '只有视频所有者可以加载预览');
+        $completedRecord = $loadHistory()['items'][0];
+        check($completedRecord['job_id'] === $shotDone['job_id'] && $completedRecord['asset'] === $shotDone['asset']
+            && $completedRecord['charged_points'] === '2.00' && $completedRecord['shot_name'] === $firstShot['name']
+            && !$completedRecord['shot_deleted'] && $completedRecord['create_time'] > 0,
+            '项目历史显示已有视频、分镜名称和实际扣费');
+        check($send([], $sameTenantOtherToken, 'GET', path: $historyPath, query: $projectQuery)['code'] === 0
+            && $send([], $token, 'GET', 1, $historyPath, $projectQuery)['code'] === 0,
+            '生成记录按租户和项目所有者隔离');
 
         $nextShot = array_replace($shotOptions, ['shot_id' => $secondSaved['id']]);
         $nextQuote = $send($nextShot, $token, path: $mini . 'quoteShotVideo')['data'];
@@ -1268,6 +1286,25 @@ PROMPT;
             '分镜删除后的失败回调仍能退回预占，且不登记视频素材');
         check($send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $projectQuery + ['shot_id' => $secondSaved['id']])['code'] === 0,
             '已删除的分镜不再通过用户接口展示任务');
+
+        $deletedShotRecords = $loadHistory()['items'];
+        check(array_column($deletedShotRecords, 'job_id') === [$pendingShot['job_id'], $shotJob['job_id']]
+            && $deletedShotRecords[1]['shot_deleted'] && $deletedShotRecords[1]['asset'] === null
+            && $deletedShotRecords[1]['charged_points'] === '2.00', '删除分镜保留任务和费用记录，关闭素材预览');
+        $olderJob = $db->name('minidrama_job')->where('id', $shotJob['job_id'])->find();
+        $olderCall = $db->name('model_hub_call')->where('id', $shotCallId)->find();
+        unset($olderJob['id'], $olderCall['id']);
+        for ($i = 0; $i < 19; $i++) {
+            $key = hash('sha256', 'project-video-history-fixture:' . $i);
+            $callId = $db->name('model_hub_call')->insertGetId(array_replace($olderCall, ['call_key' => $key]));
+            $db->name('minidrama_job')->insert(array_replace($olderJob, ['request_key' => $key, 'model_hub_call_id' => $callId]));
+        }
+        $latestHistory = $loadHistory();
+        check(count($latestHistory['items']) === 20 && $latestHistory['next_before_id'] === $pendingShot['job_id'],
+            '生成记录按提交 ID 倒序稳定分页');
+        $earlierHistory = $loadHistory(['before_id' => $latestHistory['next_before_id']]);
+        check(array_column($earlierHistory['items'], 'job_id') === [$shotJob['job_id']] && $earlierHistory['next_before_id'] === null,
+            '历史分页没有遗漏或重复');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);

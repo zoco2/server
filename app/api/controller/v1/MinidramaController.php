@@ -112,6 +112,11 @@ final class MinidramaController extends BaseApiController
         return $this->run(false, fn(int $user): array => ['job' => MiniDramaShotVideos::status($user, $this->request->get())]);
     }
 
+    public function projectVideoRecords(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaShotVideos::projectRecords($user, $this->request->get()));
+    }
+
     public function shotVideoContent(): Response
     {
         if (!$this->request->isGet()) {
