@@ -15085,10 +15085,22 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_job` (
   KEY `idx_minidrama_job_shot` (`tenant_id`,`user_id`,`shot_id`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货生成和合成任务';
 
+CREATE TABLE IF NOT EXISTS `la_minidrama_template_category` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '分类 ID',
+  `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
+  `user_id` int unsigned NOT NULL COMMENT '分类所有者用户 ID',
+  `name` varchar(60) NOT NULL COMMENT '分类名称',
+  `create_time` int unsigned NOT NULL COMMENT '创建时间，Unix 秒',
+  `update_time` int unsigned NOT NULL COMMENT '更新时间，Unix 秒',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_minidrama_template_category_owner_name` (`tenant_id`,`user_id`,`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='短剧带货模板分类';
+
 CREATE TABLE IF NOT EXISTS `la_minidrama_template` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '模板 ID',
   `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
   `user_id` int unsigned NOT NULL COMMENT '模板所有者用户 ID',
+  `category_id` bigint unsigned DEFAULT NULL COMMENT '所属模板分类 ID，空表示未分类',
   `name` varchar(120) NOT NULL COMMENT '模板名称',
   `description` varchar(500) NOT NULL DEFAULT '' COMMENT '模板用途说明',
   `script_template` mediumtext NULL COMMENT '可引用表单字段的剧本正文',
@@ -15100,7 +15112,8 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_template` (
   `update_time` int unsigned NOT NULL COMMENT '更新时间，Unix 秒',
   `delete_time` int unsigned DEFAULT NULL COMMENT '逻辑删除时间，空表示可访问',
   PRIMARY KEY (`id`),
-  KEY `idx_minidrama_template_owner` (`tenant_id`,`user_id`,`delete_time`,`enabled`,`update_time`)
+  KEY `idx_minidrama_template_owner` (`tenant_id`,`user_id`,`delete_time`,`enabled`,`update_time`),
+  KEY `idx_minidrama_template_category_owner` (`tenant_id`,`user_id`,`category_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货模板';
 
 CREATE TABLE IF NOT EXISTS `la_minidrama_project` (

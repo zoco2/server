@@ -42,6 +42,16 @@ final class MiniDramaLibrary
         return $role;
     }
 
+    public static function product(int $user, int $productId, bool $lock = false): MiniDramaProduct
+    {
+        $query = self::records('product', $user)->where('id', $productId);
+        $product = ($lock ? $query->lock(true) : $query)->findOrEmpty();
+        if ($product->isEmpty()) {
+            throw new InvalidArgumentException('商品不存在');
+        }
+        return $product;
+    }
+
     public static function list(string $kind, int $user): array
     {
         $items = [];
@@ -60,6 +70,22 @@ final class MiniDramaLibrary
         if ($productId !== null && !self::records('product', $user)->where('id', $productId)->find()) {
             throw new InvalidArgumentException('请选择自己的商品资料');
         }
+    }
+
+    /** 只读取本次选中的文字资料，图片和未选择的资料不进入剧本提示词。 */
+    public static function scriptReferenceDetails(int $user, array $roleIds, ?int $productId): array
+    {
+        $roles = $roleIds === [] ? [] : self::records('role', $user)
+            ->whereIn('id', $roleIds)->field('name,description')->order('id')->select()->toArray();
+        if (count($roles) !== count($roleIds)) {
+            throw new InvalidArgumentException('请选择自己的人物资料');
+        }
+        $product = $productId === null ? null : self::records('product', $user)->where('id', $productId)
+            ->field('name,description,brand,specification,selling_points,demo_action')->findOrEmpty();
+        if ($product !== null && $product->isEmpty()) {
+            throw new InvalidArgumentException('请选择自己的商品资料');
+        }
+        return ['roles' => $roles, 'product' => $product?->toArray()];
     }
 
     public static function save(string $kind, int $user, array $input): array
@@ -83,8 +109,9 @@ final class MiniDramaLibrary
         }
 
         $files = $input['file_ids'] ?? [];
-        if (!is_array($files) || !array_is_list($files) || count($files) > 20) {
-            throw new InvalidArgumentException('单次最多关联 20 张图片');
+        $maxFiles = $kind === 'role' ? 1 : 20;
+        if (!is_array($files) || !array_is_list($files) || count($files) > $maxFiles) {
+            throw new InvalidArgumentException($kind === 'role' ? '人物每次只能上传一张图片' : '单次最多关联 20 张图片');
         }
         $files = array_values(array_unique(array_map(static function ($file): int {
             return self::id($file) ?? throw new InvalidArgumentException('图片文件 ID 无效');
@@ -123,8 +150,12 @@ final class MiniDramaLibrary
                 if ($selected->isEmpty()) {
                     throw new InvalidArgumentException('请选择当前资料已有的图片');
                 }
-                $data['cover_asset_id'] = (int)$selected['id'];
-            } elseif (empty($item['cover_asset_id']) && $firstUpload !== null) {
+                if ($kind === 'product') {
+                    $data['cover_asset_id'] = (int)$selected['id'];
+                }
+            }
+            if ($firstUpload !== null && ($kind === 'role' || !isset($data['cover_asset_id']) && empty($item['cover_asset_id']))) {
+                // 人物上传即替换当前图；旧客户端保存资料所带的封面 ID 无法恢复历史图。
                 $data['cover_asset_id'] = $firstUpload;
             }
             $item->save($data);
@@ -153,83 +184,105 @@ final class MiniDramaLibrary
         return ['id' => (int)$asset['id'], 'url' => $currentUrl ?? MiniDramaRoleImages::imageUrl($asset)];
     }
 
-    /** 新视图代替旧视图封面，上传原照与其他已选封面维持用户选择。 */
-    public static function replaceThreeViewCover(MiniDramaAsset $asset): void
+    /** 回调只替换任务提交时看到的图片，后续上传的图片优先。 */
+    public static function replaceRoleImage(MiniDramaAsset $asset, ?int $expectedId): void
     {
-        $user = (int)$asset['user_id'];
-        $roleId = (int)$asset['target_id'];
-        $coverId = (int)self::records('role', $user)->where('id', $roleId)->value('cover_asset_id');
-        if ($coverId <= 0 || $coverId >= (int)$asset['id']) {
-            return;
+        $role = self::records('role', (int)$asset['user_id'])->where('id', (int)$asset['target_id']);
+        if ($expectedId === null) {
+            $role->whereNull('cover_asset_id');
+        } else {
+            $role->where('cover_asset_id', $expectedId);
         }
-        $oldCover = self::assets('role', $user, $roleId)->where('id', $coverId)->findOrEmpty();
-        if (!$oldCover->isEmpty() && self::threeViewAssets($user, $roleId, [$oldCover]) !== []) {
-            // 只更新同一张旧封面，避免覆盖同时保存的用户选择。
-            self::records('role', $user)->where(['id' => $roleId, 'cover_asset_id' => $coverId])
-                ->update(['cover_asset_id' => (int)$asset['id']]);
-        }
+        $role->update(['cover_asset_id' => (int)$asset['id']]);
     }
 
-    /** 生成任务记载三视图类型。只读取当前人物所属任务和调用单。 */
-    private static function threeViewAssets(int $user, int $roleId, array $assets): array
+    public static function isCurrentRoleImage(MiniDramaAsset $asset): bool
     {
-        $jobIds = [];
-        foreach ($assets as $asset) {
-            if ((int)$asset['job_id'] > 0) {
-                $jobIds[] = (int)$asset['job_id'];
+        $role = self::records('role', (int)$asset['user_id'])->where('id', (int)$asset['target_id'])->findOrEmpty();
+        if ($role->isEmpty()) {
+            return false;
+        }
+        $current = self::currentRoleAsset($role);
+        return !$current->isEmpty() && (int)$current['id'] === (int)$asset['id'];
+    }
+
+    /** 旧版生成图排在商品首位。等待生成期间主动切换的封面继续生效。 */
+    public static function setGeneratedProductCover(MiniDramaAsset $asset, ?int $expectedCover): void
+    {
+        $product = self::records('product', (int)$asset['user_id'])->where('id', (int)$asset['target_id']);
+        if ($expectedCover === null) {
+            $product->whereNull('cover_asset_id');
+        } else {
+            $product->where('cover_asset_id', $expectedCover);
+        }
+        $product->update(['cover_asset_id' => (int)$asset['id']]);
+    }
+
+    public static function isProductCover(MiniDramaAsset $asset): bool
+    {
+        return (int)self::records('product', (int)$asset['user_id'])
+            ->where('id', (int)$asset['target_id'])->value('cover_asset_id') === (int)$asset['id'];
+    }
+
+    private static function currentRoleAsset(MiniDramaRole $role): MiniDramaAsset
+    {
+        $assets = self::assets('role', (int)$role['user_id'], (int)$role['id']);
+        $latest = (clone $assets)->order('id', 'desc')->findOrEmpty();
+        $coverId = (int)$role['cover_asset_id'];
+        if ($coverId === 0 || $coverId === (int)($latest['id'] ?? 0)) {
+            return $latest;
+        }
+        $chosen = $assets->where('id', $coverId)->findOrEmpty();
+        if ($chosen->isEmpty()) {
+            return $latest;
+        }
+        if ((int)($latest['id'] ?? 0) > $coverId) {
+            $result = self::roleImageResult($latest);
+            // 旧版本未把参考照换成生成图。只找回确实由当前参考照生成的产物。
+            if (!array_key_exists('role_image_before', $result) && (int)($result['reference_asset_id'] ?? 0) === $coverId) {
+                return $latest;
             }
         }
-        if ($jobIds === []) {
+        return $chosen;
+    }
+
+    private static function roleImageResult(MiniDramaAsset $asset): array
+    {
+        $jobId = (int)$asset['job_id'];
+        if ($jobId <= 0) {
             return [];
         }
-        $callIds = MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])->whereIn('id', $jobIds)
-            ->column('model_hub_call_id', 'id');
-        if ($callIds === []) {
+        $user = (int)$asset['user_id'];
+        $callId = MiniDramaJob::where(['id' => $jobId, 'user_id' => $user, 'role_id' => (int)$asset['target_id']])
+            ->value('model_hub_call_id');
+        if (!$callId) {
             return [];
         }
-        $threeViewCalls = [];
-        foreach (ModelHubCall::where(['user_id' => $user, 'capability' => 'image'])->whereIn('id', array_values($callIds))
-            ->field('id,result')->select() as $call) {
-            if (($call['result']['three_view'] ?? false) === true) {
-                $threeViewCalls[(int)$call['id']] = true;
-            }
-        }
-        $views = [];
-        foreach ($assets as $asset) {
-            $callId = $callIds[(int)$asset['job_id']] ?? 0;
-            if (isset($threeViewCalls[$callId])) {
-                $views[(int)$asset['id']] = $asset;
-            }
-        }
-        return $views;
+        $call = ModelHubCall::where(['id' => $callId, 'user_id' => $user, 'capability' => 'image'])->field('result')->findOrEmpty();
+        return (array)($call['result'] ?? []);
     }
 
     private static function describe(string $kind, int $user, MiniDramaModel $item): array
     {
         $itemId = (int)$item['id'];
-        $assets = self::assets($kind, $user, $itemId)->order('id')->select()->all();
-        $views = $kind === 'role' ? self::threeViewAssets($user, $itemId, $assets) : [];
-        $latestView = null;
-        // 旧图仍可通过其任务取回。人物图库只展示最新一张可预览的三视图。
-        foreach (array_reverse($views) as $view) {
-            $preview = self::assetDto($view);
-            if ($preview['url'] !== '') {
-                $latestView = $preview + ['three_view' => true];
-                break;
-            }
-        }
-        $images = [];
-        foreach ($assets as $asset) {
-            $assetId = (int)$asset['id'];
-            if (!isset($views[$assetId])) {
-                $images[] = self::assetDto($asset);
-            } elseif ($assetId === ($latestView['id'] ?? null)) {
-                $images[] = $latestView;
-            }
-        }
         $coverId = $item['cover_asset_id'] === null ? null : (int)$item['cover_asset_id'];
-        if ($coverId !== null && isset($views[$coverId])) {
-            $coverId = $latestView['id'] ?? null;
+        $images = [];
+        if ($item instanceof MiniDramaRole) {
+            $current = self::currentRoleAsset($item);
+            $coverId = $current->isEmpty() ? null : (int)$current['id'];
+            if ($coverId !== null) {
+                $threeView = (self::roleImageResult($current)['three_view'] ?? false) === true;
+                $images[] = self::assetDto($current) + ($threeView ? ['three_view' => true] : []);
+            }
+        } else {
+            $assets = self::assets('product', $user, $itemId)->order('id')->select()->all();
+            $jobIds = array_filter(array_map(static fn(MiniDramaAsset $asset): int => (int)$asset['job_id'], $assets));
+            $productImageJobs = $jobIds === [] ? [] : array_flip(
+                MiniDramaProductImages::jobs($user, $itemId)->whereIn('id', $jobIds)->column('id')
+            );
+            foreach ($assets as $asset) {
+                $images[] = self::assetDto($asset) + (isset($productImageJobs[(int)$asset['job_id']]) ? ['four_view' => true] : []);
+            }
         }
         $result = [
             'id' => $itemId, 'name' => $item['name'], 'description' => $item['description'],
@@ -239,6 +292,7 @@ final class MiniDramaLibrary
             foreach (['brand', 'specification', 'selling_points', 'demo_action'] as $name) {
                 $result[$name] = (string)$item[$name];
             }
+            $result['image_job'] = MiniDramaProductImages::latestSummary($user, $itemId);
         }
         return $result;
     }

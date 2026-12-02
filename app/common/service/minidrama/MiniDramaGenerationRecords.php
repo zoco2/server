@@ -7,6 +7,7 @@ namespace app\common\service\minidrama;
 use app\common\model\ai\ModelHubCall;
 use app\common\model\minidrama\MiniDramaAsset;
 use app\common\model\minidrama\MiniDramaJob;
+use app\common\model\minidrama\MiniDramaProduct;
 use app\common\model\minidrama\MiniDramaProject;
 use app\common\model\minidrama\MiniDramaRole;
 use app\common\model\minidrama\MiniDramaShot;
@@ -25,7 +26,7 @@ final class MiniDramaGenerationRecords
     {
         $query = self::jobs($user);
         if ($kind !== null) {
-            if (!in_array($kind, [self::ROLE_IMAGE, self::SHOT_VIDEO], true)) {
+            if (!in_array($kind, [self::ROLE_IMAGE, MiniDramaProductImages::ACTION, self::SHOT_VIDEO], true)) {
                 throw new InvalidArgumentException('生成类型无效');
             }
             $query->where('action', $kind);
@@ -46,12 +47,14 @@ final class MiniDramaGenerationRecords
             return ['items' => [], 'next_before_id' => null];
         }
 
-        $roleIds = $projectIds = $shotIds = $callIds = $jobIds = [];
+        $roleIds = $productIds = $projectIds = $shotIds = $callIds = $jobIds = [];
         foreach ($jobs as $job) {
             $callIds[] = (int)$job['model_hub_call_id'];
             $jobIds[] = (int)$job['id'];
             if ($job['action'] === self::ROLE_IMAGE) {
                 $roleIds[] = (int)$job['role_id'];
+            } elseif ($job['action'] === MiniDramaProductImages::ACTION) {
+                $productIds[] = (int)$job['product_id'];
             } else {
                 $projectIds[] = (int)$job['project_id'];
                 $shotIds[] = (int)$job['shot_id'];
@@ -60,6 +63,7 @@ final class MiniDramaGenerationRecords
 
         // 列表只读取已保存的任务、账单和产物。真正的预览链接在用户打开时刷新。
         $roles = $roleIds === [] ? [] : MiniDramaRole::where('user_id', $user)->whereIn('id', $roleIds)->column('name', 'id');
+        $products = $productIds === [] ? [] : MiniDramaProduct::where('user_id', $user)->whereIn('id', $productIds)->column('name', 'id');
         $projects = $projectIds === [] ? [] : MiniDramaProject::where('user_id', $user)->whereIn('id', $projectIds)
             ->column('name,delete_time', 'id');
         $shots = $shotIds === [] ? [] : MiniDramaShot::where('user_id', $user)->whereIn('id', $shotIds)
@@ -99,22 +103,25 @@ final class MiniDramaGenerationRecords
                         && ModelHubVideoClient::isVideoId($asset['gateway_resource_id'] ?? null),
                 ];
             } else {
-                $roleId = (int)$job['role_id'];
+                $isProduct = $job['action'] === MiniDramaProductImages::ACTION;
+                $target = $isProduct ? 'product' : 'role';
+                $targetId = (int)$job[$target . '_id'];
+                $names = $isProduct ? $products : $roles;
                 $item += [
-                    'role_id' => $roleId, 'name' => (string)($roles[$roleId] ?? ''),
-                    'three_view' => ($call['result']['three_view'] ?? false) === true,
-                    'has_media' => self::canPreviewImage($job, $call) && self::matchingAsset($asset, $roleId, 'role', 'image'),
-                ];
+                    $target . '_id' => $targetId, 'name' => (string)($names[$targetId] ?? ''),
+                    'has_media' => self::canPreviewImage($job, $call) && self::matchingAsset($asset, $targetId, $target, 'image'),
+                ] + ($isProduct ? ['four_view' => true] : ['three_view' => ($call['result']['three_view'] ?? false) === true]);
             }
             $items[] = $item;
         }
         return ['items' => $items, 'next_before_id' => $hasMore ? (int)end($jobs)['id'] : null];
     }
 
-    /** 历史产物按任务 ID 读取，不受人物当前封面或三视图替换影响。 */
+    /** 历史产物按任务 ID 读取，不受人物或商品当前封面影响。 */
     public static function image(int $user, int $jobId): array
     {
-        $job = self::jobs($user)->where(['id' => $jobId, 'action' => self::ROLE_IMAGE])->findOrEmpty();
+        $job = self::jobs($user)->where('id', $jobId)
+            ->whereIn('action', [self::ROLE_IMAGE, MiniDramaProductImages::ACTION])->findOrEmpty();
         if ($job->isEmpty()) {
             throw new InvalidArgumentException('生图记录不存在');
         }
@@ -123,7 +130,8 @@ final class MiniDramaGenerationRecords
         if (!self::canPreviewImage($job, $call)) {
             throw new InvalidArgumentException('图片尚不可预览');
         }
-        $asset = MiniDramaLibrary::assets('role', $user, (int)$job['role_id'])->where([
+        $target = $job['action'] === MiniDramaProductImages::ACTION ? 'product' : 'role';
+        $asset = MiniDramaLibrary::assets($target, $user, (int)$job[$target . '_id'])->where([
             'job_id' => $jobId, 'media_kind' => 'image', 'output_no' => 1,
         ])->findOrEmpty();
         $url = $asset->isEmpty() ? '' : MiniDramaRoleImages::imageUrl($asset);
@@ -138,7 +146,7 @@ final class MiniDramaGenerationRecords
         if ($user <= 0 || (int)(request()->tenantId ?? 0) <= 0) {
             throw new InvalidArgumentException('请先登录');
         }
-        return MiniDramaJob::where('user_id', $user)->whereIn('action', [self::ROLE_IMAGE, self::SHOT_VIDEO]);
+        return MiniDramaJob::where('user_id', $user)->whereIn('action', [self::ROLE_IMAGE, MiniDramaProductImages::ACTION, self::SHOT_VIDEO]);
     }
 
     private static function describe(MiniDramaJob $job, ?ModelHubCall $call): array
@@ -158,7 +166,7 @@ final class MiniDramaGenerationRecords
             },
             'reserved_points' => number_format((float)($call['reserved_points'] ?? 0), 2, '.', ''),
             'charged_points' => number_format((float)($call['charged_points'] ?? 0), 2, '.', ''),
-            'create_time' => (int)$job['create_time'],
+            'create_time' => (int)$job->getData('create_time'),
         ];
         if ($generationStatus === 'failed') {
             $message = $result['error_message'] ?? $result['error_code'] ?? '';

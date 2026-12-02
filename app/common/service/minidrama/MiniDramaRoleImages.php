@@ -16,6 +16,7 @@ use app\common\service\open_platform\OpenPolicy;
 use DateTimeImmutable;
 use DateTimeZone;
 use InvalidArgumentException;
+use think\db\Query;
 use think\facade\Db;
 use WpOrg\Requests\Exception as RequestException;
 
@@ -49,6 +50,7 @@ final class MiniDramaRoleImages
             return self::refresh($job, $call);
         }
 
+        $expectedImageId = $role['cover_asset_id'] === null ? null : (int)$role['cover_asset_id'];
         $referenceUrl = self::referenceUrl($user, $roleId, $threeView, $referenceAssetId);
         $prompt = self::prompt((string)$role['description'], $threeView, $referenceUrl !== null);
         [$webhookId] = ModelHubMediaWebhook::config();
@@ -56,13 +58,18 @@ final class MiniDramaRoleImages
         $quote = self::findQuote($client, $provider, $model, $size, $referenceUrl !== null);
         // 先完成同一笔事务里的本地任务和预占，回调到达时一定能找到业务任务。
         [$job, $call, $fresh] = Db::transaction(static function () use (
-            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $referenceAssetId, $quote, $webhookId
+            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $referenceAssetId, $quote,
+            $webhookId, $expectedImageId
         ): array {
-            MiniDramaLibrary::role($user, $roleId, true);
+            $role = MiniDramaLibrary::role($user, $roleId, true);
             $prior = MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId, 'request_key' => $callKey])->findOrEmpty();
             if (!$prior->isEmpty()) {
                 $call = self::replayCall($prior, $roleId, $provider, $model, $size, $threeView, $referenceAssetId);
                 return [$prior, $call, false];
+            }
+            $lockedImageId = $role['cover_asset_id'] === null ? null : (int)$role['cover_asset_id'];
+            if ($lockedImageId !== $expectedImageId) {
+                throw new InvalidArgumentException('人物图片已有更新，请刷新后重新生成');
             }
             if (self::hasBlockingJob($user, $roleId, $webhookId !== '')) {
                 throw new InvalidArgumentException('请先等待此人物的生成任务结束或结算完成');
@@ -74,7 +81,10 @@ final class MiniDramaRoleImages
                 'parameters' => [
                     'role_id' => $roleId, 'prompt' => $prompt, 'provider' => $provider, 'size' => $size, 'three_view' => $threeView,
                 ] + $reference,
-            ], ['minidrama_role_image' => true, 'image_status' => 'queued', 'three_view' => $threeView] + $reference, static fn() => $quote);
+            ], [
+                'minidrama_role_image' => true, 'image_status' => 'queued', 'three_view' => $threeView,
+                'role_image_before' => $expectedImageId,
+            ] + $reference, static fn() => $quote);
             $job = $fresh ? MiniDramaJob::create([
                 'user_id' => $user, 'role_id' => $roleId, 'request_key' => $call['call_key'],
                 'model_hub_call_id' => (int)$call['id'], 'provider' => $provider, 'model' => $model, 'size' => $size,
@@ -85,8 +95,21 @@ final class MiniDramaRoleImages
             return self::refresh($job, $call);
         }
 
+        return self::dispatchImageJob($job, $call, $client, $prompt, $webhookId, $referenceUrl);
+    }
+
+    /** 本地任务和预占提交后，向网关提交一张图。 */
+    public static function dispatchImageJob(
+        MiniDramaJob $job,
+        ModelHubCall $call,
+        ModelHubImageClient $client,
+        string $prompt,
+        string $webhookId,
+        ?string $referenceUrl
+    ): array {
         try {
-            $receipt = $client->submit((string)$call['call_key'], $provider, $model, $prompt, $size, $webhookId, $referenceUrl);
+            $receipt = $client->submit((string)$call['call_key'], (string)$job['provider'], (string)$job['model'],
+                $prompt, (string)$job['size'], $webhookId, $referenceUrl);
         } catch (RequestException) {
             $receipt = ['image_status' => 'submission_unknown'];
         }
@@ -96,8 +119,13 @@ final class MiniDramaRoleImages
     /** 失败结果已确认且仍有回调可结算旧账单时，下一次确认可以单独提交。 */
     private static function hasBlockingJob(int $user, int $roleId, bool $hasWebhook): bool
     {
-        foreach (MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])
-            ->whereIn('status', ['queued', 'in_progress', 'needs_review'])->select() as $pending) {
+        return self::hasBlockingImageJob(MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId]), $hasWebhook);
+    }
+
+    /** 接收当前用户在同一人物或商品下的生图任务查询。 */
+    public static function hasBlockingImageJob(Query $jobs, bool $hasWebhook): bool
+    {
+        foreach ($jobs->whereIn('status', ['queued', 'in_progress', 'needs_review'])->select() as $pending) {
             if (!$hasWebhook || $pending['status'] !== 'needs_review'
                 || (self::call($pending)['result']['image_status'] ?? '') !== 'failed') {
                 return true;
@@ -113,6 +141,12 @@ final class MiniDramaRoleImages
         } catch (InvalidArgumentException) {
             return false;
         }
+        if ($job['action'] === MiniDramaProductImages::ACTION) {
+            return !self::hasBlockingImageJob(
+                MiniDramaProductImages::jobs((int)$job['user_id'], (int)$job['product_id']),
+                $webhookId !== ''
+            );
+        }
         return !self::hasBlockingJob((int)$job['user_id'], (int)$job['role_id'], $webhookId !== '');
     }
 
@@ -127,6 +161,12 @@ final class MiniDramaRoleImages
             }
             return null;
         }
+        return self::imageStatus($job);
+    }
+
+    /** 从原幂等键或网关任务查询，不会重新提交。 */
+    public static function imageStatus(MiniDramaJob $job): array
+    {
         $call = self::call($job);
         $dto = self::refresh($job, $call);
         $stored = (array)$call['result'];
@@ -205,7 +245,7 @@ final class MiniDramaRoleImages
         } catch (RequestException) {
             $receipt = null;
         }
-        if ($receipt === null && $taskId === '' && time() - (int)$job['create_time'] >= 60) {
+        if ($receipt === null && $taskId === '' && time() - (int)$job->getData('create_time') >= 60) {
             $receipt = ['image_status' => 'submission_unknown'];
         }
         return self::finish($job, $receipt === null ? $call : self::applyReceipt($call, $receipt, $client));
@@ -246,7 +286,7 @@ final class MiniDramaRoleImages
     private static function finish(MiniDramaJob $job, ModelHubCall $call): array
     {
         // 读当前调用单，避免异步查询较早的响应把已完成的任务改回排队状态。
-        [$current, $bill, $asset, $imageUrl] = Db::transaction(static function () use ($job, $call): array {
+        [$current, $bill, $asset, $imageUrl, $currentImage] = Db::transaction(static function () use ($job, $call): array {
             $bill = ModelHubCall::where(['id' => (int)$call['id'], 'user_id' => (int)$job['user_id']])->lock(true)->findOrFail();
             $current = MiniDramaJob::where(['id' => (int)$job['id'], 'user_id' => (int)$job['user_id']])->lock(true)->findOrFail();
             $result = (array)$bill['result'];
@@ -257,28 +297,61 @@ final class MiniDramaRoleImages
             }
             $data = ['status' => $state, 'reason' => (string)$bill['reason'], 'gateway_task_id' => $result['gateway_image_task_id'] ?? null];
             $asset = null;
+            $currentImage = false;
             if ($state === 'completed' && self::callFinal($bill) && is_array($image)) {
+                [$kind, $targetId] = self::imageTarget($current);
                 $asset = self::generatedAsset($current)->findOrEmpty();
                 if ($asset->isEmpty()) {
-                    // 一项生图任务至多登记一张图。封面仍由用户主动选择。
+                    // 同一任务只登记一张生成图。
                     $resource = $image['id'] ?? '';
-                    $asset = MiniDramaAsset::create(['user_id' => (int)$current['user_id'], 'target_kind' => 'role',
-                        'target_id' => (int)$current['role_id'], 'job_id' => (int)$current['id'],
+                    $asset = MiniDramaAsset::create(['user_id' => (int)$current['user_id'], 'target_kind' => $kind,
+                        'target_id' => $targetId, 'job_id' => (int)$current['id'],
                         'gateway_resource_id' => preg_match('/\Aimg_[a-zA-Z0-9_-]{1,76}\z/', $resource) ? $resource : null]);
-                    if (($result['three_view'] ?? false) === true) {
-                        MiniDramaLibrary::replaceThreeViewCover($asset);
+                    if ($kind === 'product') {
+                        MiniDramaLibrary::setGeneratedProductCover($asset, $current['input_json']['cover_asset_id'] ?? null);
+                    } else {
+                        $expectedImageId = array_key_exists('role_image_before', $result)
+                            ? MiniDramaLibrary::id($result['role_image_before'])
+                            : MiniDramaLibrary::id($result['reference_asset_id'] ?? null);
+                        MiniDramaLibrary::replaceRoleImage($asset, $expectedImageId);
+                    }
+                } elseif ($kind === 'role' && !array_key_exists('role_image_before', $result) && isset($result['reference_asset_id'])) {
+                    // 老版本已入库的图片，仅在原参考图仍是当前图且这是最新产物时补设封面。
+                    $latestId = MiniDramaLibrary::assets('role', (int)$current['user_id'], $targetId)
+                        ->order('id', 'desc')->value('id');
+                    if ((int)$latestId === (int)$asset['id']) {
+                        MiniDramaLibrary::replaceRoleImage($asset, (int)$result['reference_asset_id']);
                     }
                 }
+                $currentImage = $kind === 'product'
+                    ? MiniDramaLibrary::isProductCover($asset) : MiniDramaLibrary::isCurrentRoleImage($asset);
             }
             $current->save($data);
-            return [$current, $bill, $asset, $image['url'] ?? ''];
+            return [$current, $bill, $asset, (string)($image['url'] ?? ''), $currentImage];
         });
 
+        $result = self::storedImageStatus($current, $bill) + ['current_image' => $currentImage];
+        if ($asset !== null) {
+            $freshUrl = self::previewIsFresh($imageUrl, (int)$bill->getData('update_time')) ? $imageUrl : null;
+            $result['asset'] = MiniDramaLibrary::assetDto($asset, $freshUrl);
+            if (($result['three_view'] ?? false) === true) {
+                $result['asset']['three_view'] = true;
+            }
+            if ($current['action'] === MiniDramaProductImages::ACTION) {
+                $result['asset']['four_view'] = true;
+            }
+        }
+        return $result;
+    }
+
+    /** 资料列表可以展示本地记录，避免为每条记录请求网关。 */
+    public static function storedImageStatus(MiniDramaJob $current, ModelHubCall $bill): array
+    {
         $receipt = (array)$bill['result'];
-        $threeView = ($receipt['three_view'] ?? false) === true;
+        [$kind, $targetId] = self::imageTarget($current);
         $generationStatus = $receipt['image_status'] ?? 'queued';
         $result = [
-            'job_id' => (int)$current['id'], 'role_id' => (int)$current['role_id'], 'status' => $current['status'],
+            'job_id' => (int)$current['id'], $kind . '_id' => $targetId, 'status' => $current['status'],
             'generation_status' => in_array($generationStatus, ['queued', 'in_progress', 'completed', 'failed'], true)
                 ? $generationStatus : 'unknown',
             'retry_allowed' => $generationStatus === 'failed' && self::retryAllowed($current),
@@ -289,32 +362,34 @@ final class MiniDramaRoleImages
                 default => 'reserved',
             },
             'provider' => $current['provider'], 'model' => $current['model'], 'size' => $current['size'],
-            'three_view' => $threeView, 'reserved_points' => self::points((float)$bill['reserved_points']),
+            'reserved_points' => self::points((float)$bill['reserved_points']),
             'charged_points' => self::points((float)$bill['charged_points']), 'reason' => $current['reason'],
-        ];
+        ] + ($kind === 'product' ? ['four_view' => true] : ['three_view' => ($receipt['three_view'] ?? false) === true]);
         if ($generationStatus === 'failed' && !empty($receipt['error_message'])) {
             $result['error_message'] = $receipt['error_message'];
         }
         if (isset($bill['result']['reference_asset_id'])) {
             $result['reference_asset_id'] = (int)$bill['result']['reference_asset_id'];
         }
-        if ($asset !== null) {
-            $result['asset'] = MiniDramaLibrary::assetDto($asset, $imageUrl) + ($threeView ? ['three_view' => true] : []);
-        }
         return $result;
     }
 
     public static function imageUrl(MiniDramaAsset $asset): string
     {
+        $kind = (string)$asset['target_kind'];
+        if (!in_array($kind, ['role', 'product'], true)) {
+            return '';
+        }
         $job = MiniDramaJob::where(['id' => (int)$asset['job_id'], 'user_id' => (int)$asset['user_id'],
-            'role_id' => (int)$asset['target_id']])->findOrEmpty();
+            'action' => $kind === 'product' ? MiniDramaProductImages::ACTION : 'role_image',
+            $kind . '_id' => (int)$asset['target_id']])->findOrEmpty();
         if ($job->isEmpty() || !ModelHubImageClient::isTaskId($job['gateway_task_id'])) {
             return '';
         }
         $call = self::call($job);
         $result = (array)$call['result'];
         $cachedUrl = (string)($result['images'][0]['url'] ?? '');
-        if (self::previewIsFresh($cachedUrl, (int)$call['update_time'])) {
+        if (self::previewIsFresh($cachedUrl, (int)$call->getData('update_time'))) {
             return $cachedUrl;
         }
         try {
@@ -364,10 +439,18 @@ final class MiniDramaRoleImages
 
     private static function generatedAsset(MiniDramaJob $job): \think\db\Query
     {
-        return MiniDramaLibrary::assets('role', (int)$job['user_id'], (int)$job['role_id'])->where('job_id', (int)$job['id']);
+        [$kind, $targetId] = self::imageTarget($job);
+        return MiniDramaLibrary::assets($kind, (int)$job['user_id'], $targetId)->where('job_id', (int)$job['id']);
     }
 
-    private static function call(MiniDramaJob $job): ModelHubCall
+    private static function imageTarget(MiniDramaJob $job): array
+    {
+        return $job['action'] === MiniDramaProductImages::ACTION
+            ? ['product', (int)$job['product_id']]
+            : ['role', (int)$job['role_id']];
+    }
+
+    public static function call(MiniDramaJob $job): ModelHubCall
     {
         return ModelHubCall::where(['id' => (int)$job['model_hub_call_id'], 'user_id' => (int)$job['user_id'],
             'capability' => 'image'])->findOrFail();
@@ -386,9 +469,15 @@ final class MiniDramaRoleImages
         if (!$threeView) {
             throw new InvalidArgumentException('使用参考照片时请选择生成三视图');
         }
-        $asset = MiniDramaLibrary::assets('role', $user, $roleId)->where('id', $referenceAssetId)->findOrEmpty();
+        return self::uploadedReferenceUrl('role', $user, $roleId, $referenceAssetId);
+    }
+
+    /** 只签出当前资料下已上传的照片，便于供应商异步取图。 */
+    public static function uploadedReferenceUrl(string $kind, int $user, int $targetId, int $referenceAssetId): string
+    {
+        $asset = MiniDramaLibrary::assets($kind, $user, $targetId)->where('id', $referenceAssetId)->findOrEmpty();
         if ($asset->isEmpty() || (int)$asset['file_id'] <= 0) {
-            throw new InvalidArgumentException('请选择当前人物已上传的照片');
+            throw new InvalidArgumentException($kind === 'product' ? '请选择当前商品已上传的照片' : '请选择当前人物已上传的照片');
         }
 
         // 异步网关可能排队，参考图签名需要覆盖排队和供应商读取时间。
@@ -426,7 +515,7 @@ final class MiniDramaRoleImages
         return $prompt;
     }
 
-    private static function findQuote(ModelHubImageClient $client, string $provider, string $model, string $size, bool $withReference): array
+    public static function findQuote(ModelHubImageClient $client, string $provider, string $model, string $size, bool $withReference): array
     {
         $client->requireAvailableSize($provider, $model, $size, $withReference);
         return $client->quote($provider, ['capability' => 'image', 'model' => $model, 'size' => $size, 'n' => 1]);

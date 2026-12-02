@@ -43,15 +43,15 @@ final class MiniDramaScripts
             throw new InvalidArgumentException('剧本正文最多 20000 字');
         }
 
-        $roleIds = $input['role_ids'] ?? [];
-        if (!is_array($roleIds) || !array_is_list($roleIds)) {
-            throw new InvalidArgumentException('人物选择无效');
-        }
-        $roleIds = array_values(array_unique(array_map(static fn($value): int =>
-            MiniDramaLibrary::id($value) ?? throw new InvalidArgumentException('人物 ID 无效'), $roleIds)));
+        $roleIds = self::roleIds($input['role_ids'] ?? []);
         $productId = MiniDramaLibrary::id($input['product_id'] ?? null);
+        $shots = array_key_exists('shots', $input) ? MiniDramaShots::normalizeList($input['shots']) : null;
+        $revision = $input['revision'] ?? null;
 
-        $project = Db::transaction(static function () use ($user, $id, $templateId, $name, $script, $roleIds, $productId): MiniDramaProject {
+        $project = Db::transaction(static function () use (
+            $user, $id, $templateId, $name, $script, $roleIds, $productId, $shots, $revision
+        ): MiniDramaProject {
+            $existing = [];
             if ($id === null) {
                 self::owned($user);
                 $project = new MiniDramaProject();
@@ -62,9 +62,20 @@ final class MiniDramaScripts
                     $template = MiniDramaTemplates::available($user, $templateId);
                     $project->template_id = $templateId;
                     $project->form_schema_json = $template->formSchema();
+                    if ($shots === null) {
+                        $shots = MiniDramaShots::normalizeList(array_map(
+                            static fn(array $shot): array => array_replace($shot, [
+                                'role_ids' => [], 'use_product' => $productId !== null && $shot['use_product'],
+                            ]),
+                            MiniDramaTemplates::shotDefaults($template)
+                        ));
+                    }
                 }
             } else {
                 $project = self::project($user, $id, true);
+                if ($shots !== null) {
+                    $existing = MiniDramaShots::currentForEdit($user, self::describe($project), $revision);
+                }
             }
 
             MiniDramaLibrary::requireScriptReferences($user, $roleIds, $productId);
@@ -73,10 +84,23 @@ final class MiniDramaScripts
             $values['role_ids'] = $roleIds;
             $values['product_id'] = $productId;
             $project->save(['name' => trim($name), 'script_text' => $script, 'form_values_json' => $values]);
+            if ($shots !== null) {
+                MiniDramaShots::replace($user, self::describe($project), $shots, $existing);
+            }
             return $project;
         });
 
         return self::describe($project);
+    }
+
+    /** @return list<int> */
+    public static function roleIds(mixed $values): array
+    {
+        if (!is_array($values) || !array_is_list($values)) {
+            throw new InvalidArgumentException('人物选择无效');
+        }
+        return array_values(array_unique(array_map(static fn($value): int =>
+            MiniDramaLibrary::id($value) ?? throw new InvalidArgumentException('人物 ID 无效'), $values)));
     }
 
     private static function owned(int $user): Query
@@ -96,7 +120,7 @@ final class MiniDramaScripts
             'script_text' => (string)$project['script_text'],
             'role_ids' => $values['role_ids'] ?? [],
             'product_id' => $values['product_id'] ?? null,
-            'update_time' => (int)$project['update_time'],
+            'update_time' => (int)$project->getData('update_time'),
         ];
     }
 }

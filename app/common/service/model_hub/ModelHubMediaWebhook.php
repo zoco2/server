@@ -72,7 +72,8 @@ final class ModelHubMediaWebhook
         $request->source = AdminTerminalEnum::USER;
         try {
             $result = json_decode((string)$owner['result'], true);
-            if ($capability === 'image' && ($result['minidrama_role_image'] ?? false) === true) {
+            if ($capability === 'image' && (($result['minidrama_role_image'] ?? false) === true
+                || ($result['minidrama_product_image'] ?? false) === true)) {
                 return MiniDramaRoleImages::notify((int)$owner['id'], (int)$owner['user_id'], $event);
             }
             if ($capability === 'video' && ($result['minidrama_shot_video'] ?? false) === true) {

@@ -46,9 +46,9 @@ final class ModelHubImageTestService
         if ($userId <= 0 || (int)(request()->tenantId ?? 0) <= 0) {
             throw new InvalidArgumentException('请先登录');
         }
-        // 测试页只恢复自己的联调单，人物库的正式调用留在短剧业务入口。
+        // 测试页只恢复联调单，正式调用留在短剧业务入口。
         return ModelHubCall::where('user_id', $userId)->where('capability', 'image')
-            ->whereRaw("JSON_EXTRACT(result, '$.minidrama_role_image') IS NULL");
+            ->whereRaw("JSON_EXTRACT(result, '$.minidrama_role_image') IS NULL AND JSON_EXTRACT(result, '$.minidrama_product_image') IS NULL");
     }
 
     public static function status(?int $callId, int $userId): ModelHubCall
