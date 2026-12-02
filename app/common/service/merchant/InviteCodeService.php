@@ -4,7 +4,19 @@ declare(strict_types=1);
 
 namespace app\common\service\merchant;
 
+use app\common\enum\AdminTerminalEnum;
+use app\common\model\dept\TenantDept;
 use app\common\model\tenant\Tenant;
+use app\common\service\app\DefaultAppService;
+use app\common\service\tenant\TenantUrlService;
+use app\platformapi\logic\setting\pay\PayConfigLogic;
+use app\platformapi\logic\setting\pay\PayWayLogic;
+use app\platformapi\logic\tenant\TenantAdminLogic;
+use app\platformapi\logic\tenant\TenantLogic;
+use app\platformapi\logic\tenant\TenantSystemMenuLogic;
+use app\tenantapi\logic\article\ArticleLogic;
+use app\tenantapi\logic\decorate\DecorateDataLogic;
+use app\tenantapi\logic\notice\NoticeLogic;
 use DomainException;
 use think\db\exception\PDOException;
 use think\facade\Db;
@@ -114,9 +126,93 @@ final class InviteCodeService
 
         // Invite inventory is shared even for tenants with separate business tables.
         $query = Db::name(self::TABLE)->where('tenant_id', $tenantId)
-            ->field('id,code,batch_no,tenant_assigned_at');
+            ->field('id,code,batch_no,tenant_assigned_at,used_at,used_tenant_id');
         self::applyFilters($query, $input);
         return self::paginate($query, $input);
+    }
+
+    public static function createTenant(int $ownerId, int $adminId, array $input): array
+    {
+        if ($ownerId <= 0 || $adminId <= 0) {
+            throw new DomainException('租户上下文无效');
+        }
+        $inviteId = self::positiveId($input['invite_id'] ?? null, '请选择邀请码');
+        $name = is_string($input['name'] ?? null) ? trim($input['name']) : '';
+        $account = is_string($input['account'] ?? null) ? trim($input['account']) : '';
+        $password = $input['password'] ?? null;
+        if ($name === '' || mb_strlen($name) > 50) {
+            throw new DomainException('请输入 1 至 50 个字符的租户名称');
+        }
+        if (!preg_match('/\A[A-Za-z0-9_]{4,30}\z/', $account)) {
+            throw new DomainException('管理员账号须为 4 至 30 位字母、数字或下划线');
+        }
+        if (!is_string($password) || strlen($password) < 8 || strlen($password) > 64 || trim($password) === '') {
+            throw new DomainException('管理员密码须为 8 至 64 字节');
+        }
+
+        return Db::transaction(static function () use ($ownerId, $adminId, $inviteId, $name, $account, $password): array {
+            $invite = Db::name(self::TABLE)->where(['id' => $inviteId, 'tenant_id' => $ownerId])
+                ->whereNull('used_tenant_id')->lock(true)->find();
+            if (!$invite) {
+                throw new DomainException('邀请码不可用或已使用，请刷新后重试');
+            }
+
+            $tenant = self::provisionTenant($ownerId, $name, $account, $password);
+            $now = time();
+            $updated = Db::name(self::TABLE)->where(['id' => $inviteId, 'tenant_id' => $ownerId])
+                ->whereNull('used_tenant_id')->update([
+                    'used_tenant_id' => $tenant['id'],
+                    'used_admin_id' => $adminId,
+                    'used_at' => $now,
+                    'update_time' => $now,
+                ]);
+            if ($updated !== 1) {
+                throw new DomainException('邀请码不可用或已使用，请刷新后重试');
+            }
+            return $tenant;
+        });
+    }
+
+    private static function provisionTenant(int $ownerId, string $name, string $account, string $password): array
+    {
+        // Provision into shared tables with the same model context as platform tenant creation.
+        $request = request();
+        $source = $request->source;
+        $tenantId = $request->tenantId;
+        $request->source = AdminTerminalEnum::PLATFORM;
+        $request->tenantId = null;
+        try {
+            $tenant = TenantLogic::add([
+                'name' => $name,
+                'avatar' => '',
+                'tel' => '',
+                'domain_alias' => 'invite-' . bin2hex(random_bytes(12)) . '.invalid',
+                'source_tenant_id' => $ownerId,
+                'parent_tenant_id' => $ownerId,
+                'tactics' => 0,
+            ]);
+            $id = (int) $tenant['id'];
+            $sn = (string) $tenant['sn'];
+            Db::name('tenant')->where('id', $id)->update(['access_mode' => TenantUrlService::ACCESS_ID]);
+
+            ArticleLogic::initialization($id);
+            $admin = TenantAdminLogic::initialization($id, $sn, ['account' => $account, 'password' => $password]);
+            TenantDept::initialization($id, $admin['id']);
+            TenantSystemMenuLogic::initialization($id);
+            PayConfigLogic::initialization($id);
+            PayWayLogic::initialization($id);
+            Db::name('tenant_pay_config')->where('tenant_id', $id)->update(['config' => '{}']);
+            Db::name('tenant_pay_way')->where('tenant_id', $id)->update(['status' => 0]);
+            NoticeLogic::initialization($id);
+            DecorateDataLogic::initialization($id);
+            DefaultAppService::syncTenantDefaults($id, $sn);
+
+            $links = TenantUrlService::links(['id' => $id, 'sn' => $sn, 'access_mode' => TenantUrlService::ACCESS_ID]);
+            return ['id' => $id, 'admin_url' => $links['current']['admin']];
+        } finally {
+            $request->source = $source;
+            $request->tenantId = $tenantId;
+        }
     }
 
     private static function applyFilters(\think\db\Query $query, array $input): void
