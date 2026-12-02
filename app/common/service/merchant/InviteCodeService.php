@@ -129,9 +129,6 @@ final class InviteCodeService
         $tenantIds = array_unique(array_merge($ownerIds, $childIds));
         $tenants = $tenantIds === [] ? [] : Db::name('tenant')
             ->whereIn('id', $tenantIds)->column('id,name,sn,tactics', 'id');
-        $childAccounts = $childIds === [] ? [] : Db::name('tenant_admin')
-            ->whereIn('tenant_id', array_unique($childIds))->where('root', 1)
-            ->whereNull('delete_time')->column('account', 'tenant_id');
 
         $operators = [];
         foreach ($rows as $row) {
@@ -161,7 +158,7 @@ final class InviteCodeService
             $row['tenant_name'] = $tenants[$ownerId]['name'] ?? null;
             $row['used_admin_account'] = $operators[$ownerId][(int) $row['used_admin_id']] ?? null;
             $row['used_tenant_name'] = $tenants[$childId]['name'] ?? null;
-            $row['used_tenant_admin_account'] = $childAccounts[$childId] ?? null;
+            $row['used_tenant_sn'] = $tenants[$childId]['sn'] ?? null;
         }
         return $rows;
     }
