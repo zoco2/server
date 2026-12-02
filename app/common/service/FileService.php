@@ -68,7 +68,13 @@ class FileService
         return self::format($domain, $uri);
     }
 
-    public static function getFileUrlByStorage(string $uri = '', string $storageScope = '', string $storageEngine = '', string $storageDomain = ''): string
+    public static function getFileUrlByStorage(
+        string $uri = '',
+        string $storageScope = '',
+        string $storageEngine = '',
+        string $storageDomain = '',
+        ?int $signedUrlTtlSeconds = null
+    ): string
     {
         $uri = LikeAdminBrandService::assetPath($uri);
         $localUri = self::localUriFromUrl($uri);
@@ -89,7 +95,8 @@ class FileService
             $storageScope,
             $storageEngine,
             $storageDomain,
-            StorageConfigService::currentTenantId()
+            StorageConfigService::currentTenantId(),
+            $signedUrlTtlSeconds
         );
         if ($signed !== null) {
             return $signed;

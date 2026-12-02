@@ -164,7 +164,8 @@ final class MinidramaController extends BaseApiController
         if (!is_bool($raw['three_view'])) {
             throw new InvalidArgumentException('three_view 必须是布尔值');
         }
-        return [$provider, $model, $size, $raw['three_view']];
+        $referenceAssetId = MiniDramaLibrary::id($raw['reference_asset_id'] ?? null);
+        return [$provider, $model, $size, $raw['three_view'], $referenceAssetId];
     }
 
     private function run(bool $post, callable $action): Json

@@ -54,9 +54,16 @@ final class ModelHubImageClient extends ModelHubBillingClient
                 $sizes = array_values(array_unique(array_filter($sizes, static fn($size): bool =>
                     self::isSize($size) && (isset($rates['']) || isset($rates[strtolower($size)])))));
                 if ($sizes !== []) {
-                    $models[] = ['provider' => $provider,
+                    $modelOffer = [
+                        'provider' => $provider,
                         'provider_name' => is_string($offer['name'] ?? null) && $offer['name'] !== '' ? $offer['name'] : $provider,
-                        'model' => $model, 'sizes' => $sizes];
+                        'model' => $model,
+                        'sizes' => $sizes,
+                    ];
+                    if (($metadata['features']['reference_image'] ?? null) === true) {
+                        $modelOffer['reference_image'] = true;
+                    }
+                    $models[] = $modelOffer;
                 }
             }
         }
@@ -69,17 +76,20 @@ final class ModelHubImageClient extends ModelHubBillingClient
             && preg_match('/\A(?:[1-9][0-9]*x[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?K)\z/i', $size) === 1;
     }
 
-    public function requireAvailableSize(string $provider, string $model, string $size): void
+    public function requireAvailableSize(string $provider, string $model, string $size, bool $withReference = false): void
     {
         foreach ($this->textImageModels() as $offer) {
             if ($offer['provider'] === $provider && $offer['model'] === $model && in_array($size, $offer['sizes'], true)) {
+                if ($withReference && empty($offer['reference_image'])) {
+                    throw new InvalidArgumentException('所选模型暂不支持参考图片');
+                }
                 return;
             }
         }
         throw new InvalidArgumentException('所选供应商、模型或生图分辨率当前不可用');
     }
 
-    public function submit(string $key, string $provider, string $model, string $prompt, ?string $size, string $webhookId): array
+    public function submit(string $key, string $provider, string $model, string $prompt, ?string $size, string $webhookId, ?string $referenceImage = null): array
     {
         $headers = $this->headers() + ['Content-Type' => 'application/json',
             'X-Model-Hub-Provider' => $provider, 'Idempotency-Key' => $key];
@@ -91,6 +101,9 @@ final class ModelHubImageClient extends ModelHubBillingClient
         ];
         if ($size !== null) {
             $payload['size'] = $size;
+        }
+        if ($referenceImage !== null) {
+            $payload['reference_image'] = $referenceImage;
         }
         $response = Requests::post($this->baseUrl . '/images/tasks', $headers, json_encode($payload, JSON_THROW_ON_ERROR), self::options());
         if ((int)$response->status_code === 202) {

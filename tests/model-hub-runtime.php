@@ -1146,6 +1146,68 @@ PROMPT;
             && $send(array_replace($threeViewRequest, ['three_view' => false]), $token, path: $mini . 'generateRoleImage')['code'] === 0
             && count($httpCalls) === $beforeThreeViewPosts + 1 && $imageBalance() === $beforeThreeViewBalance, '三视图选项可恢复且幂等重放不得修改');
 
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 105, 'uri' => 'https://127.0.0.1/photo.png']));
+        $photoRole = $send(['kind' => 'role', 'name' => '仅上传照片的人物', 'file_ids' => [101, 102, 105]],
+            $token, path: $mini . 'save')['data'];
+        $photoOptions = array_replace($threeViewOptions, ['role_id' => $photoRole['id'],
+            'reference_asset_id' => $photoRole['images'][0]['id']]);
+        $photoQuotePath = $mini . 'quoteRoleImage';
+        $photoGeneratePath = $mini . 'generateRoleImage';
+        $beforePhotoBalance = $imageBalance();
+        $beforePhotoQuotes = count($quoteCalls);
+        $beforePhotoPosts = count($httpCalls);
+        $beforePhotoJobs = $db->name('minidrama_job')->count();
+        check($send($photoOptions, $token, path: $photoQuotePath)['code'] === 0
+            && $send($photoOptions + ['request_id' => 'photo-without-feature'], $token, path: $photoGeneratePath)['code'] === 0,
+            '目录尚未声明参考图能力时不能报价或生成');
+
+        $imageCatalog['models'][0]['providers'][0]['model_metadata']['image']['features']['reference_image'] = true;
+        check($send([], $token, 'GET', path: $mini . 'imageModels')['data']['models'][0]['reference_image'] === true,
+            '模型目录明确声明参考图能力');
+        foreach ([
+            array_replace($photoOptions, ['three_view' => false]),
+            array_replace($photoOptions, ['reference_asset_id' => $role['images'][0]['id']]),
+            array_replace($photoOptions, ['reference_asset_id' => $photoRole['images'][2]['id']]),
+            $roleOptions + ['three_view' => true, 'reference_asset_id' => $doneRole['asset']['id']],
+        ] as $invalidPhoto) {
+            check($send($invalidPhoto, $token, path: $photoQuotePath)['code'] === 0
+                && $send($invalidPhoto + ['request_id' => 'invalid-photo'], $token, path: $photoGeneratePath)['code'] === 0,
+                '拒绝非三视图、其他人物、内网地址或 AI 生成素材作上传照片');
+        }
+        check($send($photoOptions, $sameTenantOtherToken, path: $photoQuotePath)['code'] === 0
+            && count($quoteCalls) === $beforePhotoQuotes && count($httpCalls) === $beforePhotoPosts
+            && $db->name('minidrama_job')->count() === $beforePhotoJobs && $imageBalance() === $beforePhotoBalance,
+            '无效照片在请求网关和预占前被拒绝');
+
+        $photoQuote = $send($photoOptions, $token, path: $photoQuotePath)['data'];
+        check($photoRole['description'] === '' && $photoQuote === ['reserved_points' => '3.00', 'three_view' => true,
+            'reference_asset_id' => $photoOptions['reference_asset_id']] && $imageBalance() === $beforePhotoBalance,
+            '上传照片模式可不填描述，报价回显所选素材');
+        $replies[] = $imageTaskReply('req_role_photo', [], 'queued');
+        $photoRequest = $photoOptions + ['request_id' => 'role-photo-reference'];
+        $photoJob = $send($photoRequest, $token, path: $photoGeneratePath)['data']['job'];
+        [$photoEndpoint, $photoHeaders, $photoPayload] = end($httpCalls);
+        check($photoJob['reference_asset_id'] === $photoOptions['reference_asset_id'] && $photoJob['three_view'] === true
+            && $photoEndpoint === 'https://hub.test/v1/images/tasks' && $photoPayload['n'] === 1
+            && $photoPayload['reference_image'] === $file['uri'] && str_contains($photoPayload['prompt'], '以参考照片为准')
+            && str_contains($photoPayload['prompt'], '正面、侧面、背面全身图')
+            && $imageBalance() === [round($beforePhotoBalance[0] - 3, 2), round($beforePhotoBalance[1] - 3, 2)],
+            '按真实照片提交一张三视图并预占');
+        $imageTasks['imgt_role_photo'] = $imageTaskReply('req_role_photo', [['id' => 'img_role_photo', 'url' => $imageURL]])[3];
+        $charges['req_role_photo'] = $bill('req_role_photo', 'req_role_photo', 'settled', 0);
+        check($callback(['event_id' => 'evt_role_photo', 'type' => 'image.completed', 'status' => 'completed',
+            'request_key' => $photoHeaders['idempotency-key'], 'image_task_id' => 'imgt_role_photo']) === 204,
+            '带参考照片的任务继续通过已有回调结算');
+        $photoDone = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: ['role_id' => $photoRole['id']])['data']['job'];
+        $photoCallId = $db->name('minidrama_job')->where('id', $photoJob['job_id'])->value('model_hub_call_id');
+        $photoCallResult = json_decode($db->name('model_hub_call')->where('id', $photoCallId)->value('result'), true);
+        check($photoDone['status'] === 'completed' && $photoDone['asset']['id'] > 0
+            && $photoDone['reference_asset_id'] === $photoOptions['reference_asset_id'] && !isset($photoCallResult['reference_image'])
+            && $send($photoRequest, $token, path: $photoGeneratePath)['data']['job']['job_id'] === $photoJob['job_id']
+            && $send(array_replace($photoRequest, ['reference_asset_id' => $photoRole['images'][1]['id']]), $token,
+                path: $photoGeneratePath)['code'] === 0 && count($httpCalls) === $beforePhotoPosts + 1
+            && $imageBalance() === $beforePhotoBalance, '重开任务保留素材 ID，重放不可更换照片，也不储存照片地址');
+
         $scriptDraft = ['name' => '沏茶短剧', 'script_text' => '', 'role_ids' => [], 'product_id' => null];
         check($send($scriptDraft, path: $mini . 'saveScript')['code'] === 0, '剧本保存需要登录');
         $script = $send($scriptDraft, $token, path: $mini . 'saveScript')['data'];
