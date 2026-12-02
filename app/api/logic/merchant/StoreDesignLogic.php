@@ -353,23 +353,11 @@ class StoreDesignLogic extends BaseLogic
         if (!is_array($features)) {
             throw new Invalid('功能设置不正确');
         }
-        $platformConfigs = $input['platform_configs'] ?? [];
-        if (!is_array($platformConfigs)) {
-            throw new Invalid('平台配置格式不正确');
-        }
-        $out['platform_configs'] = [];
         $out['features'] = [];
         foreach (self::catalog() as $group) {
             foreach ($group['items'] as $item) {
                 $code = $item['code'];
                 $out['features'][$code] = self::value($features[$code] ?? $item['enabled'], ['bool', true], $files, $strict);
-                if ($code === 'service_wifi' || !isset($platformConfigs[$code])) {
-                    continue;
-                }
-                $schema = $item['platform'] === 'wechat'
-                    ? ['image_file_id' => ['image', 0]]
-                    : ['url' => ['url', '']];
-                $out['platform_configs'][$code] = self::fields($platformConfigs[$code], $schema, $files, $strict);
                 if (!isset($input['link'][$code])) {
                     continue;
                 }
