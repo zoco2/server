@@ -218,6 +218,7 @@ class StoreDesignLogic extends BaseLogic
                 'accent' => $config['page']['accent'],
                 'hero_url' => $files[$config['header']['background_file_id']]['url'] ?? '',
                 'visible_features' => $visible,
+                'feature_links' => (object)array_intersect_key($config['link'], array_column($visible, null, 'code')),
             ];
         } catch (Invalid $e) {
             self::setError('门店页面暂不可用');
@@ -355,7 +356,26 @@ class StoreDesignLogic extends BaseLogic
         $out['features'] = [];
         foreach (self::catalog() as $group) {
             foreach ($group['items'] as $item) {
-                $out['features'][$item['code']] = self::value($features[$item['code']] ?? $item['enabled'], ['bool', true], $files, $strict);
+                $code = $item['code'];
+                $out['features'][$code] = self::value($features[$code] ?? $item['enabled'], ['bool', true], $files, $strict);
+                if (!isset($input['link'][$code])) {
+                    continue;
+                }
+                try {
+                    $action = self::featureAction($input['link'][$code]);
+                    if ($action && $out['features'][$code] && str_starts_with($code, 'review_')
+                        && !preg_match('~^https?://~i', $action['fallbackUrl'] ?? '')) {
+                        throw new Invalid('请填写对应商家店铺的网页链接');
+                    }
+                    if ($action) {
+                        $out['link'][$code] = $action;
+                    }
+                } catch (Invalid $e) {
+                    // 读取旧装修时，只跳过无效卡片的操作，保留其他可用入口。
+                    if ($strict) {
+                        throw new Invalid($item['title'] . '：' . $e->getMessage());
+                    }
+                }
             }
         }
         $front = $input['storefront'] ?? [];
@@ -444,6 +464,77 @@ class StoreDesignLogic extends BaseLogic
             throw new Invalid('门店不存在或无权限');
         }
         return $row->toArray();
+    }
+
+    /** 兼容旧的字符串链接、扁平字段和 CardItem.actionParams。 */
+    private static function featureAction(mixed $raw): array
+    {
+        if (is_string($raw)) {
+            $key = preg_match('~^(?!https?://)[a-z][a-z0-9+.-]*://~i', trim($raw)) ? 'schemeUrl' : 'fallbackUrl';
+            $raw = [$key => $raw];
+        }
+        if (!is_array($raw) || !is_array($params = $raw['actionParams'] ?? $raw)) {
+            throw new Invalid('功能配置格式不正确');
+        }
+        $action = [];
+        $type = $raw['actionType'] ?? $params['actionType'] ?? '';
+        if ($type !== '') {
+            if (!in_array($type, ['direct_jump', 'ai_copy', 'wifi_connect', 'wechat_qr', 'wechat_link', 'copy_text', 'dial'], true)) {
+                throw new Invalid('功能操作类型不正确');
+            }
+            $action['actionType'] = $type;
+        }
+        $urls = [
+            'fallbackUrl' => $params['fallbackUrl'] ?? $params['url'] ?? $params['href'] ?? $params['path'] ?? '',
+            'schemeUrl' => $params['schemeUrl'] ?? '',
+            'qrImageUrl' => $params['qrImageUrl'] ?? '',
+        ];
+        foreach ($urls as $key => $value) {
+            $url = self::featureUrl($value, $key === 'schemeUrl');
+            if ($url !== '') {
+                $action[$key] = $url;
+            }
+        }
+        foreach (['mpAppId' => 64, 'mpPath' => 2048, 'copyText' => 8192, 'ssid' => 128, 'password' => 256] as $key => $max) {
+            if (!isset($params[$key])) {
+                continue;
+            }
+            $text = self::text($params[$key], $max);
+            if ($text !== '') {
+                $action[$key] = in_array($key, ['ssid', 'password'], true) ? $params[$key] : $text;
+            }
+        }
+        $phone = self::text($params['phone'] ?? '', 32);
+        if ($phone !== '') {
+            if (!preg_match('/^\+?\d{3,20}$/D', str_replace([' ', '(', ')', '-'], '', $phone))) {
+                throw new Invalid('代驾电话号码格式不正确');
+            }
+            $action['phone'] = $phone;
+        }
+        return $action;
+    }
+
+    private static function featureUrl(mixed $value, bool $allowScheme): string
+    {
+        $url = self::text($value, 2048);
+        if ($url === '') {
+            return '';
+        }
+        if (str_contains($url, '\\') || preg_match('/[\x00-\x20\x7f]/', $url)) {
+            throw new Invalid('功能链接格式不正确');
+        }
+        if (!$allowScheme && str_starts_with($url, '/') && !str_starts_with($url, '//')) {
+            return $url;
+        }
+        if ($allowScheme && str_starts_with(strtolower($url), 'http:')) {
+            throw new Invalid('App 网页唤起链接必须使用 HTTPS');
+        }
+        if ($allowScheme && preg_match('~^([a-z][a-z0-9+.-]*)://~i', $url, $match)
+            && !in_array(strtolower($match[1]), ['http', 'https', 'javascript', 'data', 'file', 'vbscript', 'blob'], true)) {
+            return $url;
+        }
+        $files = [];
+        return self::value($url, ['url', ''], $files, true);
     }
 
     /**

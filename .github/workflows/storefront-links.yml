@@ -1,0 +1,79 @@
+name: 门店功能链接发布
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 触发站点发布并检查顾客接口
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /app/api/logic/merchant/StoreDesignLogic.php
+            /app/api/logic/merchant/MerchantScope.php
+            /tests/storefront-card-actions.php
+      - name: 检查 PHP 和装修数据读写
+        run: |
+          php -l app/api/logic/merchant/StoreDesignLogic.php
+          php tests/storefront-card-actions.php
+      - name: 打包已测试的服务文件
+        run: |
+          path=app/api/logic/merchant/StoreDesignLogic.php
+          sha256sum "$path" > SHA256SUMS
+          tar -czf storefront-feature-links.tar.gz "$path" SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: storefront-feature-links-${{ github.sha }}
+          path: storefront-feature-links.tar.gz
+          if-no-files-found: error
+
+  deploy:
+    needs: package
+    if: inputs.deploy
+    environment: storefront-production
+    concurrency: storefront-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: 触发站点的部署任务
+        env:
+          DEPLOY_HOOK: ${{ secrets.STOREFRONT_DEPLOY_HOOK }}
+          CHECK_URL: ${{ vars.STOREFRONT_CHECK_URL }}
+        run: |
+          if [[ "$CHECK_URL" != https://* ]]; then
+            echo "::error::请为 storefront-production 配置公开门店接口地址 STOREFRONT_CHECK_URL"
+            exit 1
+          fi
+          if [[ "$DEPLOY_HOOK" != https://* ]]; then
+            echo "::error::请在 storefront-production 的 STOREFRONT_DEPLOY_HOOK 中配置本站 HTTPS 发布任务地址"
+            exit 1
+          fi
+          payload=$(jq -nc --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '{repository:$repo,sha:$sha,path:"app/api/logic/merchant/StoreDesignLogic.php"}')
+          status=$(curl --silent --proto '=https' --max-time 30 --output /dev/null --write-out '%{http_code}' --json "$payload" -- "$DEPLOY_HOOK")
+          [[ "$status" == 2* ]] || { echo "::error::站点发布任务返回 HTTP $status"; exit 1; }
+      - name: 检查线上门店是否返回功能链接
+        env:
+          CHECK_URL: ${{ vars.STOREFRONT_CHECK_URL }}
+        run: |
+          for attempt in {1..20}; do
+            if curl -fsS --proto '=https' --max-time 5 -H 'Cache-Control: no-cache' -- "$CHECK_URL" |
+              jq -e '.code == 1 and (.data.feature_links | type == "object")' > /dev/null; then
+              echo "线上门店已返回功能链接字段"
+              exit 0
+            fi
+            sleep 8
+          done
+          echo "::error::站点公开接口尚未返回功能链接，请查看部署任务日志"
+          exit 1
