@@ -37,7 +37,7 @@ class BaseModel extends Model
     private static $notCheckTables = [
         'tenant', 'recharge_order', 'refund_record', 'official_account_reply', 'config', 'hot_search',
         'operation_log', 'pc_feedback', 'model_hub_call',
-        'minidrama_role', 'minidrama_product', 'minidrama_asset', 'minidrama_job', 'minidrama_project', 'minidrama_shot',
+        'minidrama_role', 'minidrama_product', 'minidrama_asset', 'minidrama_job', 'minidrama_project', 'minidrama_shot', 'minidrama_template',
     ];
 
     /**

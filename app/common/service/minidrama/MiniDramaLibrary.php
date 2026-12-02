@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace app\common\service\minidrama;
 
 use app\common\enum\FileEnum;
+use app\common\model\ai\ModelHubCall;
 use app\common\model\file\TenantFile;
 use app\common\model\minidrama\MiniDramaAsset;
+use app\common\model\minidrama\MiniDramaJob;
 use app\common\model\minidrama\MiniDramaModel;
 use app\common\model\minidrama\MiniDramaProduct;
 use app\common\model\minidrama\MiniDramaRole;
@@ -151,16 +153,87 @@ final class MiniDramaLibrary
         return ['id' => (int)$asset['id'], 'url' => $currentUrl ?? MiniDramaRoleImages::imageUrl($asset)];
     }
 
+    /** 新视图代替旧视图封面，上传原照与其他已选封面维持用户选择。 */
+    public static function replaceThreeViewCover(MiniDramaAsset $asset): void
+    {
+        $user = (int)$asset['user_id'];
+        $roleId = (int)$asset['target_id'];
+        $coverId = (int)self::records('role', $user)->where('id', $roleId)->value('cover_asset_id');
+        if ($coverId <= 0 || $coverId >= (int)$asset['id']) {
+            return;
+        }
+        $oldCover = self::assets('role', $user, $roleId)->where('id', $coverId)->findOrEmpty();
+        if (!$oldCover->isEmpty() && self::threeViewAssets($user, $roleId, [$oldCover]) !== []) {
+            // 只更新同一张旧封面，避免覆盖同时保存的用户选择。
+            self::records('role', $user)->where(['id' => $roleId, 'cover_asset_id' => $coverId])
+                ->update(['cover_asset_id' => (int)$asset['id']]);
+        }
+    }
+
+    /** 生成任务记载三视图类型。只读取当前人物所属任务和调用单。 */
+    private static function threeViewAssets(int $user, int $roleId, array $assets): array
+    {
+        $jobIds = [];
+        foreach ($assets as $asset) {
+            if ((int)$asset['job_id'] > 0) {
+                $jobIds[] = (int)$asset['job_id'];
+            }
+        }
+        if ($jobIds === []) {
+            return [];
+        }
+        $callIds = MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])->whereIn('id', $jobIds)
+            ->column('model_hub_call_id', 'id');
+        if ($callIds === []) {
+            return [];
+        }
+        $threeViewCalls = [];
+        foreach (ModelHubCall::where(['user_id' => $user, 'capability' => 'image'])->whereIn('id', array_values($callIds))
+            ->field('id,result')->select() as $call) {
+            if (($call['result']['three_view'] ?? false) === true) {
+                $threeViewCalls[(int)$call['id']] = true;
+            }
+        }
+        $views = [];
+        foreach ($assets as $asset) {
+            $callId = $callIds[(int)$asset['job_id']] ?? 0;
+            if (isset($threeViewCalls[$callId])) {
+                $views[(int)$asset['id']] = $asset;
+            }
+        }
+        return $views;
+    }
+
     private static function describe(string $kind, int $user, MiniDramaModel $item): array
     {
+        $itemId = (int)$item['id'];
+        $assets = self::assets($kind, $user, $itemId)->order('id')->select()->all();
+        $views = $kind === 'role' ? self::threeViewAssets($user, $itemId, $assets) : [];
+        $latestView = null;
+        // 旧图仍可通过其任务取回。人物图库只展示最新一张可预览的三视图。
+        foreach (array_reverse($views) as $view) {
+            $preview = self::assetDto($view);
+            if ($preview['url'] !== '') {
+                $latestView = $preview + ['three_view' => true];
+                break;
+            }
+        }
         $images = [];
-        foreach (self::assets($kind, $user, (int)$item['id'])->order('id')->select() as $asset) {
-            $images[] = self::assetDto($asset);
+        foreach ($assets as $asset) {
+            $assetId = (int)$asset['id'];
+            if (!isset($views[$assetId])) {
+                $images[] = self::assetDto($asset);
+            } elseif ($assetId === ($latestView['id'] ?? null)) {
+                $images[] = $latestView;
+            }
+        }
+        $coverId = $item['cover_asset_id'] === null ? null : (int)$item['cover_asset_id'];
+        if ($coverId !== null && isset($views[$coverId])) {
+            $coverId = $latestView['id'] ?? null;
         }
         $result = [
-            'id' => (int)$item['id'], 'name' => $item['name'], 'description' => $item['description'],
-            'cover_asset_id' => $item['cover_asset_id'] === null ? null : (int)$item['cover_asset_id'],
-            'images' => $images,
+            'id' => $itemId, 'name' => $item['name'], 'description' => $item['description'],
+            'cover_asset_id' => $coverId, 'images' => $images,
         ];
         if ($kind === 'product') {
             foreach (['brand', 'specification', 'selling_points', 'demo_action'] as $name) {

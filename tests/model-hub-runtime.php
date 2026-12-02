@@ -1086,10 +1086,11 @@ PROMPT;
 
         $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
         $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'] = 'wh_fixture';
-        $replies[] = [503, 'req_role_trace', '', ['error' => ['code' => 'upstream_error']]];
+        $replies[] = [504, 'req_role_trace', '', ['error' => ['code' => 'upstream_error']]];
         $job = $send($roleOptions + ['request_id' => 'role-1'], $token, path: $mini . 'generateRoleImage')['data']['job'];
         $roleKey = end($httpCalls)[1]['idempotency-key'];
         check($job['status'] === 'needs_review' && $job['reserved_points'] === '3.00' && $job['three_view'] === false
+            && $job['generation_status'] === 'unknown' && $job['billing_status'] === 'needs_review' && !$job['retry_allowed']
             && end($httpCalls)[2] === ['model' => $selectedModel, 'prompt' => $saveRole['description'],
                 'n' => 1, 'response_format' => 'url', 'size' => '1.5K']
             && $imageBalance() === [$initialLibraryBalance[0] - 3, $initialLibraryBalance[1] - 3], '真实调用前预占、入库，提交丢失保留原任务');
@@ -1145,6 +1146,71 @@ PROMPT;
             && $send($threeViewRequest, $token, path: $mini . 'generateRoleImage')['data']['job']['job_id'] === $threeViewJob['job_id']
             && $send(array_replace($threeViewRequest, ['three_view' => false]), $token, path: $mini . 'generateRoleImage')['code'] === 0
             && count($httpCalls) === $beforeThreeViewPosts + 1 && $imageBalance() === $beforeThreeViewBalance, '三视图选项可恢复且幂等重放不得修改');
+
+        $draftCover = $send($saveRole + ['id' => $role['id'], 'cover_asset_id' => $threeViewDone['asset']['id']],
+            $token, path: $mini . 'save')['data'];
+        check($draftCover['cover_asset_id'] === $threeViewDone['asset']['id'], '可将当前三视图设为角色封面');
+
+        $beforeRoleFailure = $imageBalance();
+        $replies[] = $imageTaskReply('req_role_failed_billing', [], 'queued');
+        $failedView = $send($threeViewOptions + ['request_id' => 'role-failed-needs-review'],
+            $token, path: $mini . 'generateRoleImage')['data']['job'];
+        $failedViewKey = end($httpCalls)[1]['idempotency-key'];
+        $failedViewTask = 'imgt_role_failed_billing';
+        $imageTasks[$failedViewTask] = $imageTaskReply('req_role_failed_billing', [], 'failed')[3] + [
+            'error' => ['code' => 'provider_fails', 'message' =>
+                'Provider rejected reference https://files.example.test/role.png?sig=fixture-secret Bearer demo-credential'],
+        ];
+        $charges['req_role_failed_billing'] = $bill('req_role_failed_billing', 'req_role_failed_billing', 'needs_review', 0);
+        $failedViewEvent = ['event_id' => 'evt_role_failed_bill', 'type' => 'image.failed', 'status' => 'failed',
+            'request_key' => $failedViewKey, 'image_task_id' => $failedViewTask];
+        check($callback($failedViewEvent) === 503, '失败回调保存结果并等待真实账单');
+        $failedViewQuery = $statusQuery + ['job_id' => $failedView['job_id']];
+        $readFailedView = static fn(): array => $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $failedViewQuery)['data']['job'];
+        $failedPending = $readFailedView();
+        check($failedPending['status'] === 'needs_review' && $failedPending['generation_status'] === 'failed'
+            && $failedPending['billing_status'] === 'needs_review' && $failedPending['retry_allowed']
+            && str_contains($failedPending['error_message'], 'Provider rejected reference')
+            && !str_contains($failedPending['error_message'], 'fixture-secret') && !str_contains($failedPending['error_message'], 'demo-credential')
+            && !isset($failedPending['asset']), '生成失败与账单待核对独立显示，返回去除凭证的供应商错误');
+
+        unset($GLOBALS['modelHubEnv']['model_hub.notify_secret'], $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id']);
+        check(!$readFailedView()['retry_allowed']
+            && $send($threeViewOptions + ['request_id' => 'role-retry-no-webhook'], $token,
+                path: $mini . 'generateRoleImage')['code'] === 0, '无回调时保留未结账单的生成限制');
+        $GLOBALS['modelHubEnv']['model_hub.notify_secret'] = 'test-webhook-only-secret';
+        $GLOBALS['modelHubEnv']['model_hub.notify_webhook_id'] = 'wh_fixture';
+
+        $replies[] = $imageTaskReply('req_role_view_new', [], 'queued');
+        $newView = $send($threeViewOptions + ['request_id' => 'role-three-view-new'],
+            $token, path: $mini . 'generateRoleImage')['data']['job'];
+        check($newView['generation_status'] === 'queued' && $newView['billing_status'] === 'reserved'
+            && !$newView['retry_allowed'] && !$readFailedView()['retry_allowed'], '已确认失败可另行确认生成，有新任务时不能重复提交');
+        $newViewKey = end($httpCalls)[1]['idempotency-key'];
+        $imageTasks['imgt_role_view_new'] = $imageTaskReply('req_role_view_new', [['id' => 'img_new_role_views', 'url' => $imageURL]])[3];
+        $charges['req_role_view_new'] = $bill('req_role_view_new', 'req_role_view_new', 'settled', 0);
+        check($callback(['event_id' => 'evt_new_role_view', 'type' => 'image.completed', 'status' => 'completed',
+            'request_key' => $newViewKey, 'image_task_id' => 'imgt_role_view_new']) === 204,
+            '成功回调登记最新三视图');
+        $newViewDone = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $statusQuery)['data']['job'];
+        $latestLibrary = $send([], $token, 'GET', path: $mini . 'library', query: ['kind' => 'role'])['data']['items'][0];
+        $latestViews = array_values(array_filter($latestLibrary['images'], static fn(array $asset): bool => ($asset['three_view'] ?? false) === true));
+        $oldViewQuery = $statusQuery + ['job_id' => $threeViewDone['job_id']];
+        $oldView = $send([], $token, 'GET', path: $mini . 'roleImageStatus', query: $oldViewQuery)['data']['job'];
+        check($newViewDone['generation_status'] === 'completed' && $newViewDone['billing_status'] === 'settled'
+            && $newViewDone['asset']['three_view'] === true && $latestViews === [$newViewDone['asset']]
+            && count($latestLibrary['images']) === 3
+            && $latestLibrary['cover_asset_id'] === $newViewDone['asset']['id']
+            && (int)$db->name('minidrama_role')->where('id', $role['id'])->value('cover_asset_id') === $newViewDone['asset']['id']
+            && $oldView['asset'] === $threeViewDone['asset'], '图库保留原照、普通生成图和最新三视图，旧封面随视图替换且旧任务仍可回看');
+
+        $charges['req_role_failed_billing'] = $bill('req_role_failed_billing', 'req_role_failed_billing', 'released', 0);
+        check($callback($failedViewEvent) === 204 && $callback($failedViewEvent) === 204, '账单释放时失败回调可重放');
+        $releasedView = $readFailedView();
+        check($releasedView['status'] === 'failed' && $releasedView['generation_status'] === 'failed'
+            && $releasedView['billing_status'] === 'released' && $releasedView['retry_allowed']
+            && $releasedView['charged_points'] === '0.00' && $imageBalance() === $beforeRoleFailure,
+            '失败账单自动全额退款一次，独立保留生成失败状态');
 
         $db->name('tenant_file')->insert(array_replace($file, ['id' => 105, 'uri' => 'https://127.0.0.1/photo.png']));
         $photoRole = $send(['kind' => 'role', 'name' => '仅上传照片的人物', 'file_ids' => [101, 102, 105]],
@@ -1241,6 +1307,36 @@ PROMPT;
                 === $legacy + ['role_ids' => [$role['id']], 'product_id' => $product['id']],
             '编辑设计稿项目时保留原模板及其他表单值');
         check($send([], $token, 'GET', path: $mini . 'scripts')['data']['items'][0]['id'] === $script['id'], '重新打开后加载已保存剧本');
+
+        $template = $send([
+            'name' => '茶铺模板', 'description' => '商品展示', 'category' => '古装',
+            'script_template' => "店主举起商品。\n切到商品特写。",
+        ], $token, path: $mini . 'saveTemplate')['data'];
+        $templateId = $template['id'];
+        $db->name('minidrama_template')->where('id', $templateId)->update([
+            'form_schema_json' => '{"category":"古装","fields":[{"key":"product"}]}',
+            'shots_json' => '[{"name":"商品特写"}]',
+            'canvas_layout_json' => '{"zoom":1}',
+        ]);
+        $editedTemplate = $send(array_replace($template, ['category' => '古装带货']), $token, path: $mini . 'saveTemplate')['data'];
+        $listedTemplates = $send([], $token, 'GET', path: $mini . 'templates')['data']['items'];
+        $storedTemplate = $db->name('minidrama_template')->where('id', $templateId)->find();
+        check($listedTemplates === [$editedTemplate] && $editedTemplate['category'] === '古装带货'
+            && json_decode($storedTemplate['form_schema_json'], true)['fields'] === [['key' => 'product']]
+            && $storedTemplate['shots_json'] === '[{"name":"商品特写"}]' && $storedTemplate['canvas_layout_json'] === '{"zoom":1}',
+            '模板列表和分类沿用既有表，编辑保留表单、分镜及画布定义');
+        check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'templates')['data']['items'] === []
+            && $send($editedTemplate, $sameTenantOtherToken, path: $mini . 'saveTemplate')['code'] === 0
+            && $send($editedTemplate, $token, tenantId: 1, path: $mini . 'saveTemplate')['code'] === 0,
+            '模板列表和编辑按租户、用户隔离');
+        $fromTemplate = ['template_id' => $templateId, 'name' => '从模板创建', 'script_text' => $editedTemplate['script_template']];
+        $applied = $send($fromTemplate, $token, path: $mini . 'saveScript')['data'];
+        $createdFromTemplate = $db->name('minidrama_project')->where('id', $applied['id'])->find();
+        check($createdFromTemplate['template_id'] === $templateId
+            && json_decode($createdFromTemplate['form_schema_json'], true)['fields'] === [['key' => 'product']]
+            && $applied['script_text'] === $editedTemplate['script_template']
+            && $send($fromTemplate, $sameTenantOtherToken, path: $mini . 'saveScript')['code'] === 0,
+            '使用模板创建独立项目，并保留模板表单定义');
 
         $projectQuery = ['project_id' => $script['id']];
         $loadShots = static fn(): array => $send([], $token, 'GET', path: $mini . 'shots', query: $projectQuery)['data'];
@@ -1357,6 +1453,28 @@ PROMPT;
             && $completedRecord['charged_points'] === '2.00' && $completedRecord['shot_name'] === $firstShot['name']
             && !$completedRecord['shot_deleted'] && $completedRecord['create_time'] > 0,
             '项目历史显示已有视频、分镜名称和实际扣费');
+        $generationPath = $mini . 'generationRecords';
+        $combined = $send([], $token, 'GET', path: $generationPath)['data'];
+        $byJob = array_column($combined['items'], null, 'job_id');
+        check($byJob[$photoDone['job_id']]['kind'] === 'role_image'
+            && $byJob[$photoDone['job_id']]['three_view'] === true
+            && $byJob[$shotDone['job_id']]['kind'] === 'shot_video'
+            && $byJob[$shotDone['job_id']]['generation_status'] === 'completed'
+            && $byJob[$shotDone['job_id']]['billing_status'] === 'settled'
+            && $byJob[$shotDone['job_id']]['has_media'] === true,
+            '独立记录列表集中显示人物图片和分镜视频，生成与结算状态独立');
+        $projectRecords = $send([], $token, 'GET', path: $generationPath, query: $projectQuery)['data']['items'];
+        $pastRecords = $send([], $token, 'GET', path: $generationPath,
+            query: ['kind' => 'role_image', 'before_id' => $photoDone['job_id']])['data']['items'];
+        check(array_column($projectRecords, 'job_id') === [$shotDone['job_id']]
+            && in_array($doneRole['job_id'], array_column($pastRecords, 'job_id'), true)
+            && !in_array($photoDone['job_id'], array_column($pastRecords, 'job_id'), true)
+            && $send([], $sameTenantOtherToken, 'GET', path: $generationPath, query: $projectQuery)['code'] === 0,
+            '独立列表支持项目及类型筛选、任务游标，拒绝读取其他用户的项目');
+        $imageQuery = ['job_id' => $photoDone['job_id']];
+        check($send([], $token, 'GET', path: $mini . 'generationImage', query: $imageQuery)['data']['url'] === $imageURL
+            && $send([], $sameTenantOtherToken, 'GET', path: $mini . 'generationImage', query: $imageQuery)['code'] === 0,
+            '历史图片按任务读取且只对所属用户可见');
         check($send([], $sameTenantOtherToken, 'GET', path: $historyPath, query: $projectQuery)['code'] === 0
             && $send([], $token, 'GET', 1, $historyPath, $projectQuery)['code'] === 0,
             '生成记录按租户和项目所有者隔离');

@@ -56,7 +56,7 @@ final class MiniDramaRoleImages
         $quote = self::findQuote($client, $provider, $model, $size, $referenceUrl !== null);
         // 先完成同一笔事务里的本地任务和预占，回调到达时一定能找到业务任务。
         [$job, $call, $fresh] = Db::transaction(static function () use (
-            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $referenceAssetId, $quote
+            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $referenceAssetId, $quote, $webhookId
         ): array {
             MiniDramaLibrary::role($user, $roleId, true);
             $prior = MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId, 'request_key' => $callKey])->findOrEmpty();
@@ -64,9 +64,8 @@ final class MiniDramaRoleImages
                 $call = self::replayCall($prior, $roleId, $provider, $model, $size, $threeView, $referenceAssetId);
                 return [$prior, $call, false];
             }
-            if (MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])
-                ->whereIn('status', ['queued', 'in_progress', 'needs_review'])->find()) {
-                throw new InvalidArgumentException('请先等待此人物的生成任务结束');
+            if (self::hasBlockingJob($user, $roleId, $webhookId !== '')) {
+                throw new InvalidArgumentException('请先等待此人物的生成任务结束或结算完成');
             }
             // 只保存素材 ID。临时签名地址仅在提交网关时使用。
             $reference = $referenceAssetId === null ? [] : ['reference_asset_id' => $referenceAssetId];
@@ -94,6 +93,29 @@ final class MiniDramaRoleImages
         return self::finish($job, self::applyReceipt($call, $receipt, $client));
     }
 
+    /** 失败结果已确认且仍有回调可结算旧账单时，下一次确认可以单独提交。 */
+    private static function hasBlockingJob(int $user, int $roleId, bool $hasWebhook): bool
+    {
+        foreach (MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])
+            ->whereIn('status', ['queued', 'in_progress', 'needs_review'])->select() as $pending) {
+            if (!$hasWebhook || $pending['status'] !== 'needs_review'
+                || (self::call($pending)['result']['image_status'] ?? '') !== 'failed') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function retryAllowed(MiniDramaJob $job): bool
+    {
+        try {
+            [$webhookId] = ModelHubMediaWebhook::config();
+        } catch (InvalidArgumentException) {
+            return false;
+        }
+        return !self::hasBlockingJob((int)$job['user_id'], (int)$job['role_id'], $webhookId !== '');
+    }
+
     public static function status(int $user, int $roleId, ?int $jobId): ?array
     {
         MiniDramaLibrary::role($user, $roleId);
@@ -105,7 +127,26 @@ final class MiniDramaRoleImages
             }
             return null;
         }
-        return self::refresh($job);
+        $call = self::call($job);
+        $dto = self::refresh($job, $call);
+        $stored = (array)$call['result'];
+        $taskId = $stored['gateway_image_task_id'] ?? '';
+        if ($dto['generation_status'] !== 'failed' || isset($dto['error_message'])
+            || !ModelHubImageClient::isTaskId($taskId)) {
+            return $dto;
+        }
+        // 旧调用单可能只记录了错误码。查询时从原任务补齐经客户端脱敏的错误说明。
+        try {
+            $receipt = ModelHubImageClient::configured()->status($taskId);
+            if (($receipt['image_status'] ?? '') === 'failed'
+                && ($receipt['model_hub_request_id'] ?? '') === ($stored['model_hub_request_id'] ?? null)
+                && !empty($receipt['error_message'])) {
+                $dto['error_message'] = $receipt['error_message'];
+            }
+        } catch (InvalidArgumentException | RequestException) {
+            // 查询错误详情失败时仍返回已确认的生成与结算状态。
+        }
+        return $dto;
     }
 
     /** 已验签后仍向网关核实终态，再结算并登记生成图片。 */
@@ -147,9 +188,8 @@ final class MiniDramaRoleImages
         $call ??= self::call($job);
         if (self::callFinal($call)) {
             $dto = self::finish($job, $call);
-            if ($dto['status'] === 'completed') {
-                $asset = self::generatedAsset($job)->findOrFail();
-                $dto['asset'] = MiniDramaLibrary::assetDto($asset);
+            if (isset($dto['asset'])) {
+                $dto['asset']['url'] = self::imageUrl(self::generatedAsset($job)->findOrFail());
             }
             return $dto;
         }
@@ -225,24 +265,41 @@ final class MiniDramaRoleImages
                     $asset = MiniDramaAsset::create(['user_id' => (int)$current['user_id'], 'target_kind' => 'role',
                         'target_id' => (int)$current['role_id'], 'job_id' => (int)$current['id'],
                         'gateway_resource_id' => preg_match('/\Aimg_[a-zA-Z0-9_-]{1,76}\z/', $resource) ? $resource : null]);
+                    if (($result['three_view'] ?? false) === true) {
+                        MiniDramaLibrary::replaceThreeViewCover($asset);
+                    }
                 }
             }
             $current->save($data);
             return [$current, $bill, $asset, $image['url'] ?? ''];
         });
 
+        $receipt = (array)$bill['result'];
+        $threeView = ($receipt['three_view'] ?? false) === true;
+        $generationStatus = $receipt['image_status'] ?? 'queued';
         $result = [
             'job_id' => (int)$current['id'], 'role_id' => (int)$current['role_id'], 'status' => $current['status'],
+            'generation_status' => in_array($generationStatus, ['queued', 'in_progress', 'completed', 'failed'], true)
+                ? $generationStatus : 'unknown',
+            'retry_allowed' => $generationStatus === 'failed' && self::retryAllowed($current),
+            'billing_status' => match ($bill['status']) {
+                'settled' => ($receipt['billing_charge']['status'] ?? '') === 'released' ? 'released' : 'settled',
+                'refunded' => 'released',
+                'needs_review' => 'needs_review',
+                default => 'reserved',
+            },
             'provider' => $current['provider'], 'model' => $current['model'], 'size' => $current['size'],
-            'three_view' => ($bill['result']['three_view'] ?? false) === true,
-            'reserved_points' => self::points((float)$bill['reserved_points']),
+            'three_view' => $threeView, 'reserved_points' => self::points((float)$bill['reserved_points']),
             'charged_points' => self::points((float)$bill['charged_points']), 'reason' => $current['reason'],
         ];
+        if ($generationStatus === 'failed' && !empty($receipt['error_message'])) {
+            $result['error_message'] = $receipt['error_message'];
+        }
         if (isset($bill['result']['reference_asset_id'])) {
             $result['reference_asset_id'] = (int)$bill['result']['reference_asset_id'];
         }
         if ($asset !== null) {
-            $result['asset'] = MiniDramaLibrary::assetDto($asset, $imageUrl);
+            $result['asset'] = MiniDramaLibrary::assetDto($asset, $imageUrl) + ($threeView ? ['three_view' => true] : []);
         }
         return $result;
     }
@@ -277,8 +334,8 @@ final class MiniDramaRoleImages
             }
             return $url;
         }
-        // 归属来自本地的任务和素材，网关暂不可达时仍可使用上次的有效预览。
-        return $cachedUrl;
+        // 网关暂不可达时保留尚有效的预览。已过期的签名不能占住图库的三视图位置。
+        return (self::previewExpiresAt($cachedUrl) ?? PHP_INT_MAX) > time() ? $cachedUrl : '';
     }
 
     private static function previewIsFresh(string $url, int $updatedAt): bool
@@ -286,12 +343,23 @@ final class MiniDramaRoleImages
         if ($url === '') {
             return false;
         }
+        $expiresAt = self::previewExpiresAt($url);
+        return $expiresAt === null ? $updatedAt >= time() - 300 : $expiresAt > time() + 30;
+    }
+
+    private static function previewExpiresAt(string $url): ?int
+    {
         parse_str((string)parse_url($url, PHP_URL_QUERY), $params);
-        if (isset($params['x-oss-date'], $params['x-oss-expires']) && is_string($params['x-oss-date'])) {
-            $signedAt = DateTimeImmutable::createFromFormat('!Ymd\THis\Z', $params['x-oss-date'], new DateTimeZone('UTC'));
-            return $signedAt !== false && $signedAt->getTimestamp() + (int)$params['x-oss-expires'] > time() + 30;
+        if (!isset($params['x-oss-date'], $params['x-oss-expires'])) {
+            return null;
         }
-        return $updatedAt >= time() - 300;
+        $date = $params['x-oss-date'];
+        $ttl = $params['x-oss-expires'];
+        if (!is_string($date) || !is_string($ttl) || !ctype_digit($ttl)) {
+            return 0;
+        }
+        $signedAt = DateTimeImmutable::createFromFormat('!Ymd\THis\Z', $date, new DateTimeZone('UTC'));
+        return $signedAt === false ? 0 : $signedAt->getTimestamp() + (int)$ttl;
     }
 
     private static function generatedAsset(MiniDramaJob $job): \think\db\Query

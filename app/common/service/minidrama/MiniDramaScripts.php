@@ -33,6 +33,7 @@ final class MiniDramaScripts
     public static function save(int $user, array $input): array
     {
         $id = MiniDramaLibrary::id($input['id'] ?? null);
+        $templateId = $id === null ? MiniDramaLibrary::id($input['template_id'] ?? null) : null;
         $name = $input['name'] ?? '';
         if (!is_string($name) || trim($name) === '' || mb_strlen($name, 'UTF-8') > 120) {
             throw new InvalidArgumentException('请填写 120 字以内的剧本名称');
@@ -50,13 +51,18 @@ final class MiniDramaScripts
             MiniDramaLibrary::id($value) ?? throw new InvalidArgumentException('人物 ID 无效'), $roleIds)));
         $productId = MiniDramaLibrary::id($input['product_id'] ?? null);
 
-        $project = Db::transaction(static function () use ($user, $id, $name, $script, $roleIds, $productId): MiniDramaProject {
+        $project = Db::transaction(static function () use ($user, $id, $templateId, $name, $script, $roleIds, $productId): MiniDramaProject {
             if ($id === null) {
                 self::owned($user);
                 $project = new MiniDramaProject();
                 $project->user_id = $user;
-                // 新剧本直接保存为项目草稿，可以后续再接入表单和镜头。
+                // 套用模板时保存定义副本，剧本仍使用编辑器提交的正文和资料关联。
                 $project->form_schema_json = ['fields' => []];
+                if ($templateId !== null) {
+                    $template = MiniDramaTemplates::available($user, $templateId);
+                    $project->template_id = $templateId;
+                    $project->form_schema_json = $template->formSchema();
+                }
             } else {
                 $project = self::project($user, $id, true);
             }

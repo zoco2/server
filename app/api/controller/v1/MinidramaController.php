@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace app\api\controller\v1;
 
 use app\api\controller\BaseApiController;
+use app\common\service\minidrama\MiniDramaGenerationRecords;
 use app\common\service\minidrama\MiniDramaLibrary;
 use app\common\service\minidrama\MiniDramaRoleImages;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
+use app\common\service\minidrama\MiniDramaTemplates;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubVideoClient;
 use InvalidArgumentException;
@@ -43,6 +45,41 @@ final class MinidramaController extends BaseApiController
     public function saveScript(): Json
     {
         return $this->run(true, fn(int $user): array => MiniDramaScripts::save($user, $this->request->post()));
+    }
+
+    public function templates(): Json
+    {
+        return $this->run(false, static fn(int $user): array => ['items' => MiniDramaTemplates::list($user)]);
+    }
+
+    public function saveTemplate(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaTemplates::save($user, $this->request->post(false)));
+    }
+
+    public function generationRecords(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $kind = $this->request->get('kind', '');
+            if (!is_string($kind)) {
+                throw new InvalidArgumentException('任务类型无效');
+            }
+            return MiniDramaGenerationRecords::list(
+                $user,
+                $kind === '' ? null : $kind,
+                MiniDramaLibrary::id($this->request->get('project_id')),
+                MiniDramaLibrary::id($this->request->get('before_id'))
+            );
+        });
+    }
+
+    public function generationImage(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $jobId = MiniDramaLibrary::id($this->request->get('job_id'))
+                ?? throw new InvalidArgumentException('请选择生图任务');
+            return MiniDramaGenerationRecords::image($user, $jobId);
+        });
     }
 
     public function shots(): Json
