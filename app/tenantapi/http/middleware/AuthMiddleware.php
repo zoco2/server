@@ -56,11 +56,6 @@ class AuthMiddleware
 
         // 当前访问路径
         $accessUri = strtolower($request->controller() . '/' . $request->action());
-        $inviteCodeUri = str_replace('_', '', $accessUri);
-        $inviteCodeAction = str_starts_with($inviteCodeUri, 'merchant.invitecode/');
-        if ($inviteCodeAction) {
-            $accessUri = $inviteCodeUri;
-        }
         $requiresUserEditPermission = in_array($accessUri, ['user.user/add', 'merchant.brand/add', 'merchant.brand/delete'], true);
         if ($requiresUserEditPermission) {
             $accessUri = 'user.user/edit';
@@ -73,7 +68,7 @@ class AuthMiddleware
         $allUri = $this->formatUrl($adminAuthCache->getAllUri());
 
         // 判断该当前访问的uri是否存在，不存在无需验证
-        if (!$inviteCodeAction && !$requiresUserEditPermission && !$marketPricingAction && !str_starts_with($accessUri, 'distribution.poster/') && !in_array($accessUri, $allUri)) {
+        if (!$requiresUserEditPermission && !$marketPricingAction && !str_starts_with($accessUri, 'distribution.poster/') && !in_array($accessUri, $allUri)) {
             return $next($request);
         }
 
