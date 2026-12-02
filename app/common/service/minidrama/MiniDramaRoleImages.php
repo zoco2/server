@@ -20,14 +20,17 @@ use WpOrg\Requests\Exception as RequestException;
 
 final class MiniDramaRoleImages
 {
-    public static function quote(int $user, int $roleId, string $provider, string $model, string $size): array
+    public static function quote(int $user, int $roleId, string $provider, string $model, string $size, bool $threeView = false): array
     {
-        self::prompt($user, $roleId);
+        self::prompt($user, $roleId, $threeView);
         $quote = self::findQuote(ModelHubImageClient::configured(), $provider, $model, $size);
-        return ['reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true))];
+        return [
+            'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
+            'three_view' => $threeView,
+        ];
     }
 
-    public static function submit(int $user, int $roleId, string $requestId, string $provider, string $model, string $size): array
+    public static function submit(int $user, int $roleId, string $requestId, string $provider, string $model, string $size, bool $threeView = false): array
     {
         if (!preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
             throw new InvalidArgumentException('请求号格式无效');
@@ -37,23 +40,23 @@ final class MiniDramaRoleImages
         $callKey = hash('sha256', (int)request()->tenantId . ':' . $user . ':' . $key);
         $job = MiniDramaJob::where(['user_id' => $user, 'request_key' => $callKey])->findOrEmpty();
         if (!$job->isEmpty()) {
-            self::checkReplay($job, $roleId, $provider, $model, $size);
-            return self::refresh($job);
+            $call = self::replayCall($job, $roleId, $provider, $model, $size, $threeView);
+            return self::refresh($job, $call);
         }
 
-        $prompt = self::prompt($user, $roleId);
+        $prompt = self::prompt($user, $roleId, $threeView);
         [$webhookId] = ModelHubMediaWebhook::config();
         $client = ModelHubImageClient::configured();
         $quote = self::findQuote($client, $provider, $model, $size);
         // 先完成同一笔事务里的本地任务和预占，回调到达时一定能找到业务任务。
         [$job, $call, $fresh] = Db::transaction(static function () use (
-            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $quote
+            $user, $key, $callKey, $roleId, $prompt, $provider, $model, $size, $threeView, $quote
         ): array {
             MiniDramaLibrary::role($user, $roleId, true);
             $prior = MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId, 'request_key' => $callKey])->findOrEmpty();
             if (!$prior->isEmpty()) {
-                self::checkReplay($prior, $roleId, $provider, $model, $size);
-                return [$prior, self::call($prior), false];
+                $call = self::replayCall($prior, $roleId, $provider, $model, $size, $threeView);
+                return [$prior, $call, false];
             }
             if (MiniDramaJob::where(['user_id' => $user, 'role_id' => $roleId])
                 ->whereIn('status', ['queued', 'in_progress', 'needs_review'])->find()) {
@@ -61,8 +64,10 @@ final class MiniDramaRoleImages
             }
             [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, $key, [
                 'capability' => 'image', 'model' => $model, 'estimated_units' => 1,
-                'parameters' => ['role_id' => $roleId, 'prompt' => $prompt, 'provider' => $provider, 'size' => $size],
-            ], ['minidrama_role_image' => true, 'image_status' => 'queued'], static fn() => $quote);
+                'parameters' => [
+                    'role_id' => $roleId, 'prompt' => $prompt, 'provider' => $provider, 'size' => $size, 'three_view' => $threeView,
+                ],
+            ], ['minidrama_role_image' => true, 'image_status' => 'queued', 'three_view' => $threeView], static fn() => $quote);
             $job = $fresh ? MiniDramaJob::create([
                 'user_id' => $user, 'role_id' => $roleId, 'request_key' => $call['call_key'],
                 'model_hub_call_id' => (int)$call['id'], 'provider' => $provider, 'model' => $model, 'size' => $size,
@@ -70,7 +75,7 @@ final class MiniDramaRoleImages
             return [$job, $call, $fresh];
         });
         if (!$fresh) {
-            return self::refresh($job);
+            return self::refresh($job, $call);
         }
 
         try {
@@ -129,9 +134,9 @@ final class MiniDramaRoleImages
         return self::callFinal($call) ? 204 : 503;
     }
 
-    private static function refresh(MiniDramaJob $job): array
+    private static function refresh(MiniDramaJob $job, ?ModelHubCall $call = null): array
     {
-        $call = self::call($job);
+        $call ??= self::call($job);
         if (self::callFinal($call)) {
             $dto = self::finish($job, $call);
             if ($dto['status'] === 'completed') {
@@ -221,6 +226,7 @@ final class MiniDramaRoleImages
         $result = [
             'job_id' => (int)$current['id'], 'role_id' => (int)$current['role_id'], 'status' => $current['status'],
             'provider' => $current['provider'], 'model' => $current['model'], 'size' => $current['size'],
+            'three_view' => ($bill['result']['three_view'] ?? false) === true,
             'reserved_points' => self::points((float)$bill['reserved_points']),
             'charged_points' => self::points((float)$bill['charged_points']), 'reason' => $current['reason'],
         ];
@@ -293,12 +299,17 @@ final class MiniDramaRoleImages
         return in_array($call['status'], ['settled', 'refunded'], true);
     }
 
-    private static function prompt(int $user, int $roleId): string
+    private static function prompt(int $user, int $roleId, bool $threeView): string
     {
         $role = MiniDramaLibrary::role($user, $roleId);
         $prompt = trim((string)$role['description']);
         if ($prompt === '') {
             throw new InvalidArgumentException('请先填写人物描述');
+        }
+        if ($threeView) {
+            // 沿用角色库展示图布局，五个视角排在同一张图内。
+            $prompt .= "\n生成一张角色展示图。左侧上下排列人物侧脸和正脸特写，右侧从左至右排列同一人物的正面、侧面、背面全身图。"
+                . '三个全身视图等大，自然站立，面容、发型、服装与配饰保持一致。白色背景，画面不加文字。';
         }
         return $prompt;
     }
@@ -309,11 +320,15 @@ final class MiniDramaRoleImages
         return $client->quote($provider, ['capability' => 'image', 'model' => $model, 'size' => $size, 'n' => 1]);
     }
 
-    private static function checkReplay(MiniDramaJob $job, int $roleId, string $provider, string $model, string $size): void
+    private static function replayCall(MiniDramaJob $job, int $roleId, string $provider, string $model, string $size, bool $threeView): ModelHubCall
     {
-        if ((int)$job['role_id'] !== $roleId || $job['provider'] !== $provider || $job['model'] !== $model || $job['size'] !== $size) {
+        $call = self::call($job);
+        $wasThreeView = ($call['result']['three_view'] ?? false) === true;
+        if ((int)$job['role_id'] !== $roleId || $job['provider'] !== $provider || $job['model'] !== $model
+            || $job['size'] !== $size || $wasThreeView !== $threeView) {
             throw new InvalidArgumentException('该请求号已用于其他人物生成参数');
         }
+        return $call;
     }
 
     private static function points(float $points): string

@@ -159,7 +159,12 @@ final class MinidramaController extends BaseApiController
         if (!ModelHubImageClient::isRoute($provider, $model) || !ModelHubImageClient::isSize($size)) {
             throw new InvalidArgumentException('请选择生成模型和分辨率');
         }
-        return [$provider, $model, $size];
+        // 保留 JSON 原始布尔类型，默认 trim 会把它转换为字符串。
+        $raw = $this->request->post(false) + ['three_view' => false];
+        if (!is_bool($raw['three_view'])) {
+            throw new InvalidArgumentException('three_view 必须是布尔值');
+        }
+        return [$provider, $model, $size, $raw['three_view']];
     }
 
     private function run(bool $post, callable $action): Json
