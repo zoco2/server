@@ -15034,41 +15034,71 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_asset` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '素材 ID',
   `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
   `user_id` int unsigned NOT NULL COMMENT '素材所有者用户 ID',
-  `target_kind` varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '素材所属资料类型，role 或 product',
-  `target_id` bigint unsigned NOT NULL COMMENT '所属人物或商品 ID',
+  `target_kind` varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '素材所属类型，role、product、template、project 或 shot',
+  `target_id` bigint unsigned NOT NULL COMMENT '素材所属对象 ID',
   `file_id` int unsigned DEFAULT NULL COMMENT '上传图片的租户文件 ID',
   `job_id` bigint unsigned DEFAULT NULL COMMENT '生成该素材的任务 ID',
   `gateway_resource_id` varchar(80) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '已归档的网关资源 ID',
   `create_time` int unsigned NOT NULL DEFAULT 0 COMMENT '创建时间',
   `update_time` int unsigned NOT NULL DEFAULT 0 COMMENT '更新时间',
   `delete_time` int unsigned DEFAULT NULL COMMENT '删除时间，空表示可用',
+  `media_kind` varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'image' COMMENT '媒体类型，image、video 或 audio',
+  `output_no` smallint unsigned NOT NULL DEFAULT 1 COMMENT '来源任务中的产物序号，从 1 开始',
   PRIMARY KEY (`id`),
   KEY `idx_minidrama_asset_target` (`tenant_id`,`user_id`,`target_kind`,`target_id`,`delete_time`,`id`),
   UNIQUE KEY `uk_minidrama_asset_file` (`tenant_id`,`user_id`,`target_kind`,`target_id`,`file_id`),
-  UNIQUE KEY `uk_minidrama_asset_job` (`job_id`),
-  CHECK ((`file_id` IS NOT NULL) <> (`job_id` IS NOT NULL))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货资料图片';
+  UNIQUE KEY `uk_minidrama_asset_job_output` (`job_id`,`output_no`),
+  CONSTRAINT `la_minidrama_asset_source` CHECK (`file_id` IS NOT NULL OR `gateway_resource_id` IS NOT NULL OR `job_id` IS NOT NULL)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货素材';
 
 CREATE TABLE IF NOT EXISTS `la_minidrama_job` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '本地任务 ID',
   `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
   `user_id` int unsigned NOT NULL COMMENT '提交任务的用户 ID',
-  `role_id` bigint unsigned NOT NULL COMMENT '本次生成图片的人物 ID',
+  `role_id` bigint unsigned DEFAULT NULL COMMENT '本次生成图片的人物 ID',
   `request_key` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '按租户、用户和请求号生成的幂等键',
-  `model_hub_call_id` bigint unsigned NOT NULL COMMENT 'Model Hub 调用及计费记录 ID',
-  `provider` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '提交时的供应商',
-  `model` varchar(160) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '提交时的模型',
-  `size` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '提交时的尺寸',
+  `model_hub_call_id` bigint unsigned DEFAULT NULL COMMENT 'Model Hub 调用及计费记录 ID，本地任务为空',
+  `provider` varchar(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '提交时的供应商',
+  `model` varchar(160) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '提交时的模型',
+  `size` varchar(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '提交时的尺寸',
   `gateway_task_id` varchar(80) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '网关异步任务 ID',
   `status` varchar(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'queued' COMMENT '任务状态',
   `reason` varchar(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '' COMMENT '便于定位的失败或待核对原因',
   `create_time` int unsigned NOT NULL DEFAULT 0 COMMENT '创建时间',
   `update_time` int unsigned NOT NULL DEFAULT 0 COMMENT '更新时间',
+  `action` varchar(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'role_image' COMMENT '任务类型，如 role_image、shot_video 或 compose',
+  `project_id` bigint unsigned DEFAULT NULL COMMENT '所属项目 ID，独立人物和商品任务可为空',
+  `shot_id` bigint unsigned DEFAULT NULL COMMENT '所属镜头 ID，项目级任务为空',
+  `product_id` bigint unsigned DEFAULT NULL COMMENT '所属商品 ID',
+  `input_json` JSON NULL COMMENT '提交时冻结的提示词、素材及生成参数',
+  `batch_id` varchar(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '同一批提交的任务编号',
+  `next_run_at` int unsigned NOT NULL DEFAULT 0 COMMENT '下次查询或处理时间，Unix 秒',
+  `lease_until` int unsigned NOT NULL DEFAULT 0 COMMENT '任务认领到期时间，Unix 秒',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_minidrama_job_request` (`request_key`),
   UNIQUE KEY `uk_minidrama_job_call` (`model_hub_call_id`),
-  KEY `idx_minidrama_job_role` (`tenant_id`,`user_id`,`role_id`,`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货人物生图任务';
+  KEY `idx_minidrama_job_role` (`tenant_id`,`user_id`,`role_id`,`id`),
+  KEY `idx_minidrama_job_project` (`tenant_id`,`user_id`,`project_id`,`id`),
+  KEY `idx_minidrama_job_shot` (`tenant_id`,`user_id`,`shot_id`,`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货生成和合成任务';
+
+CREATE TABLE IF NOT EXISTS `la_minidrama_template` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '模板 ID',
+  `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
+  `user_id` int unsigned NOT NULL COMMENT '模板所有者用户 ID',
+  `name` varchar(120) NOT NULL COMMENT '模板名称',
+  `description` varchar(500) NOT NULL DEFAULT '' COMMENT '模板用途说明',
+  `script_template` mediumtext NULL COMMENT '可引用表单字段的剧本正文',
+  `form_schema_json` JSON NOT NULL COMMENT '可替换字段及其类型、校验和默认值',
+  `shots_json` JSON NOT NULL COMMENT '预设分镜的稳定 key、顺序、提示词、素材绑定和默认模型设置',
+  `canvas_layout_json` JSON NULL COMMENT '模板画布的默认节点坐标和视口',
+  `enabled` tinyint unsigned NOT NULL DEFAULT 1 COMMENT '模板启用状态，1 启用，0 停用',
+  `create_time` int unsigned NOT NULL COMMENT '创建时间，Unix 秒',
+  `update_time` int unsigned NOT NULL COMMENT '更新时间，Unix 秒',
+  `delete_time` int unsigned DEFAULT NULL COMMENT '逻辑删除时间，空表示可访问',
+  PRIMARY KEY (`id`),
+  KEY `idx_minidrama_template_owner` (`tenant_id`,`user_id`,`delete_time`,`enabled`,`update_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货模板';
 
 CREATE TABLE IF NOT EXISTS `la_minidrama_project` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '项目 ID',
@@ -15087,3 +15117,26 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_project` (
   PRIMARY KEY (`id`),
   KEY `idx_minidrama_project_owner` (`tenant_id`,`user_id`,`delete_time`,`update_time`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货项目和剧本';
+
+CREATE TABLE IF NOT EXISTS `la_minidrama_shot` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '镜头 ID',
+  `tenant_id` INT UNSIGNED NOT NULL COMMENT '所属租户 ID',
+  `user_id` INT UNSIGNED NOT NULL COMMENT '项目所有者用户 ID',
+  `project_id` BIGINT UNSIGNED NOT NULL COMMENT '所属项目 ID',
+  `sort_no` INT UNSIGNED NOT NULL COMMENT '镜头顺序，相同序号按 ID 排序',
+  `name` VARCHAR(120) NOT NULL COMMENT '分镜名称',
+  `prompt_template` TEXT NOT NULL COMMENT '当前提示词模板，支持引用项目表单字段',
+  `dialogue` TEXT NULL COMMENT '分镜台词',
+  `bindings_json` JSON NOT NULL COMMENT '首帧和角色等素材用到的表单字段路径或固定素材 ID，画布连线从绑定读取',
+  `duration_ms` INT UNSIGNED NOT NULL COMMENT '该镜头的目标时长，毫秒',
+  `provider` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '当前选用的 Model Hub 供应商标识',
+  `model` VARCHAR(160) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '当前选用的 Model Hub 官方模型 ID',
+  `model_options_json` JSON NOT NULL COMMENT '该镜头的生成选项，例如分辨率',
+  `selected_video_asset_id` BIGINT UNSIGNED DEFAULT NULL COMMENT '当前选用的单镜视频素材 ID',
+  `create_time` INT UNSIGNED NOT NULL COMMENT '创建时间，Unix 秒',
+  `update_time` INT UNSIGNED NOT NULL COMMENT '更新时间，Unix 秒',
+  `delete_time` INT UNSIGNED DEFAULT NULL COMMENT '逻辑删除时间，空表示可访问',
+  PRIMARY KEY (`id`),
+  KEY `idx_minidrama_shot_project` (`tenant_id`, `user_id`, `project_id`, `delete_time`, `sort_no`, `id`),
+  CHECK (`duration_ms` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='项目中的可编辑分镜';

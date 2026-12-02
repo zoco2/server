@@ -20,6 +20,16 @@ final class MiniDramaScripts
         return $items;
     }
 
+    public static function project(int $user, int $projectId, bool $lock = false): MiniDramaProject
+    {
+        $query = self::owned($user)->where('id', $projectId);
+        $project = ($lock ? $query->lock(true) : $query)->findOrEmpty();
+        if ($project->isEmpty()) {
+            throw new InvalidArgumentException('剧本不存在');
+        }
+        return $project;
+    }
+
     public static function save(int $user, array $input): array
     {
         $id = MiniDramaLibrary::id($input['id'] ?? null);
@@ -41,17 +51,14 @@ final class MiniDramaScripts
         $productId = MiniDramaLibrary::id($input['product_id'] ?? null);
 
         $project = Db::transaction(static function () use ($user, $id, $name, $script, $roleIds, $productId): MiniDramaProject {
-            $owned = self::owned($user);
             if ($id === null) {
+                self::owned($user);
                 $project = new MiniDramaProject();
                 $project->user_id = $user;
                 // 新剧本直接保存为项目草稿，可以后续再接入表单和镜头。
                 $project->form_schema_json = ['fields' => []];
             } else {
-                $project = $owned->where('id', $id)->lock(true)->findOrEmpty();
-                if ($project->isEmpty()) {
-                    throw new InvalidArgumentException('剧本不存在');
-                }
+                $project = self::project($user, $id, true);
             }
 
             MiniDramaLibrary::requireScriptReferences($user, $roleIds, $productId);
@@ -74,7 +81,7 @@ final class MiniDramaScripts
         return MiniDramaProject::where('user_id', $user)->whereNull('delete_time');
     }
 
-    private static function describe(MiniDramaProject $project): array
+    public static function describe(MiniDramaProject $project): array
     {
         $values = (array)($project['form_values_json'] ?? []);
         return [

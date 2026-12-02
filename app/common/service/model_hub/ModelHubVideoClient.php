@@ -105,7 +105,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             throw new RuntimeException('视频暂时无法下载');
         }
         if ($response->body === '' || strlen($response->body) >= self::MEDIA_LIMIT) {
-            throw new RuntimeException('视频无可预览内容或超出 32 MB 测试限制');
+            throw new RuntimeException('视频没有可播放内容或超出 32 MiB 预览限制');
         }
         return ['body' => $response->body, 'type' => $type === 'application/octet-stream' ? 'video/mp4' : $type];
     }
