@@ -22,6 +22,7 @@ use think\facade\Db;
 final class MiniDramaShotVideos
 {
     private const ACTION = 'shot_video';
+    private const RECORDS_PER_PAGE = 20;
     private const ACTIVE_STATES = ['queued', 'in_progress', 'needs_review'];
 
     public static function quote(int $user, array $input): array
@@ -110,6 +111,63 @@ final class MiniDramaShotVideos
     {
         $job = self::ownedJob($user, $input);
         return $job->isEmpty() ? null : self::refresh($job);
+    }
+
+    public static function projectRecords(int $user, array $input): array
+    {
+        $projectId = MiniDramaLibrary::id($input['project_id'] ?? null) ?? throw new InvalidArgumentException('请选择剧本');
+        $beforeId = MiniDramaLibrary::id($input['before_id'] ?? null);
+        MiniDramaScripts::project($user, $projectId);
+
+        // 按固定递增的任务 ID 分页，回调更新状态时不会改变记录顺序。
+        $query = self::jobs($user)->where('project_id', $projectId);
+        if ($beforeId !== null) {
+            $query->where('id', '<', $beforeId);
+        }
+        $jobs = $query->order('id', 'desc')->limit(self::RECORDS_PER_PAGE + 1)->select()->all();
+        $hasMore = count($jobs) > self::RECORDS_PER_PAGE;
+        $jobs = array_slice($jobs, 0, self::RECORDS_PER_PAGE);
+        if ($jobs === []) {
+            return ['items' => [], 'next_before_id' => null];
+        }
+
+        $shotIds = $callIds = $jobIds = [];
+        foreach ($jobs as $job) {
+            $shotIds[] = (int)$job['shot_id'];
+            $callIds[] = (int)$job['model_hub_call_id'];
+            $jobIds[] = (int)$job['id'];
+        }
+
+        // 一页只读已保存的状态和账单。保留已删除分镜的记录，但预览仍校验活跃镜头。
+        $shots = MiniDramaShot::where(['user_id' => $user, 'project_id' => $projectId])->whereIn('id', array_unique($shotIds))
+            ->column('name,delete_time', 'id');
+        $bills = [];
+        foreach (ModelHubCall::where(['user_id' => $user, 'capability' => 'video'])->whereIn('id', $callIds)
+            ->field('id,status,reserved_points,charged_points,result')->select() as $bill) {
+            if (($bill['result']['minidrama_shot_video'] ?? false) === true) {
+                $bills[(int)$bill['id']] = $bill;
+            }
+        }
+        $assets = [];
+        foreach (self::videoOutputs($user)->whereIn('job_id', $jobIds)->field('id,job_id,target_id,gateway_resource_id')->select() as $asset) {
+            $assets[(int)$asset['job_id']] = $asset;
+        }
+
+        $items = [];
+        foreach ($jobs as $job) {
+            $shotId = (int)$job['shot_id'];
+            $shot = $shots[$shotId] ?? null;
+            $shotDeleted = $shot === null || $shot['delete_time'] !== null;
+            $bill = $bills[(int)$job['model_hub_call_id']] ?? null;
+            $asset = $assets[(int)$job['id']] ?? null;
+            $canPreview = !$shotDeleted && $job['status'] === 'completed' && ($bill['status'] ?? '') === 'settled'
+                && (int)($asset['target_id'] ?? 0) === $shotId && ModelHubVideoClient::isVideoId($asset['gateway_resource_id'] ?? null);
+            $items[] = self::describe($job, $bill, $canPreview ? $asset : null) + [
+                'shot_id' => $shotId, 'shot_name' => (string)($shot['name'] ?? ''), 'shot_deleted' => $shotDeleted,
+                'create_time' => (int)$job['create_time'],
+            ];
+        }
+        return ['items' => $items, 'next_before_id' => $hasMore ? (int)end($jobs)['id'] : null];
     }
 
     /** 业务归属和结算都校验之后才通过网关读取已登记的产物。 */
@@ -247,10 +305,13 @@ final class MiniDramaShotVideos
 
     private static function output(MiniDramaJob $job): Query
     {
-        return MiniDramaAsset::where([
-            'user_id' => (int)$job['user_id'], 'target_kind' => 'shot', 'target_id' => (int)$job['shot_id'],
-            'media_kind' => 'video', 'job_id' => (int)$job['id'], 'output_no' => 1,
-        ])->whereNull('delete_time');
+        return self::videoOutputs((int)$job['user_id'])->where(['target_id' => (int)$job['shot_id'], 'job_id' => (int)$job['id']]);
+    }
+
+    private static function videoOutputs(int $user): Query
+    {
+        return MiniDramaAsset::where(['user_id' => $user, 'target_kind' => 'shot', 'media_kind' => 'video', 'output_no' => 1])
+            ->whereNull('delete_time');
     }
 
     private static function finish(MiniDramaJob $job, ModelHubCall $call): array
@@ -279,13 +340,19 @@ final class MiniDramaShotVideos
                 }
             }
             $current->save(['status' => $status, 'reason' => (string)$bill['reason'], 'gateway_task_id' => $videoId]);
-            return [
-                'job_id' => (int)$current['id'], 'status' => $status, 'provider' => (string)$current['provider'],
-                'model' => (string)$current['model'], 'size' => (string)$current['size'], 'seconds' => (int)$current['input_json']['seconds'],
-                'reserved_points' => self::points((float)$bill['reserved_points']), 'charged_points' => self::points((float)$bill['charged_points']),
-                'reason' => (string)$current['reason'], 'asset' => $asset === null ? null : ['id' => (int)$asset['id']],
-            ];
+            return self::describe($current, $bill, $asset);
         });
+    }
+
+    private static function describe(MiniDramaJob $job, ?ModelHubCall $bill, ?MiniDramaAsset $asset): array
+    {
+        return [
+            'job_id' => (int)$job['id'], 'status' => (string)$job['status'], 'provider' => (string)$job['provider'],
+            'model' => (string)$job['model'], 'size' => (string)$job['size'], 'seconds' => (int)($job['input_json']['seconds'] ?? 0),
+            'reserved_points' => self::points((float)($bill['reserved_points'] ?? 0)),
+            'charged_points' => self::points((float)($bill['charged_points'] ?? 0)),
+            'reason' => (string)$job['reason'], 'asset' => $asset === null ? null : ['id' => (int)$asset['id']],
+        ];
     }
 
     private static function points(float $points): string
