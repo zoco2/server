@@ -78,6 +78,10 @@ class LikeAdminAllowMiddleware
         // resolution, otherwise the configured platform host is rendered as a
         // tenant-domain 404 before the relay route can run.
         $normalizedPath = trim($request->pathinfo(), '/');
+        // 中心站点接收 Model Hub 原始回调，签名由对应控制器验证。
+        if ($normalizedPath === 'api/v1.model_hub/notify' && $request->isPost()) {
+            return $next($request);
+        }
         // OEM money callbacks remain receivable when the seller closes new applications.
         // These two endpoints verify the original merchant signature before recording money.
         if (preg_match('#^api/brand\.payment/(notifyWechat|notifyAli)$#iD',$normalizedPath)) {

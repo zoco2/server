@@ -113,10 +113,10 @@ class WenanEnhanceService
         return self::rewrite($tenantId, $userId, $params);
     }
 
-    public static function normalizeSeedCardReply(string $reply, string $text, int $maxLength): string
+    public static function normalizeSeedCardReply(string $reply, string $text): string
     {
-        $limit = self::resolveMaxLength(['max_length' => $maxLength], self::SCENES['general']['max']);
-        return self::validateResult($reply, $limit, 'write', trim($text), 'general');
+        // 逐条检查原始长度，避免截断的尾句被误认为合规标题。
+        return self::validateResult($reply, mb_strlen($reply), 'write', trim($text), 'general');
     }
 
     /**

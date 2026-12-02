@@ -78,6 +78,9 @@ class AppMenuService
             $row = TenantSystemMenu::create($data);
         } else {
             if ((string)$row['source'] === 'tenant') return;
+            if ($appCode === 'open_platform') {
+                unset($data['is_show']);
+            }
             $row->save($data);
         }
         foreach (($menu['children'] ?? []) as $child) {

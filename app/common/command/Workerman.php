@@ -7,6 +7,7 @@ use app\common\job\Job;
 use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\ai\WorkermanAiTaskGroup;
 use app\common\service\model_hub\ModelHubSeedCardJobService;
+use app\common\service\geo\GeoDiagnosisService;
 use app\common\service\mq\LightMqService;
 use app\common\service\publish_task\PublishTaskDispatcher;
 use app\common\service\smart_edit\SmartEditService;
@@ -105,19 +106,26 @@ class Workerman extends Command
             WorkermanAiTaskGroup::register(app()->getRootPath(), $action, (bool)$input->getOption('daemon'));
         }
 
+        self::registerTaskWorker('geo-diag-poller', static function (): void {
+            $stat = GeoDiagnosisService::syncDue();
+            if ($stat['failed'] > 0) {
+                Worker::log(sprintf('[geo-diag-poller] failed to sync %d of %d batches', $stat['failed'], $stat['checked']));
+            }
+        }, 60);
+
         Worker::runAll();
         return 0;
     }
 
-    private static function registerTaskWorker(string $name, callable $tick): void
+    private static function registerTaskWorker(string $name, callable $tick, int $interval = 1): void
     {
         $worker = new Worker();
         $worker->name = $name;
         $worker->count = 1;
-        $worker->onWorkerStart = static function (Worker $worker) use ($name, $tick): void {
+        $worker->onWorkerStart = static function (Worker $worker) use ($name, $tick, $interval): void {
             Worker::log(sprintf('[%s] started', $name));
             $retryAt = 0;
-            Timer::add(1, static function () use ($worker, $name, $tick, &$retryAt): void {
+            Timer::add($interval, static function () use ($worker, $name, $tick, &$retryAt): void {
                 if ($worker->stopping || time() < $retryAt
                     || (function_exists('aigc_runtime_generation_changed') && \aigc_runtime_generation_changed())) {
                     return;

@@ -1,0 +1,362 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\common\service\minidrama;
+
+use app\common\model\ai\ModelHubCall;
+use app\common\model\minidrama\MiniDramaAsset;
+use app\common\model\minidrama\MiniDramaJob;
+use app\common\model\minidrama\MiniDramaShot;
+use app\common\service\model_hub\ModelHubBillingClient;
+use app\common\service\model_hub\ModelHubMediaSettlement;
+use app\common\service\model_hub\ModelHubMediaWebhook;
+use app\common\service\model_hub\ModelHubRuntimeService;
+use app\common\service\model_hub\ModelHubVideoClient;
+use app\common\service\model_hub\ModelHubVideoService;
+use InvalidArgumentException;
+use RuntimeException;
+use think\db\Query;
+use think\facade\Db;
+
+final class MiniDramaShotVideos
+{
+    private const ACTION = 'shot_video';
+    private const RECORDS_PER_PAGE = 20;
+    private const ACTIVE_STATES = ['queued', 'in_progress', 'needs_review'];
+
+    public static function quote(int $user, array $input): array
+    {
+        $options = self::options($input);
+        $prompt = self::prompt(self::shot($user, $options['project_id'], $options['shot_id']));
+        $quote = self::findQuote($options);
+        return [
+            'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
+            'quote_key' => self::quoteKey($user, $options, $prompt, $quote),
+        ];
+    }
+
+    public static function submit(int $user, array $input): array
+    {
+        $options = self::options($input);
+        $requestId = $input['request_id'] ?? null;
+        $quoteKey = $input['quote_key'] ?? null;
+        if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
+            throw new InvalidArgumentException('请求号格式无效');
+        }
+        if (!is_string($quoteKey) || !preg_match('/\A[a-f0-9]{64}\z/', $quoteKey)) {
+            throw new InvalidArgumentException('请先获取报价');
+        }
+
+        $shot = self::shot($user, $options['project_id'], $options['shot_id']);
+        $key = 'minidrama-shot-video:' . $requestId;
+        $callKey = hash('sha256', (int)request()->tenantId . ':' . $user . ':' . $key);
+        $prior = self::jobs($user)->where('request_key', $callKey)->findOrEmpty();
+        if (!$prior->isEmpty()) {
+            self::checkReplay($prior, $options, $quoteKey);
+            return self::refresh($prior);
+        }
+
+        $prompt = self::prompt($shot);
+        [$webhookId] = ModelHubMediaWebhook::config();
+        $quote = self::findQuote($options);
+        if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote), $quoteKey)) {
+            throw new InvalidArgumentException('镜头或报价已更新，请重新获取报价');
+        }
+
+        // 报价在事务外获取。持有剧本和镜头锁时再核对文本，并一起提交任务和预占。
+        [$job, $call, $fresh] = Db::transaction(static function () use ($user, $options, $key, $callKey, $prompt, $quote, $quoteKey): array {
+            $shot = self::shot($user, $options['project_id'], $options['shot_id'], true);
+            $prior = self::jobs($user)->where('request_key', $callKey)->findOrEmpty();
+            if (!$prior->isEmpty()) {
+                self::checkReplay($prior, $options, $quoteKey);
+                return [$prior, self::call($prior), false];
+            }
+            if (self::prompt($shot) !== $prompt) {
+                throw new InvalidArgumentException('镜头已更新，请重新获取报价');
+            }
+            if (self::jobs($user)->where('shot_id', $options['shot_id'])->whereIn('status', self::ACTIVE_STATES)->find()) {
+                throw new InvalidArgumentException('此镜头已有生成中或待核对的任务');
+            }
+
+            [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, $key, [
+                'capability' => 'video', 'model' => $options['model'], 'estimated_units' => 1,
+                'parameters' => $options + ['prompt' => $prompt],
+            ], ['minidrama_shot_video' => true, 'video_status' => 'queued'], static fn() => $quote);
+            if (!$fresh) {
+                // 并发重放只能对应原任务。任务和调用单由同一事务创建。
+                $prior = self::jobs($user)->where('model_hub_call_id', (int)$call['id'])->findOrFail();
+                self::checkReplay($prior, $options, $quoteKey);
+                return [$prior, $call, false];
+            }
+            $job = MiniDramaJob::create([
+                'user_id' => $user, 'action' => self::ACTION,
+                'project_id' => $options['project_id'], 'shot_id' => $options['shot_id'],
+                'provider' => $options['provider'], 'model' => $options['model'], 'size' => $options['size'],
+                'request_key' => $callKey, 'model_hub_call_id' => (int)$call['id'],
+                'input_json' => ['prompt' => $prompt, 'seconds' => $options['seconds'], 'quote_key' => $quoteKey],
+            ]);
+            return [$job, $call, true];
+        });
+
+        if (!$fresh) {
+            return self::refresh($job);
+        }
+        $call = ModelHubVideoService::dispatch($call, $options['provider'], $options['model'], $prompt,
+            $options['size'], $options['seconds'], $webhookId);
+        return self::finish($job, $call);
+    }
+
+    public static function status(int $user, array $input): ?array
+    {
+        $job = self::ownedJob($user, $input);
+        return $job->isEmpty() ? null : self::refresh($job);
+    }
+
+    public static function projectRecords(int $user, array $input): array
+    {
+        $projectId = MiniDramaLibrary::id($input['project_id'] ?? null) ?? throw new InvalidArgumentException('请选择剧本');
+        $beforeId = MiniDramaLibrary::id($input['before_id'] ?? null);
+        MiniDramaScripts::project($user, $projectId);
+
+        // 按固定递增的任务 ID 分页，回调更新状态时不会改变记录顺序。
+        $query = self::jobs($user)->where('project_id', $projectId);
+        if ($beforeId !== null) {
+            $query->where('id', '<', $beforeId);
+        }
+        $jobs = $query->order('id', 'desc')->limit(self::RECORDS_PER_PAGE + 1)->select()->all();
+        $hasMore = count($jobs) > self::RECORDS_PER_PAGE;
+        $jobs = array_slice($jobs, 0, self::RECORDS_PER_PAGE);
+        if ($jobs === []) {
+            return ['items' => [], 'next_before_id' => null];
+        }
+
+        $shotIds = $callIds = $jobIds = [];
+        foreach ($jobs as $job) {
+            $shotIds[] = (int)$job['shot_id'];
+            $callIds[] = (int)$job['model_hub_call_id'];
+            $jobIds[] = (int)$job['id'];
+        }
+
+        // 一页只读已保存的状态和账单。保留已删除分镜的记录，但预览仍校验活跃镜头。
+        $shots = MiniDramaShot::where(['user_id' => $user, 'project_id' => $projectId])->whereIn('id', array_unique($shotIds))
+            ->column('name,delete_time', 'id');
+        $bills = [];
+        foreach (ModelHubCall::where(['user_id' => $user, 'capability' => 'video'])->whereIn('id', $callIds)
+            ->field('id,status,reserved_points,charged_points,result')->select() as $bill) {
+            if (($bill['result']['minidrama_shot_video'] ?? false) === true) {
+                $bills[(int)$bill['id']] = $bill;
+            }
+        }
+        $assets = [];
+        foreach (self::videoOutputs($user)->whereIn('job_id', $jobIds)->field('id,job_id,target_id,gateway_resource_id')->select() as $asset) {
+            $assets[(int)$asset['job_id']] = $asset;
+        }
+
+        $items = [];
+        foreach ($jobs as $job) {
+            $shotId = (int)$job['shot_id'];
+            $shot = $shots[$shotId] ?? null;
+            $shotDeleted = $shot === null || $shot['delete_time'] !== null;
+            $bill = $bills[(int)$job['model_hub_call_id']] ?? null;
+            $asset = $assets[(int)$job['id']] ?? null;
+            $canPreview = !$shotDeleted && $job['status'] === 'completed' && ($bill['status'] ?? '') === 'settled'
+                && (int)($asset['target_id'] ?? 0) === $shotId && ModelHubVideoClient::isVideoId($asset['gateway_resource_id'] ?? null);
+            $items[] = self::describe($job, $bill, $canPreview ? $asset : null) + [
+                'shot_id' => $shotId, 'shot_name' => (string)($shot['name'] ?? ''), 'shot_deleted' => $shotDeleted,
+                'create_time' => (int)$job['create_time'],
+            ];
+        }
+        return ['items' => $items, 'next_before_id' => $hasMore ? (int)end($jobs)['id'] : null];
+    }
+
+    /** 业务归属和结算都校验之后才通过网关读取已登记的产物。 */
+    public static function content(int $user, array $input): ?array
+    {
+        if (MiniDramaLibrary::id($input['job_id'] ?? null) === null) {
+            throw new InvalidArgumentException('请选择生成任务');
+        }
+        $job = self::ownedJob($user, $input);
+        $asset = self::output($job)->findOrEmpty();
+        if ($job['status'] !== 'completed' || $asset->isEmpty() || !ModelHubVideoClient::isVideoId($asset['gateway_resource_id'])) {
+            return null;
+        }
+        return ModelHubVideoClient::configured()->content((string)$asset['gateway_resource_id']);
+    }
+
+    /** WEBHOOK 已验签，并依据调用单恢复租户。原镜头被删时仍结算该次调用。 */
+    public static function notify(int $callId, int $user, array $event): int
+    {
+        $job = self::jobs($user)->where('model_hub_call_id', $callId)->findOrEmpty();
+        if ($job->isEmpty()) {
+            return 404;
+        }
+        $call = ModelHubVideoService::applyNotification(self::call($job), $event);
+        self::finish($job, $call);
+        return ModelHubMediaSettlement::pending($call) ? 503 : 204;
+    }
+
+    private static function options(array $input): array
+    {
+        [$projectId, $shotId] = self::shotIds($input);
+        $provider = $input['provider'] ?? null;
+        $model = $input['model'] ?? null;
+        $size = $input['size'] ?? null;
+        $seconds = $input['seconds'] ?? null;
+        if (!ModelHubVideoClient::isRoute($provider, $model) || !ModelHubVideoClient::isSize($size)) {
+            throw new InvalidArgumentException('请选择生成模型和分辨率');
+        }
+        if ((!is_int($seconds) && !is_string($seconds)) || !preg_match('/\A[1-9][0-9]{0,9}\z/', (string)$seconds)
+            || (int)$seconds > 4294967295) {
+            throw new InvalidArgumentException('请选择有效的生成时长（正整数秒）');
+        }
+        return ['project_id' => $projectId, 'shot_id' => $shotId, 'provider' => $provider, 'model' => $model,
+            'size' => $size, 'seconds' => (int)$seconds];
+    }
+
+    private static function shotIds(array $input): array
+    {
+        return [
+            MiniDramaLibrary::id($input['project_id'] ?? null) ?? throw new InvalidArgumentException('请选择剧本'),
+            MiniDramaLibrary::id($input['shot_id'] ?? null) ?? throw new InvalidArgumentException('请选择已保存的镜头'),
+        ];
+    }
+
+    private static function shot(int $user, int $projectId, int $shotId, bool $lock = false): MiniDramaShot
+    {
+        MiniDramaScripts::project($user, $projectId, $lock);
+        $query = MiniDramaShot::where(['id' => $shotId, 'project_id' => $projectId, 'user_id' => $user])->whereNull('delete_time');
+        $shot = ($lock ? $query->lock(true) : $query)->findOrEmpty();
+        if ($shot->isEmpty()) {
+            throw new InvalidArgumentException('镜头不存在');
+        }
+        return $shot;
+    }
+
+    private static function prompt(MiniDramaShot $shot): string
+    {
+        $visual = trim((string)$shot['prompt_template']);
+        if ($visual === '') {
+            throw new InvalidArgumentException('请先保存镜头的画面描述');
+        }
+        $dialogue = trim((string)$shot['dialogue']);
+        $prompt = $dialogue === '' ? $visual : $visual . "\n台词：" . $dialogue;
+        if (mb_strlen($prompt, 'UTF-8') > 2000) {
+            throw new InvalidArgumentException('画面描述和台词合计最多 2000 字');
+        }
+        return $prompt;
+    }
+
+    private static function findQuote(array $options): array
+    {
+        return ModelHubVideoClient::configured()->quote($options['provider'], [
+            'capability' => 'video', 'model' => $options['model'], 'size' => $options['size'], 'seconds' => $options['seconds'],
+        ]);
+    }
+
+    private static function quoteKey(int $user, array $options, string $prompt, array $quote): string
+    {
+        return hash('sha256', json_encode([
+            (int)request()->tenantId, $user, $options, $prompt, $quote['estimated_amount_nano'], $quote['sku_id'], $quote['price_version'],
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    private static function checkReplay(MiniDramaJob $job, array $options, string $quoteKey): void
+    {
+        if ((int)$job['project_id'] !== $options['project_id'] || (int)$job['shot_id'] !== $options['shot_id']
+            || $job['provider'] !== $options['provider'] || $job['model'] !== $options['model'] || $job['size'] !== $options['size']
+            || (int)($job['input_json']['seconds'] ?? 0) !== $options['seconds']
+            || ($job['input_json']['quote_key'] ?? '') !== $quoteKey) {
+            throw new InvalidArgumentException('该请求号已用于其他镜头或生成参数');
+        }
+    }
+
+    private static function ownedJob(int $user, array $input): MiniDramaJob
+    {
+        [$projectId, $shotId] = self::shotIds($input);
+        self::shot($user, $projectId, $shotId);
+        $jobId = MiniDramaLibrary::id($input['job_id'] ?? null);
+        $query = self::jobs($user)->where(['project_id' => $projectId, 'shot_id' => $shotId]);
+        $job = ($jobId === null ? $query->order('id', 'desc') : $query->where('id', $jobId))->findOrEmpty();
+        if ($jobId !== null && $job->isEmpty()) {
+            throw new InvalidArgumentException('镜头生成任务不存在');
+        }
+        return $job;
+    }
+
+    private static function jobs(int $user): Query
+    {
+        return MiniDramaJob::where(['user_id' => $user, 'action' => self::ACTION]);
+    }
+
+    private static function call(MiniDramaJob $job): ModelHubCall
+    {
+        $call = ModelHubVideoService::ownedCall((int)$job['model_hub_call_id'], (int)$job['user_id']);
+        if ($call->isEmpty() || ($call['result']['minidrama_shot_video'] ?? false) !== true) {
+            throw new RuntimeException('镜头生成任务缺少 Model Hub 调用单');
+        }
+        return $call;
+    }
+
+    private static function refresh(MiniDramaJob $job): array
+    {
+        return self::finish($job, ModelHubVideoService::refresh(self::call($job)));
+    }
+
+    private static function output(MiniDramaJob $job): Query
+    {
+        return self::videoOutputs((int)$job['user_id'])->where(['target_id' => (int)$job['shot_id'], 'job_id' => (int)$job['id']]);
+    }
+
+    private static function videoOutputs(int $user): Query
+    {
+        return MiniDramaAsset::where(['user_id' => $user, 'target_kind' => 'shot', 'media_kind' => 'video', 'output_no' => 1])
+            ->whereNull('delete_time');
+    }
+
+    private static function finish(MiniDramaJob $job, ModelHubCall $call): array
+    {
+        // 回调与浏览器轮询可能并发。锁住当前账单和任务后再登记唯一产物。
+        return Db::transaction(static function () use ($job, $call): array {
+            $user = (int)$job['user_id'];
+            $bill = ModelHubCall::where(['id' => (int)$call['id'], 'user_id' => $user])->lock(true)->findOrFail();
+            $current = self::jobs($user)->where('id', (int)$job['id'])->lock(true)->findOrFail();
+            $videoId = $bill['result']['gateway_video_id'] ?? null;
+            $status = (string)($bill['result']['video_status'] ?? 'queued');
+            if ($bill['status'] === 'needs_review') {
+                $status = 'needs_review';
+            }
+            $asset = null;
+            if ($status === 'completed' && $bill['status'] === 'settled' && ModelHubVideoClient::isVideoId($videoId)) {
+                $asset = self::output($current)->findOrEmpty();
+                if ($asset->isEmpty()) {
+                    $asset = MiniDramaAsset::create([
+                        'user_id' => $user, 'target_kind' => 'shot', 'target_id' => (int)$current['shot_id'],
+                        'media_kind' => 'video', 'job_id' => (int)$current['id'], 'gateway_resource_id' => $videoId,
+                    ]);
+                    // 首条成片可直接使用，已有选择以及已删除镜头保持原状态。
+                    MiniDramaShot::where(['id' => (int)$current['shot_id'], 'user_id' => $user, 'project_id' => (int)$current['project_id']])
+                        ->whereNull('delete_time')->whereNull('selected_video_asset_id')->update(['selected_video_asset_id' => (int)$asset['id']]);
+                }
+            }
+            $current->save(['status' => $status, 'reason' => (string)$bill['reason'], 'gateway_task_id' => $videoId]);
+            return self::describe($current, $bill, $asset);
+        });
+    }
+
+    private static function describe(MiniDramaJob $job, ?ModelHubCall $bill, ?MiniDramaAsset $asset): array
+    {
+        return [
+            'job_id' => (int)$job['id'], 'status' => (string)$job['status'], 'provider' => (string)$job['provider'],
+            'model' => (string)$job['model'], 'size' => (string)$job['size'], 'seconds' => (int)($job['input_json']['seconds'] ?? 0),
+            'reserved_points' => self::points((float)($bill['reserved_points'] ?? 0)),
+            'charged_points' => self::points((float)($bill['charged_points'] ?? 0)),
+            'reason' => (string)$job['reason'], 'asset' => $asset === null ? null : ['id' => (int)$asset['id']],
+        ];
+    }
+
+    private static function points(float $points): string
+    {
+        return number_format($points, 2, '.', '');
+    }
+}

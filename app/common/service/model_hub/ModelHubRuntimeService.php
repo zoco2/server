@@ -14,8 +14,9 @@ use think\facade\Db;
 
 final class ModelHubRuntimeService
 {
-    // 对话试点按每千 Token 1 点计价，租户成本和用户售价暂用同一测试价。
-    private const TEST_PRICES = ['chat' => ['qwen3.8-flash' => 0.001]];
+    private const TEST_PRICES = [
+        'chat' => ['qwen3.8-flash' => 0.001],
+    ];
 
     /** @return array{unit_price:float,reserved_points:float} */
     public static function reservationQuote(string $capability, string $model, int $estimatedUnits): array
@@ -51,6 +52,51 @@ final class ModelHubRuntimeService
      */
     public static function runForUser(int $userId, string $requestKey, array $request, callable $execute): ModelHubCall
     {
+        [$call, $fresh] = self::reserveCall($userId, $requestKey, $request);
+        if (!$fresh) {
+            return $call;
+        }
+
+        // 预占提交后才执行模型。上游调用期间已经释放预占事务的数据库锁。
+        try {
+            $receipt = $execute($request['capability'], $request['model'], $request['parameters']);
+        } catch (Throwable) {
+            // 超时或断连时，上游可能已经受理。本单保留预占，等待核对。
+            return self::review($call, 'upstream_unknown');
+        }
+
+        // 回执包含执行状态、实际用量和返回结果。结果会随调用单保存。
+        $status = $receipt['status'] ?? '';
+        $units = $receipt['usage_units'] ?? null;
+        $call->result = $receipt['result'] ?? [];
+        if ($status === 'unknown') {
+            return self::review($call, 'upstream_unknown');
+        }
+        // 明确的 0 也是有效用量。缺失或无效用量留待核对。
+        if ($status !== 'failed' && ($status !== 'success' || !is_int($units) || $units < 0)) {
+            return self::review($call, 'usage_unconfirmed');
+        }
+
+        $failed = $status === 'failed';
+        $actualUnits = $failed ? 0 : $units;
+        // 用量和结果先入库。后续账务回滚时，这份回执仍可用于核对。
+        $call->save(['status' => 'settling', 'actual_units' => $actualUnits]);
+        try {
+            Db::transaction(static fn() => self::finishReservedCall($call, $actualUnits, $failed));
+        } catch (Throwable) {
+            return self::review($call, 'settlement_failed');
+        }
+        return $call;
+    }
+
+    /**
+     * 在外部派单之前原子地创建调用单和预占。重复的业务请求复用原调用单。
+     *
+     * @param array{capability:string,model:string,estimated_units:int,parameters:array} $request
+     * @return array{ModelHubCall,bool}
+     */
+    public static function reserveCall(int $userId, string $requestKey, array $request, array $initialResult = [], ?callable $mediaQuote = null): array
+    {
         $tenantId = (int)(request()->tenantId ?? 0);
         if ($tenantId <= 0 || $userId <= 0) {
             throw new RuntimeException('模型调用需要已登录的租户用户');
@@ -63,17 +109,27 @@ final class ModelHubRuntimeService
         if (trim($requestKey) === '') {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
-        ['unit_price' => $unitPrice, 'reserved_points' => $reservedPoints] =
-            self::reservationQuote($capability, $model, $estimatedUnits);
-
         $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
         $requestHash = hash('sha256', json_encode([$capability, $model, $estimatedUnits, $parameters], JSON_THROW_ON_ERROR));
+        if ($mediaQuote !== null) {
+            $existing = ModelHubCall::where('user_id', $userId)->where('call_key', $callKey)->find();
+            if ($existing) {
+                return self::replay($existing, $requestHash);
+            }
+            // 报价在预占事务以外读取；账单以网关终态金额为准，价格版本留在原调用单。
+            $initialResult['billing_quote'] = $mediaQuote();
+            $reservedPoints = ModelHubBillingClient::points($initialResult['billing_quote']['estimated_amount_nano'], true);
+            $unitPrice = 0;
+        } else {
+            ['unit_price' => $unitPrice, 'reserved_points' => $reservedPoints] =
+                self::reservationQuote($capability, $model, $estimatedUnits);
+        }
         $pointSource = 'MH-' . substr($callKey, 0, 48);
         // 调用单和预占一起提交，事务成功后才允许执行模型。
         try {
             $call = Db::transaction(static function () use (
                 $tenantId, $userId, $callKey, $requestHash, $capability, $model, $unitPrice,
-                $estimatedUnits, $reservedPoints, $pointSource
+                $estimatedUnits, $reservedPoints, $pointSource, $initialResult
             ): ModelHubCall {
                 $call = ModelHubCall::create([
                     'user_id' => $userId,
@@ -85,6 +141,7 @@ final class ModelHubRuntimeService
                     'estimated_units' => $estimatedUnits,
                     'reserved_points' => $reservedPoints,
                     'status' => 'running',
+                    'result' => $initialResult,
                 ]);
                 PointService::reserveBusinessAmountsInCurrentTransaction(
                     $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-reserve',
@@ -101,70 +158,45 @@ final class ModelHubRuntimeService
             if ($existing->isEmpty()) {
                 throw $error;
             }
-            if ($existing['request_hash'] !== $requestHash) {
-                throw new InvalidArgumentException('该请求号已用于其他模型参数');
-            }
-            return $existing;
+            return self::replay($existing, $requestHash);
         }
+        return [$call, true];
+    }
 
-        // 预占提交后才执行模型。上游调用期间已经释放预占事务的数据库锁。
-        try {
-            $receipt = $execute($capability, $model, $parameters);
-        } catch (Throwable) {
-            // 超时或断连时，上游可能已经受理。本单保留预占，等待核对。
-            return self::review($call, 'upstream_unknown');
+    private static function replay(ModelHubCall $existing, string $requestHash): array
+    {
+        if ($existing['request_hash'] !== $requestHash) {
+            throw new InvalidArgumentException('该请求号已用于其他模型参数');
         }
+        return [$existing, false];
+    }
 
-        // 回执包含执行状态、实际用量和返回结果。结果会随调用单保存。
-        $status = $receipt['status'] ?? '';
-        $units = $receipt['usage_units'] ?? null;
-        $call->result = $receipt['result'] ?? [];
-        if ($status === 'unknown') {
-            // 网关返回了请求号，但无法确认是否已执行，保留回执和原预占。
-            return self::review($call, 'upstream_unknown');
+    /** 调用方须在事务中持有调用单写锁，或确定自己是唯一同步执行者。 */
+    public static function finishReservedCall(ModelHubCall $call, int $actualUnits, bool $failed, string $reason = '', ?float $chargedPoints = null): void
+    {
+        $tenantId = (int)$call['tenant_id'];
+        $userId = (int)$call['user_id'];
+        $pointSource = 'MH-' . substr($call['call_key'], 0, 48);
+        $reservedPoints = (float)$call['reserved_points'];
+        $actualPoints = $chargedPoints ?? round($actualUnits * (float)$call['unit_price'], 2);
+        $extra = ['model_hub_call_id' => (int)$call['id']];
+        if ($failed) {
+            PointService::releaseReservedBusinessAmountsInCurrentTransaction(
+                $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-release',
+                'Model Hub 执行失败退款', $extra
+            );
+        } else {
+            PointService::settleReservedBusinessAmountsInCurrentTransaction(
+                $tenantId, $userId, $reservedPoints, $reservedPoints,
+                $actualPoints, $actualPoints, $pointSource, 'Model Hub 结算', $extra
+            );
         }
-        // 成功回执要有非负整数用量，明确的 0 也有效。缺失或无效用量留待核对。
-        if ($status !== 'failed' && ($status !== 'success' || !is_int($units) || $units < 0)) {
-            return self::review($call, 'usage_unconfirmed');
-        }
-
-        // 明确失败的费用记为 0。成功时用实际用量乘以建单时保存的单价。
-        $failed = $status === 'failed';
-        $actualUnits = $failed ? 0 : $units;
-        $actualPoints = round($actualUnits * (float)$call['unit_price'], 2);
-        // 用量和结果先入库。后续账务回滚时，这份回执仍可用于核对。
-        $call->save(['status' => 'settling', 'actual_units' => $actualUnits]);
-
-        // 钱包变动和调用单终态在同一事务提交，保证账单状态与余额一致。
-        try {
-            Db::transaction(static function () use (
-                $call, $tenantId, $userId, $reservedPoints, $actualPoints, $pointSource, $failed
-            ): void {
-                // 租户和用户的算力流水都关联这笔调用。
-                $extra = ['model_hub_call_id' => (int)$call['id']];
-                if ($failed) {
-                    // 上游明确失败，退回租户和用户的全部预占。
-                    PointService::releaseReservedBusinessAmountsInCurrentTransaction(
-                        $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-release',
-                        'Model Hub 执行失败退款', $extra
-                    );
-                } else {
-                    // 按各自的预占额与实际费用结算，多退少补。
-                    PointService::settleReservedBusinessAmountsInCurrentTransaction(
-                        $tenantId, $userId, $reservedPoints, $reservedPoints,
-                        $actualPoints, $actualPoints, $pointSource, 'Model Hub 结算', $extra
-                    );
-                }
-                $call->save([
-                    'status' => $failed ? 'refunded' : 'settled',
-                    'charged_points' => $actualPoints,
-                ]);
-            });
-        } catch (Throwable) {
-            // 事务内的扣款或退款已回滚。原预占继续保留，调用单进入待核对。
-            return self::review($call, 'settlement_failed');
-        }
-        return $call;
+        $call->save([
+            'status' => $failed ? 'refunded' : 'settled',
+            'actual_units' => $actualUnits,
+            'charged_points' => $actualPoints,
+            'reason' => $reason,
+        ]);
     }
 
     private static function review(ModelHubCall $call, string $reason): ModelHubCall

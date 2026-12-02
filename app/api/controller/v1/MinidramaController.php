@@ -1,0 +1,186 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\api\controller\v1;
+
+use app\api\controller\BaseApiController;
+use app\common\service\minidrama\MiniDramaLibrary;
+use app\common\service\minidrama\MiniDramaRoleImages;
+use app\common\service\minidrama\MiniDramaScripts;
+use app\common\service\minidrama\MiniDramaShots;
+use app\common\service\minidrama\MiniDramaShotVideos;
+use app\common\service\model_hub\ModelHubImageClient;
+use app\common\service\model_hub\ModelHubVideoClient;
+use InvalidArgumentException;
+use RuntimeException;
+use think\Response;
+use think\response\Json;
+use WpOrg\Requests\Exception as RequestException;
+
+final class MinidramaController extends BaseApiController
+{
+    public function library(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            return ['items' => MiniDramaLibrary::list((string)$this->request->get('kind', ''), $user)];
+        });
+    }
+
+    public function save(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            $data = $this->request->post();
+            return MiniDramaLibrary::save((string)($data['kind'] ?? ''), $user, $data);
+        });
+    }
+
+    public function scripts(): Json
+    {
+        return $this->run(false, static fn(int $user): array => ['items' => MiniDramaScripts::list($user)]);
+    }
+
+    public function saveScript(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaScripts::save($user, $this->request->post()));
+    }
+
+    public function shots(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $projectId = MiniDramaLibrary::id($this->request->get('project_id'))
+                ?? throw new InvalidArgumentException('请选择剧本');
+            return MiniDramaShots::list($user, $projectId);
+        });
+    }
+
+    public function saveShots(): Json
+    {
+        // 默认 trim 过滤会把 JSON 布尔值变成字符串。保留原始类型，由分镜服务校验。
+        return $this->run(true, fn(int $user): array => MiniDramaShots::save($user, $this->request->post(false)));
+    }
+
+    public function imageModels(): Json
+    {
+        return $this->run(false, static fn(): array => ['models' => ModelHubImageClient::configured()->textImageModels()]);
+    }
+
+    public function quoteRoleImage(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            return MiniDramaRoleImages::quote($user, $this->roleId($this->request->post()), ...$this->options());
+        });
+    }
+
+    public function generateRoleImage(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            $data = $this->request->post();
+            $requestId = $data['request_id'] ?? null;
+            if (!is_string($requestId)) {
+                throw new InvalidArgumentException('请填写请求号');
+            }
+            return ['job' => MiniDramaRoleImages::submit($user, $this->roleId($data), $requestId, ...$this->options())];
+        });
+    }
+
+    public function roleImageStatus(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $data = $this->request->get();
+            return ['job' => MiniDramaRoleImages::status($user, $this->roleId($data), MiniDramaLibrary::id($data['job_id'] ?? null))];
+        });
+    }
+
+    public function videoModels(): Json
+    {
+        return $this->run(false, static fn(): array => ['models' => ModelHubVideoClient::configured()->textVideoModels()]);
+    }
+
+    public function quoteShotVideo(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaShotVideos::quote($user, $this->request->post(false)));
+    }
+
+    public function generateShotVideo(): Json
+    {
+        return $this->run(true, fn(int $user): array => ['job' => MiniDramaShotVideos::submit($user, $this->request->post(false))]);
+    }
+
+    public function shotVideoStatus(): Json
+    {
+        return $this->run(false, fn(int $user): array => ['job' => MiniDramaShotVideos::status($user, $this->request->get())]);
+    }
+
+    public function projectVideoRecords(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaShotVideos::projectRecords($user, $this->request->get()));
+    }
+
+    public function shotVideoContent(): Response
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求')->code(405);
+        }
+        $user = (int)($this->request->userId ?? 0);
+        if ($user <= 0 || (int)($this->request->tenantId ?? 0) <= 0) {
+            return $this->fail('请先登录')->code(401);
+        }
+        try {
+            $media = MiniDramaShotVideos::content($user, $this->request->get());
+        } catch (InvalidArgumentException $error) {
+            return $this->fail($error->getMessage())->code(404);
+        } catch (RuntimeException $error) {
+            return $this->fail($error->getMessage())->code(502);
+        } catch (RequestException) {
+            return $this->fail('暂时无法从 Model Hub 读取视频')->code(502);
+        }
+        if ($media === null) {
+            return $this->fail('视频尚未完成')->code(409);
+        }
+        return response($media['body'], 200, [
+            'Content-Type' => $media['type'],
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
+        ]);
+    }
+
+    private function roleId(array $data): int
+    {
+        return MiniDramaLibrary::id($data['role_id'] ?? null) ?? throw new InvalidArgumentException('请选择人物');
+    }
+
+    private function options(): array
+    {
+        $data = $this->request->post();
+        $provider = $data['provider'] ?? null;
+        $model = $data['model'] ?? null;
+        $size = $data['size'] ?? null;
+        if (!ModelHubImageClient::isRoute($provider, $model) || !ModelHubImageClient::isSize($size)) {
+            throw new InvalidArgumentException('请选择生成模型和分辨率');
+        }
+        // 保留 JSON 原始布尔类型，默认 trim 会把它转换为字符串。
+        $raw = $this->request->post(false) + ['three_view' => false];
+        if (!is_bool($raw['three_view'])) {
+            throw new InvalidArgumentException('three_view 必须是布尔值');
+        }
+        $referenceAssetId = MiniDramaLibrary::id($raw['reference_asset_id'] ?? null);
+        return [$provider, $model, $size, $raw['three_view'], $referenceAssetId];
+    }
+
+    private function run(bool $post, callable $action): Json
+    {
+        if ($post ? !$this->request->isPost() : !$this->request->isGet()) {
+            return $this->fail($post ? '仅支持 POST 请求' : '仅支持 GET 请求');
+        }
+        $user = (int)($this->request->userId ?? 0);
+        if ($user <= 0 || (int)($this->request->tenantId ?? 0) <= 0) {
+            return $this->fail('请先登录');
+        }
+        try {
+            return $this->data($action($user))->header(['Cache-Control' => 'no-store']);
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+    }
+}
