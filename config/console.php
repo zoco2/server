@@ -7,7 +7,6 @@ return [
     'commands' => [
         'point-alert:maintain' => 'app\\common\\command\\PointAlertMaintain',
         'micro-video:worker' => 'app\\common\\command\\MicroVideoWorkerCommand',
-        'minidrama:import-template' => 'app\\common\\command\\MiniDramaImportTemplate',
         'canvas:adapt-projects' => 'app\\common\\command\\CanvasAdaptProjects',
         'home-agent:stt-reconcile' => 'app\\common\\command\\HomeAgentSttReconcile',
         'home-agent:health' => 'app\\common\\command\\HomeAgentHealth',

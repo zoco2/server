@@ -24,19 +24,8 @@ final class MicroVideoWorkbenchAssets
     {$path=ltrim((string)parse_url($input,PHP_URL_PATH),'/');if(!str_starts_with($path,'uploads/')||preg_match('#(^|/)\.{1,2}(/|$)|[\\\\%\x00-\x20]#',$path))throw new InvalidArgumentException('素材路径无效');return $path;}
     private static function stored(int $tenant,array $row): array
     {
-        $storage=self::storage($tenant,$row);
+        $storage=array_intersect_key($row,array_flip(['storage_scope','storage_engine','storage_domain']));$config=StorageConfigService::getStoredFileConfig($tenant,(string)($storage['storage_scope']??''),(string)($storage['storage_engine']??''));$storage['storage_scope']=($storage['storage_scope']??'')?:($config['scope']??'tenant');$storage['storage_engine']=($storage['storage_engine']??'')?:($config['default']??'local');$storage['storage_domain']=$storage['storage_domain']??'';
         $uri=(string)$row['uri'];$url=$storage['storage_engine']==='local'?'/'.$uri:FileService::getFileUrlByStorage($uri,$storage['storage_scope'],$storage['storage_engine'],$storage['storage_domain']);return ['uri'=>$uri,'url'=>$url]+$storage;
-    }
-
-    private static function storage(int $tenant, array $row): array
-    {
-        $scope = (string)($row['storage_scope'] ?? '');
-        $engine = (string)($row['storage_engine'] ?? '');
-        $config = StorageConfigService::getStoredFileConfig($tenant, $scope, $engine);
-        return [
-            'storage_scope' => $scope ?: $config['scope'], 'storage_engine' => $engine ?: $config['default'],
-            'storage_domain' => (string)($row['storage_domain'] ?? ''),
-        ];
     }
     public static function decorative(int $tenant,int $user,string $input,bool $video=false): string
     {
@@ -93,46 +82,6 @@ final class MicroVideoWorkbenchAssets
             $img=self::sourceAsset($tenant,$user,(string)$stored['uri'],$type);$values=['image_json'=>MicroVideoStore::encode($img),'update_time'=>time()];if($again)MicroVideoWorkbenchRecords::table('asset')->where('id',$again['id'])->update($values);else MicroVideoWorkbenchRecords::table('asset')->insert($where+$values+['create_time'=>time()]);return $img;
         }finally{flock($lock,LOCK_UN);fclose($lock);}
     }
-    /** Materialize an already authorized tenant_file record in a temporary file. */
-    public static function copyManagedTemplateAsset(int $tenant, array $row, string $target, int $maxBytes): void
-    {
-        $uri = self::uri((string)$row['uri']);
-        if ((int)($row['tenant_id'] ?? 0) !== $tenant || $uri !== $row['uri']) {
-            throw new InvalidArgumentException('源素材不属于当前租户');
-        }
-        $storage = self::storage($tenant, $row);
-        $output = @fopen($target, 'w+b');
-        if ($output === false) {
-            throw new InvalidArgumentException('无法创建素材暂存文件');
-        }
-        try {
-            if ($storage['storage_engine'] === 'local') {
-                $root = realpath(public_path() . 'uploads');
-                $path = realpath(public_path() . $uri);
-                if ($root === false || $path === false || !str_starts_with($path, $root . DIRECTORY_SEPARATOR)
-                        || !is_file($path) || ($input = @fopen($path, 'rb')) === false) {
-                    throw new InvalidArgumentException('本地源素材不可读');
-                }
-                try {
-                    if (stream_copy_to_stream($input, $output, $maxBytes + 1) === false) {
-                        throw new InvalidArgumentException('本地源素材读取失败');
-                    }
-                } finally {
-                    fclose($input);
-                }
-            } else {
-                $url = MicroVideoMedia::cloudReadUrl($uri, $storage, $tenant);
-                OpenSafeHttp::get($url, $maxBytes, 120, [], $output);
-            }
-            $size = ftell($output);
-            if ($size === false || $size === 0 || $size > $maxBytes) {
-                throw new InvalidArgumentException('源素材读取失败或超过大小限制');
-            }
-        } finally {
-            fclose($output);
-        }
-    }
-
     private static function bytes(int $tenant,array $source,int $maxBytes=10485760): string
     {
         $uri=ltrim((string)$source['uri'],'/');if(preg_match('#(^|/)\.{1,2}(/|$)|[\\\\%\x00-\x20]#',$uri))throw new InvalidArgumentException('源素材路径无效');

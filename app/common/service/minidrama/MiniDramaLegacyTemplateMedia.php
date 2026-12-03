@@ -67,27 +67,6 @@ final class MiniDramaLegacyTemplateMedia
         }
     }
 
-    public function managedSource(int $id, int $type): array
-    {
-        $row = $this->files($type)->where('id', $id)->lock(true)->find();
-        if (!$row) {
-            throw new InvalidArgumentException('源素材不在原租户素材库或已删除');
-        }
-        return $row;
-    }
-
-    public static function platformLocator(mixed $input, int $type): ?array
-    {
-        if ($input === null || $input === '') {
-            return null;
-        }
-        $id = MiniDramaLibrary::id($input);
-        if ($id === null || self::platformRecord($id, $type) === null) {
-            throw new InvalidArgumentException('请选择有效的平台素材库文件');
-        }
-        return ['platform_file_id' => $id];
-    }
-
     public static function platformImageSource(array $locator): array
     {
         if (isset($locator['static_path']) && self::staticPath($locator['static_path'])) {

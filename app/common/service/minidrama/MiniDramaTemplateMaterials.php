@@ -13,7 +13,7 @@ use think\facade\Db;
 
 final class MiniDramaTemplateMaterials
 {
-    public static function normalizeSlots(mixed $raw, array $images): array
+    private static function normalizeSlots(mixed $raw, array $images, ?array $sharedIds): array
     {
         if (!is_array($raw) || !array_is_list($raw) || count($raw) > 30) {
             throw new InvalidArgumentException('模板素材分类格式无效');
@@ -21,18 +21,22 @@ final class MiniDramaTemplateMaterials
         $slots = [];
         $assigned = [];
         $hasProduct = false;
-        foreach ($raw as $slot) {
+        foreach ($raw as $slotIndex => $slot) {
             if (!is_array($slot)) {
                 throw new InvalidArgumentException('模板素材分类格式无效');
             }
             $kind = $slot['kind'] ?? '';
             $name = $slot['name'] ?? '';
             $indices = $slot['image_indices'] ?? null;
+            $prebound = $sharedIds !== null && $kind !== 'reference';
             if (!in_array($kind, ['role', 'product', 'reference'], true)
                 || !is_string($name) || trim($name) === '' || mb_strlen(trim($name)) > 120
-                || !is_array($indices) || !array_is_list($indices) || $indices === []
+                || !is_array($indices) || !array_is_list($indices) || (!$prebound && $indices === [])
                 || count($indices) > ($kind === 'product' ? 20 : 1)) {
                 throw new InvalidArgumentException('模板素材分类的类型、名称或图片列表无效');
+            }
+            if ($prebound && (!is_int($sharedIds[$slotIndex] ?? null) || $sharedIds[$slotIndex] <= 0)) {
+                throw new InvalidArgumentException('模板未绑定共享角色或商品');
             }
             if ($kind === 'product') {
                 if ($hasProduct) throw new InvalidArgumentException('一个模板只能设置一个商品');
@@ -54,22 +58,29 @@ final class MiniDramaTemplateMaterials
 
     public static function supported(MiniDramaTemplate $template): bool
     {
-        $metadata = $template->legacyTemplate();
-        $images = $metadata['reference_images'] ?? [];
-        if (!is_array($images) || empty($metadata['material_slots'])) {
-            return false;
-        }
         try {
-            $slots = self::normalizeSlots($metadata['material_slots'], $images);
+            return self::slots($template, $template->legacyTemplate()) !== [];
         } catch (InvalidArgumentException) {
             return false;
         }
+    }
+
+    private static function slots(MiniDramaTemplate $template, array $metadata): array
+    {
+        $images = $metadata['reference_images'] ?? [];
+        $sharedIds = $metadata['shared_material_ids'] ?? [];
+        if (!is_array($images) || !is_array($sharedIds)) {
+            throw new InvalidArgumentException('模板素材配置无效');
+        }
         if ((int)$template['tenant_id'] === 0) {
             foreach (array_filter($images, 'is_array') as $image) {
-                if (!isset($image['platform_file_id']) && !isset($image['static_path'])) return false;
+                if (!isset($image['platform_file_id']) && !isset($image['static_path'])) {
+                    throw new InvalidArgumentException('平台模板素材归属无效');
+                }
             }
         }
-        return $slots !== [];
+        $shared = (int)$template['tenant_id'] === 0 || (int)$template['user_id'] === 0;
+        return self::normalizeSlots($metadata['material_slots'] ?? [], $images, $shared ? $sharedIds : null);
     }
 
     public static function prepare(int $user, int $templateId): array
@@ -78,11 +89,11 @@ final class MiniDramaTemplateMaterials
         $template = MiniDramaTemplates::available($user, $templateId);
         $ownerTenant = (int)$template['tenant_id'];
         $owner = (int)$template['user_id'];
-        if ($tenant <= 0 || ($ownerTenant !== 0 && $ownerTenant !== $tenant) || !self::supported($template)) {
+        $metadata = $template->legacyTemplate();
+        $slots = self::slots($template, $metadata);
+        if ($tenant <= 0 || ($ownerTenant !== 0 && $ownerTenant !== $tenant) || $slots === []) {
             throw new InvalidArgumentException('模板未配置素材分组');
         }
-        $metadata = $template->legacyTemplate();
-        $slots = self::normalizeSlots($metadata['material_slots'], $metadata['reference_images']);
         $shared = $ownerTenant === 0 || $owner === 0;
         $copiedImages = [];
         foreach ($slots as $slot) {
@@ -99,43 +110,20 @@ final class MiniDramaTemplateMaterials
 
         return Db::transaction(static function () use ($user, $tenant, $ownerTenant, $templateId, $template,
             $owner, $metadata, $slots, $files, $shared): array {
-            $sourceMedia = $shared && $ownerTenant > 0 && !isset($metadata['shared_material_ids'])
-                ? self::verifiedLegacySource($tenant, $user, true, $metadata, $metadata['reference_images'], true)
-                : null;
             // 素材复制可能涉及存储请求，在写入用户资料前确认模板仍为同一个版本。
             $locked = Db::name('minidrama_template')->where(['tenant_id' => $ownerTenant,
                 'user_id' => $owner, 'id' => $templateId, 'enabled' => 1])
                 ->whereNull('delete_time')->lock(true)->find();
-            if (!$locked || $locked['shots_json'] !== $template->getData('shots_json')
+            if (!$locked || $locked['form_schema_json'] !== $template->getData('form_schema_json')
+                || $locked['shots_json'] !== $template->getData('shots_json')
                 || $locked['script_template'] !== $template->getData('script_template')) {
                 throw new InvalidArgumentException('模板已变化，请刷新后重新使用');
-            }
-            $schema = json_decode($locked['form_schema_json'], flags: JSON_THROW_ON_ERROR);
-            if ($locked['form_schema_json'] !== $template->getData('form_schema_json')) {
-                // 另一个用户可能刚初始化共享资料。重用它，但拒绝其他模板变动。
-                $prior = json_decode($template->getData('form_schema_json'), flags: JSON_THROW_ON_ERROR);
-                $latestIds = $schema->legacy_template->shared_material_ids ?? null;
-                unset($schema->legacy_template->shared_material_ids, $prior->legacy_template->shared_material_ids);
-                if (!$shared || $latestIds === null || $schema != $prior) {
-                    throw new InvalidArgumentException('模板已变化，请刷新后重新使用');
-                }
-                $schema->legacy_template->shared_material_ids = $latestIds;
-                $metadata['shared_material_ids'] = (array)$latestIds;
-            }
-            $sharedItems = $shared ? self::sharedItems($ownerTenant, $metadata, $slots, $sourceMedia) : [];
-            if ($shared) {
-                $sharedIds = array_map(static fn(array $item): int => (int)$item['id'], $sharedItems);
-                if (($metadata['shared_material_ids'] ?? null) !== $sharedIds) {
-                    $schema->legacy_template->shared_material_ids = $sharedIds;
-                    Db::name('minidrama_template')->where('id', $templateId)->update([
-                        'form_schema_json' => json_encode($schema, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-                    ]);
-                }
             }
             $productId = null;
             $roleIds = [];
             $references = [];
             $bindings = [];
+            $slotBindings = [];
             foreach ($slots as $slotIndex => $slot) {
                 if ($slot['kind'] === 'reference') {
                     $ids = [$files[$slot['image_indices'][0]]];
@@ -144,7 +132,8 @@ final class MiniDramaTemplateMaterials
                     $references[$ids[0]] = array_replace($contents[0], ['name' => $slot['name']]);
                     $binding = ['label' => '图片', 'id' => $ids[0], 'name' => $slot['name']];
                 } else {
-                    $item = $shared ? $sharedItems[$slotIndex] : self::library($slot['kind'], $user, $tenant, $slot['name'],
+                    $item = $shared ? self::sharedItem($slot['kind'], $ownerTenant, $metadata['shared_material_ids'][$slotIndex])
+                        : self::library($slot['kind'], $user, $tenant, $slot['name'],
                         array_map(static fn(int $index): int => $files[$index], $slot['image_indices']));
                     $id = (int)$item['id'];
                     if ($slot['kind'] === 'product') {
@@ -157,6 +146,7 @@ final class MiniDramaTemplateMaterials
                 foreach ($slot['image_indices'] as $index) {
                     $bindings[$index] = $binding;
                 }
+                $slotBindings[$slotIndex] = $binding;
             }
 
             $names = (array)($metadata['source_image_names'] ?? []);
@@ -170,9 +160,13 @@ final class MiniDramaTemplateMaterials
                 $shot['role_ids'] = [];
                 $shot['use_product'] = false;
                 $shot['reference_file_ids'] = [];
+                $shotBindings = self::shotSlotBindings($metadata, $shot['key'], $slotBindings);
                 foreach (array_unique($indices) as $index) {
-                    $binding = $bindings[$index] ?? null;
-                    if ($binding === null) continue;
+                    if (isset($bindings[$index])) {
+                        $shotBindings[] = $bindings[$index];
+                    }
+                }
+                foreach ($shotBindings as $binding) {
                     if ($binding['label'] === '角色') $shot['role_ids'][] = $binding['id'];
                     if ($binding['label'] === '商品') $shot['use_product'] = true;
                     if ($binding['label'] === '图片') $shot['reference_file_ids'][] = $binding['id'];
@@ -186,10 +180,9 @@ final class MiniDramaTemplateMaterials
         });
     }
 
-    private static function verifiedLegacySource(int $tenant, int $user, bool $shared, array $metadata, array $locators,
-        bool $lock = false): MiniDramaLegacyTemplateMedia
+    private static function verifiedLegacySource(int $tenant, int $user, bool $shared, array $metadata, array $locators): void
     {
-        $legacy = MicroVideoWorkbenchRecords::owned($tenant, $user, 'template', (int)($metadata['source_id'] ?? 0), lock: $lock);
+        $legacy = MicroVideoWorkbenchRecords::owned($tenant, $user, 'template', (int)($metadata['source_id'] ?? 0));
         if ($shared && ($legacy['visibility'] !== 'tenant' || (int)$legacy['status'] !== 1)) {
             throw new InvalidArgumentException('原模板已停止租户共享，请重新核对素材');
         }
@@ -203,7 +196,6 @@ final class MiniDramaTemplateMaterials
                 throw new InvalidArgumentException('旧模板素材已变化，请核对后重新迁移');
             }
         }
-        return $media;
     }
 
     private static function copyImages(int $tenant, int $user, int $templateId, int $ownerTenant, int $sourceId, array $locators): array
@@ -226,71 +218,31 @@ final class MiniDramaTemplateMaterials
         return $files;
     }
 
-    /** The caller holds the template/source lock and writes these bindings with the template. */
-    public static function publishShared(int $tenant, array $metadata, array $slots, MiniDramaLegacyTemplateMedia $sourceMedia): array
+    private static function sharedItem(string $kind, int $tenant, int $id): array
     {
-        return array_map(static fn(array $item): int => (int)$item['id'], self::sharedItems($tenant, $metadata, $slots, $sourceMedia));
+        $table = $kind === 'role' ? 'minidrama_role' : 'minidrama_product';
+        $item = Db::name($table)->where(['tenant_id' => $tenant, 'user_id' => 0, 'id' => $id])
+            ->whereNull('delete_time')->field('id,name')->find();
+        if (!$item) {
+            throw new InvalidArgumentException('模板关联的共享角色或商品不存在');
+        }
+        return $item;
     }
 
-    private static function sharedItems(int $tenant, array $metadata, array $slots, ?MiniDramaLegacyTemplateMedia $sourceMedia): array
+    private static function shotSlotBindings(array $metadata, string $key, array $bindings): array
     {
-        $scope = ['tenant_id' => $tenant, 'user_id' => 0];
+        $indices = $metadata['shot_material_slots'][$key] ?? [];
+        if (!is_array($indices) || !array_is_list($indices)) {
+            throw new InvalidArgumentException('分镜素材列表无效');
+        }
         $items = [];
-        foreach ($slots as $slotIndex => $slot) {
-            $kind = $slot['kind'];
-            if ($kind === 'reference') {
-                continue;
+        foreach ($indices as $index) {
+            if (!is_int($index) || !isset($bindings[$index])) {
+                throw new InvalidArgumentException('分镜引用的模板素材不存在');
             }
-            $table = $kind === 'role' ? 'minidrama_role' : 'minidrama_product';
-            $id = $metadata['shared_material_ids'][$slotIndex] ?? null;
-            if ($id !== null) {
-                $item = Db::name($table)->where($scope + ['id' => MiniDramaLibrary::id($id)])->whereNull('delete_time')
-                    ->field('id,name')->find();
-                if (!$item) {
-                    throw new InvalidArgumentException('模板关联的共享角色或商品不存在');
-                }
-                $items[$slotIndex] = $item;
-                continue;
-            }
-            $fileIds = array_unique(array_map(static fn(int $index): int =>
-                self::sharedImage($tenant, $metadata['reference_images'][$index], $sourceMedia), $slot['image_indices']));
-            $items[$slotIndex] = self::createSharedItem($kind, $table, $scope, $slot['name'], $fileIds);
+            $items[] = $bindings[$index];
         }
         return $items;
-    }
-
-    private static function sharedImage(int $tenant, array $locator, ?MiniDramaLegacyTemplateMedia $sourceMedia): int
-    {
-        if ($tenant === 0 || isset($locator['static_path'])) {
-            $source = MiniDramaLegacyTemplateMedia::platformImageSource($locator);
-            return isset($locator['static_path']) ? MiniDramaLegacyTemplateAssetPublisher::publishBundledImage($source['uri'], $tenant)
-                : (int)$source['id'];
-        }
-        if ($sourceMedia === null) {
-            throw new InvalidArgumentException('缺少已核对的租户素材来源');
-        }
-        $source = $sourceMedia->managedSource((int)($locator['file_id'] ?? 0), FileEnum::IMAGE_TYPE);
-        return MiniDramaLegacyTemplateAssetPublisher::publishTenantImage($source, $tenant);
-    }
-
-    private static function createSharedItem(string $kind, string $table, array $scope, string $name, array $fileIds): array
-    {
-        $now = time();
-        $dates = ['create_time' => $now, 'update_time' => $now];
-        $record = $scope + $dates + ['name' => $name, 'description' => ''];
-        if ($kind === 'product') {
-            $record += ['brand' => '', 'specification' => '', 'selling_points' => '', 'demo_action' => ''];
-        }
-        $id = (int)Db::name($table)->insertGetId($record);
-        $coverId = null;
-        foreach ($fileIds as $fileId) {
-            $assetId = (int)Db::name('minidrama_asset')->insertGetId($scope + $dates + [
-                'target_kind' => $kind, 'target_id' => $id, 'file_id' => $fileId,
-            ]);
-            $coverId ??= $assetId;
-        }
-        Db::name($table)->where('id', $id)->update(['cover_asset_id' => $coverId]);
-        return ['id' => $id, 'name' => $name];
     }
 
     private static function originalShotIndices(array $metadata, string $key): array
