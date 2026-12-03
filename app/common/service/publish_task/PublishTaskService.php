@@ -261,6 +261,31 @@ final class PublishTaskService
         return ['schema' => $share['schema']];
     }
 
+    public static function xiaohongshuShare(string $token): array
+    {
+        $context = self::noticeContext($token);
+        if ($context === null) {
+            throw new InvalidArgumentException('任务链接无效或已不可用');
+        }
+        [$task, , $runId, $staffId] = $context;
+        if (!in_array('xiaohongshu', json_decode($task->platforms, true, flags: JSON_THROW_ON_ERROR), true)) {
+            throw new InvalidArgumentException('此任务未选择小红书');
+        }
+        $tenantId = (int)request()->tenantId;
+        $materials = PublishTaskMaterialService::readExisting(
+            $tenantId, (int)$task->user_id, $runId, $staffId, 'xiaohongshu'
+        );
+        if (!empty($materials['video']['url'])) {
+            $content = ['type' => 'video', 'video' => $materials['video']['url']];
+        } elseif (!empty($materials['finished_image']['url'])) {
+            $content = ['type' => 'normal', 'images' => [$materials['finished_image']['url']]];
+        } else {
+            throw new InvalidArgumentException('请先领取小红书图片或视频素材');
+        }
+        return (new \app\common\service\xiaohongshu\XiaohongshuH5ShareService())
+            ->createShare($content);
+    }
+
     private static function noticeContext(string $token): ?array
     {
         $tenantId = (int)(request()->tenantId ?? 0);

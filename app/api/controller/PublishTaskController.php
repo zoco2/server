@@ -15,7 +15,7 @@ use Throwable;
 /** 提供当前登录用户的任务发布和查询接口，由框架默认路由分发。 */
 final class PublishTaskController extends BaseApiController
 {
-    public array $notNeedLogin = ['detail', 'douyinShare', 'assignMaterial'];
+    public array $notNeedLogin = ['detail', 'douyinShare', 'xiaohongshuShare', 'assignMaterial'];
 
     /** GET /api/publish_task/detail：打开员工收到的任务。 */
     public function detail()
@@ -99,6 +99,25 @@ final class PublishTaskController extends BaseApiController
             Log::channel('mns')->error(sprintf('[publish_task] douyinShare ref=%s tenant=%d exception=%s at %s:%d',
                 $reference, (int)$this->request->tenantId, get_class($e), basename($e->getFile()), $e->getLine()));
             $response = $this->fail('暂时无法准备抖音分享，请联系管理员并提供排查编号 ' . $reference);
+        }
+        return $response->header(['Cache-Control' => 'private, no-store']);
+    }
+
+    /** 为员工已领取的小红书素材生成分享参数。 */
+    public function xiaohongshuShare()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+        $token = $this->request->post('token');
+        try {
+            $response = $this->data(PublishTaskService::xiaohongshuShare(is_string($token) ? $token : ''));
+        } catch (InvalidArgumentException | ShareServiceException $e) {
+            $response = $this->fail($e->getMessage());
+        } catch (Throwable $e) {
+            Log::channel('mns')->error(sprintf('[publish_task] xiaohongshuShare tenant=%d exception=%s at %s:%d',
+                (int)$this->request->tenantId, get_class($e), basename($e->getFile()), $e->getLine()));
+            $response = $this->fail('暂时无法准备小红书分享，请重试或联系管理员检查分享配置');
         }
         return $response->header(['Cache-Control' => 'private, no-store']);
     }
