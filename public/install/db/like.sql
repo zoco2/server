@@ -1232,6 +1232,11 @@ VALUES
 (@core_power_market_id, 'A', '商品类型', '', 0, 'power.market/types', '', '', '', '', 0, 0, 0, '', 'core', 'core_power_market_types', 1, 1782604800, 1782604800),
 (@core_power_market_id, 'A', '同步上游价格', '', 0, 'power.market/sync', '', '', '', '', 0, 0, 0, '', 'core', 'core_power_market_sync', 1, 1782604800, 1782604800);
 INSERT INTO `la_system_menu` (`pid`, `type`, `name`, `icon`, `sort`, `perms`, `paths`, `component`, `selected`, `params`, `is_cache`, `is_show`, `is_disable`, `app_code`, `source`, `source_menu_key`, `is_core`, `create_time`, `update_time`)
+VALUES (@core_power_mall_id, 'C', 'Model Hub 目录', 'el-icon-Connection', 94, 'power.model_hub/catalog', 'model-hub', 'power_mall/model_hub', '', '', 0, 1, 0, '', 'core', 'core_platform_model_hub_catalog', 1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP());
+SET @core_platform_model_hub_catalog_id := LAST_INSERT_ID();
+INSERT INTO `la_system_menu` (`pid`, `type`, `name`, `icon`, `sort`, `perms`, `paths`, `component`, `selected`, `params`, `is_cache`, `is_show`, `is_disable`, `app_code`, `source`, `source_menu_key`, `is_core`, `create_time`, `update_time`)
+VALUES (@core_platform_model_hub_catalog_id, 'A', '同步模型与 SKU', '', 0, 'power.model_hub/sync', '', '', '', '', 0, 0, 0, '', 'core', 'core_platform_model_hub_catalog_sync', 1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP());
+INSERT INTO `la_system_menu` (`pid`, `type`, `name`, `icon`, `sort`, `perms`, `paths`, `component`, `selected`, `params`, `is_cache`, `is_show`, `is_disable`, `app_code`, `source`, `source_menu_key`, `is_core`, `create_time`, `update_time`)
 VALUES (@core_power_mall_id, 'C', '支付配置', 'el-icon-CreditCard', 90, 'power.pay_way/getPayWay', 'pay-config', 'power_mall/pay_config/index', '', '', 0, 1, 0, '', 'core', 'core_power_mall_pay_config', 1, 1782604800, 1782604800);
 SET @core_power_pay_config_id := LAST_INSERT_ID();
 INSERT INTO `la_system_menu` (`pid`, `type`, `name`, `icon`, `sort`, `perms`, `paths`, `component`, `selected`, `params`, `is_cache`, `is_show`, `is_disable`, `app_code`, `source`, `source_menu_key`, `is_core`, `create_time`, `update_time`)

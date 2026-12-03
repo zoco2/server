@@ -70,17 +70,24 @@ class AuthMiddleware
         }
         $marketPricingAction = in_array($accessUri, ['power.market/pricingrules', 'power.market/previewpricing', 'power.market/applypricing'], true);
         if ($marketPricingAction) $accessUri = 'power.market/saveprices';
+        $modelHubCatalog = str_starts_with(str_replace('_', '', $accessUri), 'power.modelhub/');
+        if ($modelHubCatalog) {
+            $accessUri = str_replace('_', '', $accessUri);
+        }
         // 全部路由
         $allUri = $this->formatUrl($adminAuthCache->getAllUri());
 
         // 判断该当前访问的uri是否存在，不存在无需验证
-        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !in_array($accessUri, $allUri)) {
+        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !$modelHubCatalog && !in_array($accessUri, $allUri)) {
             return $next($request);
         }
 
         // 当前管理员拥有的路由权限
         $AdminUris = $adminAuthCache->getAdminUri() ?? [];
         $AdminUris = $this->formatUrl($AdminUris);
+        if ($modelHubCatalog) {
+            $AdminUris = str_replace('_', '', $AdminUris);
+        }
 
         $canAssignInviteCodes = in_array('merchant.invitecode/assigntenant', $AdminUris, true);
         if ($accessUri === 'merchant.invitecode/generate' && $request->post('tenant_id') !== null

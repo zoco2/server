@@ -23,7 +23,7 @@ final class ModelHubImageClient extends ModelHubBillingClient
     /** 按供应商和模型列出可选分辨率，且每个选项都有可结算的 SKU。 */
     public function textImageModels(): array
     {
-        $catalog = $this->catalog();
+        $catalog = ModelHubCatalogService::snapshot($this);
         $priced = [];
         foreach ($catalog['skus'] as $sku) {
             if (($sku['capability'] ?? null) === 'image' && ($sku['enabled'] ?? false) === true
@@ -52,7 +52,8 @@ final class ModelHubImageClient extends ModelHubBillingClient
                 }
                 $rates = $priced[$model];
                 $sizes = array_values(array_unique(array_filter($sizes, static fn($size): bool =>
-                    self::isSize($size) && (isset($rates['']) || isset($rates[strtolower($size)])))));
+                    self::isSize($size) && (isset($rates['']) || isset($rates[strtolower($size)]))
+                    && ModelHubCatalogService::hasMediaQuote($catalog, 'image', $provider, $model, $size))));
                 if ($sizes !== []) {
                     $modelOffer = [
                         'provider' => $provider,

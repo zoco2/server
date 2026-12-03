@@ -8,6 +8,7 @@ use app\common\model\ai\ModelHubCall;
 use app\common\model\minidrama\MiniDramaAsset;
 use app\common\model\minidrama\MiniDramaJob;
 use app\common\service\model_hub\ModelHubBillingClient;
+use app\common\service\model_hub\ModelHubCatalogService;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubMediaSettlement;
 use app\common\service\model_hub\ModelHubMediaWebhook;
@@ -29,7 +30,7 @@ final class MiniDramaRoleImages
         $role = MiniDramaLibrary::role($user, $roleId);
         $referenceUrl = self::referenceUrl($user, $roleId, $threeView, $referenceAssetId);
         self::prompt((string)$role['description'], $threeView, $referenceUrl !== null);
-        $quote = self::findQuote(ModelHubImageClient::configured(), $provider, $model, $size, $referenceUrl !== null);
+        $quote = self::findQuote(ModelHubImageClient::configured(), $provider, $model, $size, $referenceUrl !== null, localEstimate: true);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
             'three_view' => $threeView,
@@ -515,10 +516,23 @@ final class MiniDramaRoleImages
         return $prompt;
     }
 
-    public static function findQuote(ModelHubImageClient $client, string $provider, string $model, string $size, bool $withReference): array
+    public static function findQuote(ModelHubImageClient $client, string $provider, string $model, string $size, bool $withReference,
+        bool $localEstimate = false): array
     {
         $client->requireAvailableSize($provider, $model, $size, $withReference);
-        return $client->quote($provider, ['capability' => 'image', 'model' => $model, 'size' => $size, 'n' => 1]);
+        $spec = ['capability' => 'image', 'model' => $model, 'size' => $size, 'n' => 1];
+        if ($localEstimate) {
+            return ModelHubCatalogService::quote($provider, $spec, $client);
+        }
+        $quote = $client->quote($provider, $spec);
+        if (array_key_exists('media_quotes', ModelHubCatalogService::cached())) {
+            $estimate = ModelHubCatalogService::quote($provider, $spec, $client);
+            if ($quote['estimated_amount_nano'] !== $estimate['estimated_amount_nano']
+                || $quote['sku_id'] !== $estimate['sku_id'] || $quote['price_version'] !== $estimate['price_version']) {
+                throw new InvalidArgumentException('Model Hub 报价已更新，请在平台同步模型与 SKU 后重新报价');
+            }
+        }
+        return $quote;
     }
 
     private static function replayCall(MiniDramaJob $job, int $roleId, string $provider, string $model, string $size, bool $threeView, ?int $referenceAssetId): ModelHubCall
