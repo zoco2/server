@@ -521,16 +521,14 @@ final class MiniDramaRoleImages
     {
         $client->requireAvailableSize($provider, $model, $size, $withReference);
         $spec = ['capability' => 'image', 'model' => $model, 'size' => $size, 'n' => 1];
+        $estimate = ModelHubCatalogService::quote($provider, $spec, $client);
         if ($localEstimate) {
-            return ModelHubCatalogService::quote($provider, $spec, $client);
+            return $estimate;
         }
         $quote = $client->quote($provider, $spec);
-        if (array_key_exists('media_quotes', ModelHubCatalogService::cached())) {
-            $estimate = ModelHubCatalogService::quote($provider, $spec, $client);
-            if ($quote['estimated_amount_nano'] !== $estimate['estimated_amount_nano']
-                || $quote['sku_id'] !== $estimate['sku_id'] || $quote['price_version'] !== $estimate['price_version']) {
-                throw new InvalidArgumentException('Model Hub 报价已更新，请在平台同步模型与 SKU 后重新报价');
-            }
+        if ($quote['estimated_amount_nano'] !== $estimate['estimated_amount_nano']
+            || $quote['sku_id'] !== $estimate['sku_id'] || $quote['price_version'] !== $estimate['price_version']) {
+            throw new InvalidArgumentException('Model Hub 报价已更新，请在平台同步模型与 SKU 后重新报价');
         }
         return $quote;
     }

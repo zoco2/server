@@ -24,20 +24,9 @@ final class ModelHubImageClient extends ModelHubBillingClient
     public function textImageModels(): array
     {
         $catalog = ModelHubCatalogService::snapshot($this);
-        $priced = [];
-        foreach ($catalog['skus'] as $sku) {
-            if (($sku['capability'] ?? null) === 'image' && ($sku['enabled'] ?? false) === true
-                && is_string($sku['model'] ?? null) && is_string($sku['variant'] ?? null)) {
-                $priced[$sku['model']][strtolower($sku['variant'])] = true;
-            }
-        }
-
         $models = [];
         foreach ($catalog['models'] as $entry) {
             $model = $entry['id'] ?? null;
-            if (!is_string($model) || !isset($priced[$model])) {
-                continue;
-            }
             foreach ((array)($entry['providers'] ?? []) as $offer) {
                 $provider = $offer['id'] ?? null;
                 $metadata = $offer['model_metadata']['image'] ?? [];
@@ -50,10 +39,8 @@ final class ModelHubImageClient extends ModelHubBillingClient
                 if (!is_array($sizes) || !array_is_list($sizes)) {
                     continue;
                 }
-                $rates = $priced[$model];
                 $sizes = array_values(array_unique(array_filter($sizes, static fn($size): bool =>
-                    self::isSize($size) && (isset($rates['']) || isset($rates[strtolower($size)]))
-                    && ModelHubCatalogService::hasMediaQuote($catalog, 'image', $provider, $model, $size))));
+                    self::isSize($size) && ModelHubCatalogService::hasMediaQuote($catalog, 'image', $provider, $model, $size))));
                 if ($sizes !== []) {
                     $modelOffer = [
                         'provider' => $provider,

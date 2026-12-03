@@ -53,21 +53,19 @@ class ModelHubBillingClient
             && is_string($model) && preg_match('/\A[a-zA-Z0-9._:-]{1,160}\z/', $model) === 1;
     }
 
-    public function catalog(bool $includeMediaQuotes = false): array
+    public function catalog(): array
     {
-        $path = '/billing/catalog' . ($includeMediaQuotes ? '?include_media_quotes=1' : '');
         try {
-            $response = Requests::get($this->baseUrl . $path, $this->headers(), ['max_bytes' => 4 * 1024 * 1024] + self::options());
+            $response = Requests::get($this->baseUrl . '/billing/catalog', $this->headers(), ['max_bytes' => 4 * 1024 * 1024] + self::options());
         } catch (RequestException $e) {
             throw new RuntimeException('无法连接 Model Hub 获取计费目录', 0, $e);
         }
         if ((int)$response->status_code !== 200) {
             throw new RuntimeException('读取 Model Hub 计费目录失败（HTTP ' . (int)$response->status_code . '）');
         }
-        // 在 JSON 类型层面区分空列表和空对象，损坏的快照不能覆盖本地目录。
+        // 在 JSON 类型层面区分空列表和空对象，损坏的返回不能覆盖本地目录。
         $catalog = json_decode($response->body);
-        if (!is_array($catalog->models ?? null) || !is_array($catalog->skus ?? null)
-            || (property_exists($catalog, 'media_quotes') && !is_array($catalog->media_quotes))) {
+        if (!is_array($catalog->models ?? null) || !is_array($catalog->skus ?? null)) {
             throw new RuntimeException('Model Hub 计费目录格式无效');
         }
         return json_decode($response->body, true, flags: JSON_THROW_ON_ERROR);

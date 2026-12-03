@@ -38,7 +38,7 @@ namespace WpOrg\Requests {
             if ($url === 'https://hub.test/v1/images/tasks') {
                 return ($GLOBALS['modelHubImageLookup'])($headers, $options);
             }
-            if ($url === 'https://hub.test/v1/billing/catalog?include_media_quotes=1') {
+            if ($url === 'https://hub.test/v1/billing/catalog') {
                 return ($GLOBALS['modelHubImageCatalog'])($headers, $options);
             }
             return ($GLOBALS['modelHubGet'])($url, $headers, $options);
@@ -232,6 +232,7 @@ namespace {
     $chargeCalls = [];
     $quoteNano = 100_000_000;
     $quoteStatus = 200;
+    $quoteVersion = 7;
     $jsonResponse = static function (int $status, array $body): Response {
         $response = new Response();
         $response->status_code = $status;
@@ -240,13 +241,13 @@ namespace {
         return $response;
     };
     $GLOBALS['modelHubQuote'] = static function (array $headers, string $body, array $options)
-        use (&$quoteCalls, &$quoteNano, &$quoteStatus, $jsonResponse): Response {
+        use (&$quoteCalls, &$quoteNano, &$quoteStatus, &$quoteVersion, $jsonResponse): Response {
         $headers = array_change_key_case($headers);
         $spec = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         $quoteCalls[] = [$headers, $spec, $options];
         return $jsonResponse($quoteStatus, [
             'estimated_amount_nano' => (string)$quoteNano, 'sku_id' => 'sku_' . $spec['capability'],
-            'price_version' => 7, 'provider' => $headers['x-model-hub-provider'] ?? '',
+            'price_version' => $quoteVersion, 'provider' => $headers['x-model-hub-provider'] ?? '',
         ]);
     };
     $bill = static function (string $id, string $requestId, string $status, ?int $nano = null): array {
@@ -472,8 +473,16 @@ PROMPT;
         $selectedImage = $imageInput + ['provider' => 'ark', 'model' => $selectedModel, 'size' => '1.5K'];
         $imageOffer = static fn(string $id, string $name, array $metadata = []): array =>
             ['id' => $id, 'name' => $name, 'capabilities' => ['image'], 'model_metadata' => ['image' => $metadata]];
-        $imageSKU = static fn(string $model, string $variant = '', bool $enabled = true): array =>
-            ['model' => $model, 'capability' => 'image', 'variant' => $variant, 'enabled' => $enabled];
+        $rate = static fn(string $metric, int $nano): array => ['metric' => $metric, 'price_nano' => (string)$nano];
+        $sku = static fn(string $capability, string $model, string $variant, array $rates): array => [
+            'id' => 'sku_' . $capability . ($variant === '' ? '' : '_' . $variant),
+            'model' => $model, 'capability' => $capability, 'variant' => $variant,
+            'enabled' => true, 'version' => 7, 'rates' => $rates,
+        ];
+        $imageSKU = static fn(string $model, int $nano): array => $sku('image', $model, '', [$rate('images', $nano)]);
+        $imageExactSKU = $sku('image', 'qwen-image-3.0-pro', '1536x1536', [
+            $rate('images', 250_000_000), $rate('images_large', 500_000_000),
+        ]) + ['image_large_above_pixels' => 2_250_000];
         $imageCatalog = [
             'models' => [
                 ['id' => $selectedModel, 'providers' => [$imageOffer('ark', '火山方舟')]],
@@ -483,8 +492,7 @@ PROMPT;
                 ['id' => 'unknown-image', 'providers' => [$imageOffer('ark', '火山方舟')]],
                 ['id' => 'unpriced-image', 'providers' => [$imageOffer('ark', '火山方舟', ['limits' => ['sizes' => ['1024x1024']]])]],
             ],
-            'skus' => [$imageSKU($selectedModel), $imageSKU('qwen-image-3.0-pro', '1536x1536'),
-                $imageSKU('qwen-image-3.0-pro', '2048x2048', false), $imageSKU('unknown-image')],
+            'skus' => [$imageSKU($selectedModel, 120_000_000), $imageExactSKU, $imageSKU('unknown-image', 120_000_000)],
         ];
         $imageCatalogGets = 0;
         $GLOBALS['modelHubImageCatalog'] = static function (array $headers, array $options) use (&$imageCatalog, &$imageCatalogGets, $jsonResponse): Response {
@@ -499,6 +507,16 @@ PROMPT;
             ['provider' => 'ark', 'provider_name' => '火山方舟', 'model' => $selectedModel, 'sizes' => ['1K', '1.5K', '2K']],
             ['provider' => 'bailian', 'provider_name' => '阿里云百炼', 'model' => 'qwen-image-3.0-pro', 'sizes' => ['1536x1536']],
         ], '按供应商提供网关分辨率和已启用的 SKU，仅给已知旧模型补预设');
+        $beforeImagePreviewQuotes = count($quoteCalls);
+        check(ModelHubCatalogService::quote('ark', [
+            'capability' => 'image', 'model' => $selectedModel, 'size' => '1K',
+        ]) === ['estimated_amount_nano' => 120_000_000, 'sku_id' => 'sku_image', 'price_version' => 7, 'provider' => 'ark'],
+            '生图规格无独立 SKU 时使用目录默认单价');
+        check(ModelHubCatalogService::quote('bailian', [
+            'capability' => 'image', 'model' => 'qwen-image-3.0-pro', 'size' => '1536x1536',
+        ]) === ['estimated_amount_nano' => 500_000_000, 'sku_id' => 'sku_image_1536x1536', 'price_version' => 7, 'provider' => 'bailian']
+            && count($quoteCalls) === $beforeImagePreviewQuotes,
+            '本地报价精确匹配生图规格，按网关大图档上限预占');
         $imageRows = $db->name('model_hub_call')->count();
         foreach ([['provider' => null], ['size' => ['1K']], ['size' => '0x720'], ['model' => 'unknown-image'], ['size' => '4K'],
             ['provider' => 'bailian'], ['provider' => 'bailian', 'model' => 'qwen-image-3.0-pro', 'size' => '2048x2048']] as $invalidSpec) {
@@ -667,7 +685,11 @@ PROMPT;
         check($send([], method: 'GET', path: $modelsPath)['code'] === 0
             && $send([], $token, path: $modelsPath)['msg'] === '仅支持 GET 请求' && $imageCatalogGets === $beforeVideoCatalog,
             '仅登录用户可用 GET 加载视频规格');
-        $imageCatalog = ['models' => $catalog, 'skus' => []];
+        $videoSKUs = [
+            $sku('video', 'shared.video', '', [$rate('video_seconds', 7_500_000)]),
+            $sku('video', 'shared.video', '720p', [$rate('video_seconds', 600_000_000)]),
+        ];
+        $imageCatalog = ['models' => $catalog, 'skus' => $videoSKUs];
         ModelHubCatalogService::sync();
         $catalogResponse = $send([], $token, 'GET', path: $modelsPath)['data'];
         check($catalogResponse['models'] === [
@@ -675,6 +697,11 @@ PROMPT;
             ['provider' => 'ark', 'provider_name' => 'ARK', 'model' => 'shared.video', 'sizes' => ['864x480'], 'min_seconds' => 4, 'max_seconds' => 15],
         ] && $imageCatalogGets === $beforeVideoCatalog + 1,
             '从网关目录逐个供应商返回支持文生视频且规格完整的模型');
+        $videoSpec = ['capability' => 'video', 'model' => 'shared.video', 'size' => '720x1280', 'seconds' => 5];
+        $beforeVideoPreviewQuotes = count($quoteCalls);
+        check(ModelHubCatalogService::quote('bailian', $videoSpec) === [
+            'estimated_amount_nano' => 3_000_000_000, 'sku_id' => 'sku_video_720p', 'price_version' => 7, 'provider' => 'bailian',
+        ] && count($quoteCalls) === $beforeVideoPreviewQuotes, '竖屏按同档分辨率精确匹配 SKU 并在本地按秒计算预占');
         $catalogSource = $GLOBALS['modelHubImageCatalog'];
         $GLOBALS['modelHubImageCatalog'] = static fn() => $jsonResponse(401, ['error' => ['code' => 'invalid_api_key']]);
         try {
@@ -1061,11 +1088,7 @@ PROMPT;
 
         $imageCatalog = [
             'models' => [['id' => $selectedModel, 'providers' => [$imageOffer('ark', '火山方舟')]]],
-            'skus' => [$imageSKU($selectedModel)],
-            'media_quotes' => [[
-                'capability' => 'image', 'provider' => 'ark', 'model' => $selectedModel, 'size' => '',
-                'sku_id' => 'sku_image', 'price_version' => 7, 'amounts_nano' => [1 => '30000000'],
-            ]],
+            'skus' => [$imageSKU($selectedModel, 30_000_000)],
         ];
         ModelHubCatalogService::sync();
         $roleOptions = ['role_id' => $role['id'], 'provider' => 'ark', 'model' => $selectedModel, 'size' => '1.5K'];
@@ -1090,6 +1113,11 @@ PROMPT;
             && count($httpCalls) === $beforeStaleImage && $imageBalance() === $initialLibraryBalance
             && $db->name('minidrama_job')->count() === 0, '缓存中的生图价格与实时报价不一致时不扣款或发起任务');
         $quoteNano = 30_000_000;
+        $quoteVersion = 8;
+        check($send($roleOptions + ['request_id' => 'image-stale-version'], $token, path: $mini . 'generateRoleImage')['code'] === 0
+            && count($httpCalls) === $beforeStaleImage && $imageBalance() === $initialLibraryBalance
+            && $db->name('minidrama_job')->count() === 0, '缓存中的生图 SKU 版本与网关不一致时不创建任务');
+        $quoteVersion = 7;
         $callCount = $db->name('model_hub_call')->count();
         $beforeSubmit = count($httpCalls);
         $db->execute("CREATE TRIGGER minidrama_job_abort BEFORE INSERT ON la_minidrama_job
@@ -1705,15 +1733,7 @@ PROMPT;
         $shotPosts = count($httpCalls);
         $shotCallCount = $db->name('model_hub_call')->count();
         $imageCatalog['models'] = array_merge($imageCatalog['models'], $catalog);
-        foreach (['bailian' => ['1280x720', '720x1280'], 'ark' => ['864x480']] as $provider => $sizes) {
-            foreach ($sizes as $size) {
-                $range = $provider === 'ark' ? range(4, 15) : range(2, 30);
-                $imageCatalog['media_quotes'][] = [
-                    'capability' => 'video', 'provider' => $provider, 'model' => 'shared.video', 'size' => $size,
-                    'sku_id' => 'sku_video', 'price_version' => 7, 'amounts_nano' => array_fill_keys($range, '30000000'),
-                ];
-            }
-        }
+        $imageCatalog['skus'] = array_merge($imageCatalog['skus'], $videoSKUs);
         ModelHubCatalogService::sync();
         check($send([], $token, 'GET', path: $mini . 'videoModels')['data']['models'] === $catalogResponse['models']
             && $send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job'] === null,
@@ -1731,6 +1751,11 @@ PROMPT;
             && count($httpCalls) === $shotPosts && $db->name('model_hub_call')->count() === $shotCallCount,
             '报价变化须重新确认，旧报价不会预占或发起生成');
         $quoteNano = 30_000_000;
+        $quoteVersion = 8;
+        check($send($shotSubmit, $token, path: $mini . 'generateShotVideo')['code'] === 0
+            && count($httpCalls) === $shotPosts && $db->name('model_hub_call')->count() === $shotCallCount,
+            '视频报价金额相同但 SKU 版本变化时也要重新确认');
+        $quoteVersion = 7;
         $replies[] = [202, 'req_shot_video', '', ['id' => 'vid_shot', 'status' => 'queued']];
         $shotReply = $send($shotSubmit, $token, path: $mini . 'generateShotVideo');
         check($shotReply['code'] === 1, '分镜生成提交失败：' . $shotReply['msg']);
@@ -1967,6 +1992,19 @@ PROMPT;
         $own->save(['reason' => 'reviewed']);
         check(ModelHubCall::findOrEmpty($data['call_id'])['reason'] === 'reviewed',
             '分表租户能更新共享表中的本租户调用单');
+
+        $seedance = 'doubao-seedance-2-0-260128';
+        $imageCatalog['models'][] = ['id' => $seedance, 'providers' => [
+            $offer('ark', ['sizes' => ['864x480', '1280x720'], 'min_seconds' => 4, 'max_seconds' => 15]),
+        ]];
+        $imageCatalog['skus'][] = $sku('video', $seedance, '', [$rate('video_output_tokens', 46_000_000_000)]);
+        ModelHubCatalogService::sync();
+        $beforeSeedanceQuotes = count($quoteCalls);
+        check(ModelHubCatalogService::quote('ark', [
+            'capability' => 'video', 'model' => $seedance, 'size' => '1280x720', 'seconds' => 5,
+        ]) === ['estimated_amount_nano' => 7_075_214_000, 'sku_id' => 'sku_video', 'price_version' => 7, 'provider' => 'ark']
+            && count($quoteCalls) === $beforeSeedanceQuotes,
+            'Seedance 使用默认 SKU 与 720P 档位估算 Token，金额与网关纳元报价一致');
     } finally {
         $cache->clear();
         if (is_dir($cachePath)) {
