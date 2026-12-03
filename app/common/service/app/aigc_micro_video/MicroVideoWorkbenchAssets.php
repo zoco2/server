@@ -24,8 +24,19 @@ final class MicroVideoWorkbenchAssets
     {$path=ltrim((string)parse_url($input,PHP_URL_PATH),'/');if(!str_starts_with($path,'uploads/')||preg_match('#(^|/)\.{1,2}(/|$)|[\\\\%\x00-\x20]#',$path))throw new InvalidArgumentException('素材路径无效');return $path;}
     private static function stored(int $tenant,array $row): array
     {
-        $storage=array_intersect_key($row,array_flip(['storage_scope','storage_engine','storage_domain']));$config=StorageConfigService::getStoredFileConfig($tenant,(string)($storage['storage_scope']??''),(string)($storage['storage_engine']??''));$storage['storage_scope']=($storage['storage_scope']??'')?:($config['scope']??'tenant');$storage['storage_engine']=($storage['storage_engine']??'')?:($config['default']??'local');$storage['storage_domain']=$storage['storage_domain']??'';
+        $storage=self::storage($tenant,$row);
         $uri=(string)$row['uri'];$url=$storage['storage_engine']==='local'?'/'.$uri:FileService::getFileUrlByStorage($uri,$storage['storage_scope'],$storage['storage_engine'],$storage['storage_domain']);return ['uri'=>$uri,'url'=>$url]+$storage;
+    }
+
+    private static function storage(int $tenant, array $row): array
+    {
+        $scope = (string)($row['storage_scope'] ?? '');
+        $engine = (string)($row['storage_engine'] ?? '');
+        $config = StorageConfigService::getStoredFileConfig($tenant, $scope, $engine);
+        return [
+            'storage_scope' => $scope ?: $config['scope'], 'storage_engine' => $engine ?: $config['default'],
+            'storage_domain' => (string)($row['storage_domain'] ?? ''),
+        ];
     }
     public static function decorative(int $tenant,int $user,string $input,bool $video=false): string
     {
@@ -46,6 +57,13 @@ final class MicroVideoWorkbenchAssets
         $kind=MicroVideoWorkbenchPolicy::kind((string)($p['kind']??''));if($kind==='project')throw new InvalidArgumentException('请选择模板、角色或商品素材');$r=MicroVideoWorkbenchRecords::owned($tenant,$user,$kind,(int)($p['id']??0));$body=MicroVideoStore::json($r['body_json']);$index=(int)($p['image_index']??0);$images=(array)($body['images']??[]);if(!isset($images[$index]))throw new InvalidArgumentException('所选资料尚未添加图片');
         if((int)$r['user_id']===$user)return MicroVideoWorkbenchRecords::publicAsset(MicroVideoMedia::validateImages($tenant,$user,[$images[$index]],1)[0]);$images=(int)$r['user_id']>0?MicroVideoMedia::validateImages($tenant,(int)$r['user_id'],[$images[$index]],1):self::catalogImages($tenant,[$images[$index]]);return MicroVideoWorkbenchRecords::publicAsset(self::copy($tenant,$user,'catalog',(int)$r['id'],$images[0]));
     }
+
+    /** The caller resolves the asset from an authorized platform template. */
+    public static function copyPlatformTemplateImage(int $tenant, int $user, int $templateId, array $source): array
+    {
+        return self::copy($tenant, $user, 'minidrama_template', $templateId, $source, sourceTenant: 0);
+    }
+
     public static function cloneBody(int $tenant,int $user,int $recordId,array $body,int $sourceOwner=0): array
     {
         foreach($body as $key=>$value){
@@ -63,18 +81,58 @@ final class MicroVideoWorkbenchAssets
     {self::sourceAvailable($tenant,$user);return AigcShortDramaService::subjectLibraryLists($tenant,$user,$p,false);}
     public static function importSubject(int $tenant,int $user,int $id): array
     {self::sourceAvailable($tenant,$user);$source=AigcShortDramaService::agentSubjectReference($tenant,$user,$id);$source['uri']=$source['image_uri'];return MicroVideoWorkbenchRecords::publicAsset(self::copy($tenant,$user,'subject',$id,$source));}
-    private static function copy(int $tenant,int $user,string $kind,int $id,array $source,int $type=FileEnum::IMAGE_TYPE): array
+    private static function copy(int $tenant,int $user,string $kind,int $id,array $source,int $type=FileEnum::IMAGE_TYPE,?int $sourceTenant=null): array
     {
         if($user<=0)throw new InvalidArgumentException('请使用用户创作入口引用共享素材');$identity=MicroVideoWorkbenchPolicy::hash(array_intersect_key($source,array_flip(['uri','storage_scope','storage_engine','storage_domain'])));$where=['tenant_id'=>$tenant,'user_id'=>$user,'source_kind'=>$kind,'source_id'=>$id,'source_hash'=>$identity];$prior=MicroVideoWorkbenchRecords::table('asset')->where($where)->find();
         if($prior){$img=MicroVideoStore::json($prior['image_json']);try{return self::sourceAsset($tenant,$user,(string)$img['uri'],$type);}catch(\Throwable){/* An intentionally deleted private copy can be restored from the still authorized source. */}}
         $lock=fopen(runtime_path().'micro_workbench_asset_'.hash('sha256',MicroVideoStore::encode($where)).'.lock','c');if(!$lock||!flock($lock,LOCK_EX)){if($lock)fclose($lock);throw new InvalidArgumentException('素材复制繁忙，请稍后重试');}
         try{$again=MicroVideoWorkbenchRecords::table('asset')->where($where)->find();if($again){try{return self::sourceAsset($tenant,$user,(string)MicroVideoStore::json($again['image_json'])['uri'],$type);}catch(\Throwable){}}
-            $video=$type===FileEnum::VIDEO_TYPE;$bytes=self::bytes($tenant,$source,$video?268435456:10485760);
+            $video=$type===FileEnum::VIDEO_TYPE;$bytes=self::bytes($sourceTenant??$tenant,$source,$video?268435456:10485760);
             if($video){$extension=strtolower(pathinfo((string)$source['uri'],PATHINFO_EXTENSION));$stored=AigcVideoAssetService::persistGeneratedVideo('data:video/'.(in_array($extension,['mp4','webm','mov','m4v'],true)?$extension:'mp4').';base64,'.base64_encode($bytes),$tenant,$user);}
             else{$info=@getimagesizefromstring($bytes);if(!$info||!in_array($info['mime']??'',['image/png','image/jpeg','image/webp','image/gif'],true))throw new InvalidArgumentException('源素材不是可用图片');$stored=AigcImageAssetService::persistGeneratedImage('data:'.$info['mime'].';base64,'.base64_encode($bytes),$tenant,$user);}
             $img=self::sourceAsset($tenant,$user,(string)$stored['uri'],$type);$values=['image_json'=>MicroVideoStore::encode($img),'update_time'=>time()];if($again)MicroVideoWorkbenchRecords::table('asset')->where('id',$again['id'])->update($values);else MicroVideoWorkbenchRecords::table('asset')->insert($where+$values+['create_time'=>time()]);return $img;
         }finally{flock($lock,LOCK_UN);fclose($lock);}
     }
+    /** Materialize an already authorized tenant_file record in a temporary file. */
+    public static function copyManagedTemplateAsset(int $tenant, array $row, string $target, int $maxBytes): void
+    {
+        $uri = self::uri((string)$row['uri']);
+        if ((int)($row['tenant_id'] ?? 0) !== $tenant || $uri !== $row['uri']) {
+            throw new InvalidArgumentException('源素材不属于当前租户');
+        }
+        $storage = self::storage($tenant, $row);
+        $output = @fopen($target, 'w+b');
+        if ($output === false) {
+            throw new InvalidArgumentException('无法创建素材暂存文件');
+        }
+        try {
+            if ($storage['storage_engine'] === 'local') {
+                $root = realpath(public_path() . 'uploads');
+                $path = realpath(public_path() . $uri);
+                if ($root === false || $path === false || !str_starts_with($path, $root . DIRECTORY_SEPARATOR)
+                        || !is_file($path) || ($input = @fopen($path, 'rb')) === false) {
+                    throw new InvalidArgumentException('本地源素材不可读');
+                }
+                try {
+                    if (stream_copy_to_stream($input, $output, $maxBytes + 1) === false) {
+                        throw new InvalidArgumentException('本地源素材读取失败');
+                    }
+                } finally {
+                    fclose($input);
+                }
+            } else {
+                $url = MicroVideoMedia::cloudReadUrl($uri, $storage, $tenant);
+                OpenSafeHttp::get($url, $maxBytes, 120, [], $output);
+            }
+            $size = ftell($output);
+            if ($size === false || $size === 0 || $size > $maxBytes) {
+                throw new InvalidArgumentException('源素材读取失败或超过大小限制');
+            }
+        } finally {
+            fclose($output);
+        }
+    }
+
     private static function bytes(int $tenant,array $source,int $maxBytes=10485760): string
     {
         $uri=ltrim((string)$source['uri'],'/');if(preg_match('#(^|/)\.{1,2}(/|$)|[\\\\%\x00-\x20]#',$uri))throw new InvalidArgumentException('源素材路径无效');

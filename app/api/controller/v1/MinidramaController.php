@@ -13,6 +13,7 @@ use app\common\service\minidrama\MiniDramaScriptGeneration;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
+use app\common\service\minidrama\MiniDramaTemplateMaterials;
 use app\common\service\minidrama\MiniDramaTemplates;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubVideoClient;
@@ -72,6 +73,15 @@ final class MinidramaController extends BaseApiController
     public function saveTemplate(): Json
     {
         return $this->run(true, fn(int $user): array => MiniDramaTemplates::save($user, $this->request->post(false)));
+    }
+
+    public function prepareTemplate(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            $templateId = MiniDramaLibrary::id($this->request->post('template_id'))
+                ?? throw new InvalidArgumentException('请指定模板');
+            return MiniDramaTemplateMaterials::prepare($user, $templateId);
+        });
     }
 
     public function generationRecords(): Json
