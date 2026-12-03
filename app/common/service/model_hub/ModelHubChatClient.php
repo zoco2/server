@@ -38,7 +38,7 @@ final class ModelHubChatClient
     }
 
     /**
-     * @param list<array{role: string, content: string, tool_calls?: array, tool_call_id?: string}> $messages
+     * @param list<array{role: string, content: string|list<array>, tool_calls?: array, tool_call_id?: string}> $messages
      * @param array{tools?: array, tool_choice?: string, timeout_seconds?: int} $options
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */

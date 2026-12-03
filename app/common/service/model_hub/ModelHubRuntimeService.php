@@ -97,24 +97,14 @@ final class ModelHubRuntimeService
      */
     public static function reserveCall(int $userId, string $requestKey, array $request, array $initialResult = [], ?callable $mediaQuote = null): array
     {
-        $tenantId = (int)(request()->tenantId ?? 0);
-        if ($tenantId <= 0 || $userId <= 0) {
-            throw new RuntimeException('模型调用需要已登录的租户用户');
-        }
-
+        [$tenantId, $callKey, $requestHash] = self::callIdentity($userId, $requestKey, $request);
         $capability = $request['capability'];
         $model = $request['model'];
         $estimatedUnits = $request['estimated_units'];
-        $parameters = $request['parameters'];
-        if (trim($requestKey) === '') {
-            throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
-        }
-        $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
-        $requestHash = hash('sha256', json_encode([$capability, $model, $estimatedUnits, $parameters], JSON_THROW_ON_ERROR));
         if ($mediaQuote !== null) {
             $existing = ModelHubCall::where('user_id', $userId)->where('call_key', $callKey)->find();
             if ($existing) {
-                return self::replay($existing, $requestHash);
+                return [self::replay($existing, $requestHash), false];
             }
             // 报价在预占事务以外读取；账单以网关终态金额为准，价格版本留在原调用单。
             $initialResult['billing_quote'] = $mediaQuote();
@@ -158,17 +148,40 @@ final class ModelHubRuntimeService
             if ($existing->isEmpty()) {
                 throw $error;
             }
-            return self::replay($existing, $requestHash);
+            return [self::replay($existing, $requestHash), false];
         }
         return [$call, true];
     }
 
-    private static function replay(ModelHubCall $existing, string $requestHash): array
+    public static function findCallForUser(int $userId, string $requestKey, array $request): ?ModelHubCall
+    {
+        [, $callKey, $requestHash] = self::callIdentity($userId, $requestKey, $request);
+        $existing = ModelHubCall::where('user_id', $userId)->where('call_key', $callKey)->find();
+        return $existing === null ? null : self::replay($existing, $requestHash);
+    }
+
+    private static function callIdentity(int $userId, string $requestKey, array $request): array
+    {
+        $tenantId = (int)(request()->tenantId ?? 0);
+        if ($tenantId <= 0 || $userId <= 0) {
+            throw new RuntimeException('模型调用需要已登录的租户用户');
+        }
+        if (trim($requestKey) === '') {
+            throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
+        }
+        $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
+        $requestHash = hash('sha256', json_encode([
+            $request['capability'], $request['model'], $request['estimated_units'], $request['parameters'],
+        ], JSON_THROW_ON_ERROR));
+        return [$tenantId, $callKey, $requestHash];
+    }
+
+    private static function replay(ModelHubCall $existing, string $requestHash): ModelHubCall
     {
         if ($existing['request_hash'] !== $requestHash) {
             throw new InvalidArgumentException('该请求号已用于其他模型参数');
         }
-        return [$existing, false];
+        return $existing;
     }
 
     /** 调用方须在事务中持有调用单写锁，或确定自己是唯一同步执行者。 */
