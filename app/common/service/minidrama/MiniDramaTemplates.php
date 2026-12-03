@@ -71,7 +71,11 @@ final class MiniDramaTemplates
         if ($tenant <= 0 || $sourceId <= 0) {
             throw new InvalidArgumentException('请填写旧模板的租户 ID 和模板 ID');
         }
-        return Db::transaction(static function () use ($tenant, $sourceId, $apply, $approval, $platform): array {
+        $resumeId = $approval['resume_template_id'] ?? null;
+        if (array_key_exists('resume_template_id', $approval ?? []) && (!$platform || !is_int($resumeId) || $resumeId <= 0)) {
+            throw new InvalidArgumentException('恢复 ID 必须是有效的平台模板 ID');
+        }
+        return Db::transaction(static function () use ($tenant, $sourceId, $apply, $approval, $platform, $resumeId): array {
             $source = MicroVideoWorkbenchRecords::table()->where([
                 'tenant_id' => $tenant, 'id' => $sourceId, 'kind' => 'template', 'status' => 1, 'delete_time' => 0,
             ])->lock($apply)->find();
@@ -148,6 +152,9 @@ final class MiniDramaTemplates
             if ($imported && (int)$imported['user_id'] !== $owner) {
                 throw new InvalidArgumentException('旧模板的所有者或共享范围已改变，请先核对已迁移模板');
             }
+            if ($resumeId !== null && (int)($imported['id'] ?? 0) !== $resumeId) {
+                throw new InvalidArgumentException('恢复 ID 与此前导入的平台模板不一致');
+            }
             $slots = $mediaBlockers === [] && $approval !== null && array_key_exists('material_slots', $approval)
                 ? MiniDramaTemplateMaterials::normalizeSlots($approval['material_slots'], $images) : null;
             $revision = (int)$source['revision'];
@@ -188,8 +195,12 @@ final class MiniDramaTemplates
             } elseif (array_key_exists('revision', $approval ?? []) && $approval['revision'] !== $revision) {
                 $blockers[] = '旧模板版本与素材分组清单不一致';
             }
-            if ($imported && ($imported['delete_time'] !== null || (int)$imported['enabled'] !== 1)) {
+            $reactivate = $resumeId !== null && $imported['delete_time'] === null && (int)$imported['enabled'] === 0;
+            if ($imported && ($imported['delete_time'] !== null || ((int)$imported['enabled'] !== 1 && !$reactivate))) {
                 $blockers[] = '已迁移的模板已删除或停用，请先核对';
+            }
+            if ($reactivate && $slots === null) {
+                $blockers[] = '恢复停用模板需在审核清单中声明素材分组';
             }
             $summary = ['source_id' => $sourceId, 'template_id' => $imported ? (int)$imported['id'] : null,
                 'source_tenant_id' => $tenant, 'source_revision' => $revision, 'tenant_id' => $destination,
@@ -202,11 +213,13 @@ final class MiniDramaTemplates
                 'shot_image_indices' => $shotImageIndices,
                 'missing_platform_media' => $missingPlatformMedia,
                 'platform_media_slots_resolved' => 0,
-                'blockers' => $blockers, 'created' => false, 'updated' => false];
+                'blockers' => $blockers, 'created' => false, 'updated' => false,
+                'will_reactivate' => $reactivate && $blockers === [], 'reactivated' => false];
             if (!$apply || $blockers !== []) {
                 return $summary;
             }
             if ($imported) {
+                $changes = $reactivate ? ['enabled' => 1] : [];
                 if ($slots !== null) {
                     $schema = json_decode($imported['form_schema_json'], true, flags: JSON_THROW_ON_ERROR);
                     $stored = $schema['legacy_template'];
@@ -223,12 +236,14 @@ final class MiniDramaTemplates
                     }
                     if ($stored != $configured) {
                         $schema['legacy_template'] = $configured;
-                        Db::name('minidrama_template')->where('id', (int)$imported['id'])->update([
-                            'form_schema_json' => json_encode($schema, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-                            'update_time' => time(),
-                        ]);
-                        $summary['updated'] = true;
+                        $changes['form_schema_json'] = json_encode($schema, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
                     }
+                }
+                if ($changes !== []) {
+                    Db::name('minidrama_template')->where(['id' => (int)$imported['id'], 'tenant_id' => $destination,
+                        'user_id' => $owner])->update($changes + ['update_time' => time()]);
+                    $summary['updated'] = true;
+                    $summary['reactivated'] = $reactivate;
                 }
                 return $summary;
             }

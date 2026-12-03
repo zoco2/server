@@ -39,7 +39,7 @@ final class MiniDramaImportTemplate extends Command
         try {
             $apply = (bool)$input->getOption('apply');
             $platform = $batch || (bool)$input->getOption('platform');
-            $manifest = self::manifest($input->getOption('manifest'));
+            $manifest = self::manifest($input->getOption('manifest'), $platform);
             if ($platform && $apply && $manifest === []) {
                 throw new InvalidArgumentException('导入平台需提供审核清单 --manifest');
             }
@@ -73,7 +73,7 @@ final class MiniDramaImportTemplate extends Command
         }
     }
 
-    private static function manifest(?string $path): array
+    private static function manifest(?string $path, bool $platform): array
     {
         if ($path === null) {
             return [];
@@ -91,8 +91,11 @@ final class MiniDramaImportTemplate extends Command
         }
         foreach ($manifest as $id => $entry) {
             if (!is_int($id) || $id <= 0 || !is_array($entry)
-                || array_diff(array_keys($entry), ['approved', 'revision', 'publish_media', 'material_slots', 'platform_media'])) {
+                || array_diff(array_keys($entry), ['approved', 'revision', 'publish_media', 'material_slots', 'platform_media', 'resume_template_id'])) {
                 throw new InvalidArgumentException('审核清单包含无效的旧模板配置');
+            }
+            if (array_key_exists('resume_template_id', $entry) && (!$platform || !is_int($entry['resume_template_id']) || $entry['resume_template_id'] <= 0)) {
+                throw new InvalidArgumentException('恢复 ID 必须是有效的平台模板 ID');
             }
         }
         return $manifest;
