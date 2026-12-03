@@ -241,6 +241,7 @@ final class MiniDramaTemplates
                 throw new InvalidArgumentException('模板分镜标识无效或重复');
             }
             $keys[$key] = true;
+            unset($shot['reference_file_ids']);
             $items[] = ['role_ids' => [], 'id' => null] + $shot;
         }
         return array_map(static function (array $shot, string $key): array {

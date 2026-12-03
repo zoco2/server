@@ -44,6 +44,7 @@ final class MinidramaController extends BaseApiController
         return $this->run(false, static fn(int $user): array => [
             'items' => MiniDramaScripts::list($user),
             'supports_inline_shots' => true,
+            'supports_reference_materials' => true,
         ]);
     }
 

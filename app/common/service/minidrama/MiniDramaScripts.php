@@ -45,13 +45,15 @@ final class MiniDramaScripts
 
         $roleIds = self::roleIds($input['role_ids'] ?? []);
         $productId = MiniDramaLibrary::id($input['product_id'] ?? null);
+        $referenceIds = array_key_exists('reference_file_ids', $input)
+            ? MiniDramaReferenceMaterials::normalizeIds($input['reference_file_ids']) : null;
         $shots = array_key_exists('shots', $input) ? MiniDramaShots::normalizeList($input['shots']) : null;
         $revision = $input['revision'] ?? null;
 
-        $project = Db::transaction(static function () use (
-            $user, $id, $templateId, $name, $script, $roleIds, $productId, $shots, $revision
-        ): MiniDramaProject {
-            $existing = [];
+        return Db::transaction(static function () use (
+            $user, $id, $templateId, $name, $script, $roleIds, $productId, $referenceIds, $shots, $revision
+        ): array {
+            $existing = null;
             if ($id === null) {
                 self::owned($user);
                 $project = new MiniDramaProject();
@@ -83,14 +85,21 @@ final class MiniDramaScripts
             $values = (array)($project['form_values_json'] ?? []);
             $values['role_ids'] = $roleIds;
             $values['product_id'] = $productId;
-            $project->save(['name' => trim($name), 'script_text' => $script, 'form_values_json' => $values]);
-            if ($shots !== null) {
-                MiniDramaShots::replace($user, self::describe($project), $shots, $existing);
+            if ($referenceIds !== null) {
+                MiniDramaReferenceMaterials::requireOwned($user, $referenceIds);
+                $removed = array_diff($values['reference_file_ids'] ?? [], $referenceIds);
+                if ($id !== null && $removed !== []) {
+                    MiniDramaShots::unlinkReferenceFiles($user, $id, $removed, $existing);
+                }
+                $values['reference_file_ids'] = $referenceIds;
             }
-            return $project;
+            $project->save(['name' => trim($name), 'script_text' => $script, 'form_values_json' => $values]);
+            $result = self::describe($project);
+            if ($shots !== null) {
+                MiniDramaShots::replace($user, $result, $shots, $existing ?? []);
+            }
+            return $result;
         });
-
-        return self::describe($project);
     }
 
     /** @return list<int> */
@@ -121,6 +130,9 @@ final class MiniDramaScripts
             'role_ids' => $values['role_ids'] ?? [],
             'product_id' => $values['product_id'] ?? null,
             'update_time' => (int)$project->getData('update_time'),
+            'reference_materials' => MiniDramaReferenceMaterials::describe(
+                (int)$project['user_id'], $values['reference_file_ids'] ?? []
+            ),
         ];
     }
 }

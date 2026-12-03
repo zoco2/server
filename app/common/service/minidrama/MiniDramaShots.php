@@ -87,10 +87,13 @@ final class MiniDramaShots
                 $shot->model_options_json = (object)$modelOptions;
             }
 
-            // 保留首帧等已有绑定，仅更新分镜的人物和商品关联。
+            // 保留首帧等已有绑定，旧客户端未提交参考素材时沿用已保存的关联。
             $bindings = (array)($shot['bindings_json'] ?? []);
             $bindings['role_ids'] = $item['role_ids'];
             $bindings['use_product'] = $item['use_product'];
+            if (array_key_exists('reference_file_ids', $item)) {
+                $bindings['reference_file_ids'] = $item['reference_file_ids'];
+            }
             $shot->save([
                 'sort_no' => $index + 1,
                 'name' => $item['name'],
@@ -102,6 +105,20 @@ final class MiniDramaShots
         }
         foreach ($existing as $removed) {
             $removed->save(['delete_time' => time()]);
+        }
+    }
+
+    /** 调用方已锁定项目。项目移除素材时清除分镜绑定，重新添加后不会还原旧关联。 */
+    public static function unlinkReferenceFiles(int $user, int $projectId, array $removed, ?array $rows): void
+    {
+        foreach ($rows ?? self::rows($user, $projectId) as $shot) {
+            $bindings = (array)($shot['bindings_json'] ?? []);
+            $ids = $bindings['reference_file_ids'] ?? [];
+            $remaining = array_values(array_diff($ids, $removed));
+            if ($remaining !== $ids) {
+                $bindings['reference_file_ids'] = $remaining;
+                $shot->save(['bindings_json' => $bindings]);
+            }
         }
     }
 
@@ -121,6 +138,13 @@ final class MiniDramaShots
         $items = [];
         $revisionItems = [];
         $projectRoles = (array)$project['role_ids'];
+        $projectFileIds = array_column($project['reference_materials'], 'id');
+        $revisionProject = $project;
+        // 签名链接会过期重签，快照只比较关联的素材 ID。旧项目没有素材时沿用原摘要。
+        unset($revisionProject['reference_materials']);
+        if ($projectFileIds !== []) {
+            $revisionProject['reference_file_ids'] = $projectFileIds;
+        }
         foreach ($rows as $shot) {
             $bindings = (array)($shot['bindings_json'] ?? []);
             // 剧本解绑后的引用不再显示，读取时仍保留已保存的其他绑定。
@@ -137,13 +161,17 @@ final class MiniDramaShots
             ];
             $settings = self::modelSettings($shot['model'] ?? null, $shot['provider'] ?? null,
                 $shot['model_options_json']['size'] ?? null);
-            $items[] = $item + $settings;
-            // 未配置模型时保持原摘要。设置改变会使旧快照失效，防止覆盖同时保存的选项。
-            $revisionItems[] = $settings['model'] === null ? $item : $item + $settings;
+            $referenceIds = array_values(array_intersect($bindings['reference_file_ids'] ?? [], $projectFileIds));
+            $items[] = $item + $settings + ['reference_file_ids' => $referenceIds];
+            $revisionItem = $settings['model'] === null ? $item : $item + $settings;
+            if ($referenceIds !== []) {
+                $revisionItem['reference_file_ids'] = $referenceIds;
+            }
+            $revisionItems[] = $revisionItem;
         }
         return [
             'project' => $project,
-            'revision' => hash('sha256', json_encode([$project, $revisionItems], JSON_THROW_ON_ERROR)),
+            'revision' => hash('sha256', json_encode([$revisionProject, $revisionItems], JSON_THROW_ON_ERROR)),
             'items' => $items,
         ];
     }
@@ -168,7 +196,7 @@ final class MiniDramaShots
         }
         $roles = array_values(array_unique(array_map(static fn($id): int =>
             MiniDramaLibrary::id($id) ?? throw new InvalidArgumentException('人物 ID 无效'), $roles)));
-        return [
+        $item = [
             'id' => MiniDramaLibrary::id($input['id'] ?? null),
             'name' => trim($name),
             'prompt_template' => self::text($input['prompt_template'] ?? '', '画面描述'),
@@ -177,6 +205,10 @@ final class MiniDramaShots
             'role_ids' => $roles,
             'use_product' => $useProduct,
         ] + self::normalizeModelSettings($input);
+        if (array_key_exists('reference_file_ids', $input)) {
+            $item['reference_file_ids'] = MiniDramaReferenceMaterials::normalizeIds($input['reference_file_ids']);
+        }
+        return $item;
     }
 
     /** @return array{model:?string,model_options:?array{provider:string,size:string}} */
@@ -220,7 +252,11 @@ final class MiniDramaShots
     {
         $roles = [];
         $productId = null;
+        $projectFileIds = array_column($project['reference_materials'], 'id');
         foreach ($items as $item) {
+            if (array_diff($item['reference_file_ids'] ?? [], $projectFileIds) !== []) {
+                throw new InvalidArgumentException('请选择剧本已关联的参考素材');
+            }
             foreach ($item['role_ids'] as $roleId) {
                 if (!in_array($roleId, $project['role_ids'], true)) {
                     throw new InvalidArgumentException('请选择剧本已关联的人物');
