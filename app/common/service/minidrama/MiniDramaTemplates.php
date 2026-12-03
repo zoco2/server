@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\enum\FileEnum;
 use app\common\model\minidrama\MiniDramaTemplate;
 use app\common\model\minidrama\MiniDramaTemplateCategory;
 use InvalidArgumentException;
@@ -186,6 +187,8 @@ final class MiniDramaTemplates
 
     private static function describe(MiniDramaTemplate $template, ?MiniDramaTemplateCategory $category): array
     {
+        $metadata = $template->legacyTemplate();
+        $preview = $metadata ? new MiniDramaLegacyTemplateMedia((int)$template['tenant_id'], (int)($metadata['source_owner'] ?? 0)) : null;
         return [
             'id' => (int)$template['id'],
             'name' => (string)$template['name'],
@@ -195,6 +198,10 @@ final class MiniDramaTemplates
             'category' => $category['name'] ?? '未分类',
             'script_template' => (string)$template['script_template'],
             'shots' => self::shotDefaults($template),
+            'ratio' => $metadata['ratio'] ?? '',
+            'cover_url' => $preview?->url($metadata['cover'] ?? null, FileEnum::IMAGE_TYPE) ?? '',
+            'example_video_url' => $preview?->url($metadata['example_video'] ?? null, FileEnum::VIDEO_TYPE) ?? '',
+            'has_imported_materials' => MiniDramaTemplateMaterials::supported($template),
             'update_time' => (int)$template->getData('update_time'),
         ];
     }
