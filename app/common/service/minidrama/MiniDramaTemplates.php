@@ -144,7 +144,7 @@ final class MiniDramaTemplates
             if ($platform) {
                 $query->whereRaw("JSON_EXTRACT(form_schema_json, '$.legacy_template.source_tenant_id') = CAST(? AS DECIMAL(20,0))", [$tenant]);
             }
-            $imported = $query->order('id', 'asc')->find();
+            $imported = $query->order('id', 'asc')->lock($apply)->find();
             if ($imported && (int)$imported['user_id'] !== $owner) {
                 throw new InvalidArgumentException('旧模板的所有者或共享范围已改变，请先核对已迁移模板');
             }
@@ -215,6 +215,12 @@ final class MiniDramaTemplates
                     }
                     $configured = array_replace($stored + ['source_tenant_id' => $tenant,
                         'source_revision' => $revision, 'source_image_names' => $sourceImageNames], ['material_slots' => $slots]);
+                    if ($owner === 0) {
+                        if (($stored['material_slots'] ?? []) !== $slots) {
+                            unset($configured['shared_material_ids']);
+                        }
+                        $configured['shared_material_ids'] = MiniDramaTemplateMaterials::publishShared($destination, $configured, $slots, $media);
+                    }
                     if ($stored != $configured) {
                         $schema['legacy_template'] = $configured;
                         Db::name('minidrama_template')->where('id', (int)$imported['id'])->update([
@@ -242,6 +248,11 @@ final class MiniDramaTemplates
                 'ratio' => $ratio, 'source_reference_images' => $images, 'source_image_names' => $sourceImageNames,
                 'material_slots' => $slots ?? [], 'shot_image_indices' => $shotImageIndices,
             ] + $destinationMedia];
+            if ($owner === 0 && $slots !== null) {
+                $schema['legacy_template']['shared_material_ids'] = MiniDramaTemplateMaterials::publishShared(
+                    $destination, $schema['legacy_template'], $slots, $media
+                );
+            }
             $summary['template_id'] = (int)Db::name('minidrama_template')->insertGetId([
                 'tenant_id' => $destination, 'user_id' => $owner, 'category_id' => $categoryId,
                 'name' => $name, 'description' => $description, 'script_template' => $script,

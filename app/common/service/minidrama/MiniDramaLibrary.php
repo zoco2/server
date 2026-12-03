@@ -19,9 +19,10 @@ use think\facade\Db;
 
 final class MiniDramaLibrary
 {
-    private static function records(string $kind, int $user): Query
+    private static function records(string $kind, int $user, bool $includeShared = false): Query
     {
-        if ($user <= 0 || (int)(request()->tenantId ?? 0) <= 0) {
+        $tenantId = (int)(request()->tenantId ?? 0);
+        if ($user <= 0 || $tenantId <= 0) {
             throw new InvalidArgumentException('请先登录');
         }
         $model = match ($kind) {
@@ -29,7 +30,17 @@ final class MiniDramaLibrary
             'product' => MiniDramaProduct::class,
             default => throw new InvalidArgumentException('请选择人物或商品'),
         };
-        return $model::where('user_id', $user)->whereNull('delete_time');
+        if (!$includeShared) {
+            return $model::where('user_id', $user)->whereNull('delete_time');
+        }
+        return $model::withoutGlobalScope(['tenantId'])->whereNull('delete_time')
+            ->where(static function (Query $scope) use ($tenantId, $user): void {
+                $scope->where(static function (Query $tenant) use ($tenantId, $user): void {
+                    $tenant->where('tenant_id', $tenantId)->whereIn('user_id', [0, $user]);
+                })->whereOr(static function (Query $platform): void {
+                    $platform->where(['tenant_id' => 0, 'user_id' => 0]);
+                });
+            });
     }
 
     public static function role(int $user, int $roleId, bool $lock = false): MiniDramaRole
@@ -55,35 +66,35 @@ final class MiniDramaLibrary
     public static function list(string $kind, int $user): array
     {
         $items = [];
-        foreach (self::records($kind, $user)->order('id', 'desc')->select() as $item) {
-            $items[] = self::describe($kind, $user, $item);
+        foreach (self::records($kind, $user, true)->order('id', 'desc')->select() as $item) {
+            $items[] = self::describe($kind, $item);
         }
         return $items;
     }
 
-    /** 剧本只能关联当前租户、当前用户的有效资料。 */
+    /** 剧本可关联平台、本租户共享及当前用户的有效资料。 */
     public static function requireScriptReferences(int $user, array $roleIds, ?int $productId): void
     {
-        if ($roleIds !== [] && (int)self::records('role', $user)->whereIn('id', $roleIds)->count() !== count($roleIds)) {
-            throw new InvalidArgumentException('请选择自己的人物资料');
+        if ($roleIds !== [] && (int)self::records('role', $user, true)->whereIn('id', $roleIds)->count() !== count($roleIds)) {
+            throw new InvalidArgumentException('请选择可用的人物资料');
         }
-        if ($productId !== null && !self::records('product', $user)->where('id', $productId)->find()) {
-            throw new InvalidArgumentException('请选择自己的商品资料');
+        if ($productId !== null && !self::records('product', $user, true)->where('id', $productId)->find()) {
+            throw new InvalidArgumentException('请选择可用的商品资料');
         }
     }
 
     /** 只读取本次选中的文字资料，图片和未选择的资料不进入剧本提示词。 */
     public static function scriptReferenceDetails(int $user, array $roleIds, ?int $productId): array
     {
-        $roles = $roleIds === [] ? [] : self::records('role', $user)
+        $roles = $roleIds === [] ? [] : self::records('role', $user, true)
             ->whereIn('id', $roleIds)->field('name,description')->order('id')->select()->toArray();
         if (count($roles) !== count($roleIds)) {
-            throw new InvalidArgumentException('请选择自己的人物资料');
+            throw new InvalidArgumentException('请选择可用的人物资料');
         }
-        $product = $productId === null ? null : self::records('product', $user)->where('id', $productId)
+        $product = $productId === null ? null : self::records('product', $user, true)->where('id', $productId)
             ->field('name,description,brand,specification,selling_points,demo_action')->findOrEmpty();
         if ($product !== null && $product->isEmpty()) {
-            throw new InvalidArgumentException('请选择自己的商品资料');
+            throw new InvalidArgumentException('请选择可用的商品资料');
         }
         return ['roles' => $roles, 'product' => $product?->toArray()];
     }
@@ -161,7 +172,7 @@ final class MiniDramaLibrary
             $item->save($data);
             return $item;
         });
-        return self::describe($kind, $user, $item);
+        return self::describe($kind, $item);
     }
 
     public static function assets(string $kind, int $user, int $itemId): Query
@@ -169,12 +180,25 @@ final class MiniDramaLibrary
         return MiniDramaAsset::where(['target_kind' => $kind, 'target_id' => $itemId, 'user_id' => $user])->whereNull('delete_time');
     }
 
+    private static function itemAssets(string $kind, MiniDramaModel $item): Query
+    {
+        return MiniDramaAsset::withoutGlobalScope(['tenantId'])->where([
+            'tenant_id' => (int)$item['tenant_id'], 'user_id' => (int)$item['user_id'],
+            'target_kind' => $kind, 'target_id' => (int)$item['id'],
+        ])->whereNull('delete_time');
+    }
+
     public static function assetDto(MiniDramaAsset $asset, ?string $currentUrl = null, ?int $signedUrlTtlSeconds = null): array
     {
         $fileId = (int)$asset['file_id'];
+        $owner = (int)$asset['user_id'];
+        if ($owner === 0) {
+            return ['id' => (int)$asset['id'], 'file_id' => $fileId,
+                'url' => $fileId > 0 ? self::sharedImageUrl((int)$asset['tenant_id'], $fileId) : ''];
+        }
         if ($fileId > 0) {
             // 文件归属取上传回执，预览地址由存储配置生成。
-            $file = self::file((int)$asset['user_id'], $fileId, false);
+            $file = self::file($owner, $fileId, false);
             $url = $file->isEmpty() ? '' : FileService::getFileUrlByStorage(
                 $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? '',
                 $signedUrlTtlSeconds
@@ -226,7 +250,11 @@ final class MiniDramaLibrary
 
     private static function currentRoleAsset(MiniDramaRole $role): MiniDramaAsset
     {
-        $assets = self::assets('role', (int)$role['user_id'], (int)$role['id']);
+        $assets = self::itemAssets('role', $role);
+        $shared = (int)$role['user_id'] === 0;
+        if ($shared) {
+            $assets->where('file_id', '>', 0);
+        }
         $latest = (clone $assets)->order('id', 'desc')->findOrEmpty();
         $coverId = (int)$role['cover_asset_id'];
         if ($coverId === 0 || $coverId === (int)($latest['id'] ?? 0)) {
@@ -236,7 +264,7 @@ final class MiniDramaLibrary
         if ($chosen->isEmpty()) {
             return $latest;
         }
-        if ((int)($latest['id'] ?? 0) > $coverId) {
+        if (!$shared && (int)($latest['id'] ?? 0) > $coverId) {
             $result = self::roleImageResult($latest);
             // 旧版本未把参考照换成生成图。只找回确实由当前参考照生成的产物。
             if (!array_key_exists('role_image_before', $result) && (int)($result['reference_asset_id'] ?? 0) === $coverId) {
@@ -262,23 +290,30 @@ final class MiniDramaLibrary
         return (array)($call['result'] ?? []);
     }
 
-    private static function describe(string $kind, int $user, MiniDramaModel $item): array
+    private static function describe(string $kind, MiniDramaModel $item): array
     {
         $itemId = (int)$item['id'];
+        $owner = (int)$item['user_id'];
+        $scope = (int)$item['tenant_id'] === 0 ? 'platform' : ($owner === 0 ? 'tenant' : 'user');
+        $editable = $scope === 'user';
         $coverId = $item['cover_asset_id'] === null ? null : (int)$item['cover_asset_id'];
         $images = [];
         if ($item instanceof MiniDramaRole) {
             $current = self::currentRoleAsset($item);
             $coverId = $current->isEmpty() ? null : (int)$current['id'];
             if ($coverId !== null) {
-                $threeView = (self::roleImageResult($current)['three_view'] ?? false) === true;
+                $threeView = $editable && (self::roleImageResult($current)['three_view'] ?? false) === true;
                 $images[] = self::assetDto($current) + ($threeView ? ['three_view' => true] : []);
             }
         } else {
-            $assets = self::assets('product', $user, $itemId)->order('id')->select()->all();
-            $jobIds = array_filter(array_map(static fn(MiniDramaAsset $asset): int => (int)$asset['job_id'], $assets));
+            $query = self::itemAssets('product', $item);
+            if (!$editable) {
+                $query->where('file_id', '>', 0);
+            }
+            $assets = $query->order('id')->select()->all();
+            $jobIds = $editable ? array_filter(array_map(static fn(MiniDramaAsset $asset): int => (int)$asset['job_id'], $assets)) : [];
             $productImageJobs = $jobIds === [] ? [] : array_flip(
-                MiniDramaProductImages::jobs($user, $itemId)->whereIn('id', $jobIds)->column('id')
+                MiniDramaProductImages::jobs($owner, $itemId)->whereIn('id', $jobIds)->column('id')
             );
             foreach ($assets as $asset) {
                 $images[] = self::assetDto($asset) + (isset($productImageJobs[(int)$asset['job_id']]) ? ['four_view' => true] : []);
@@ -286,15 +321,30 @@ final class MiniDramaLibrary
         }
         $result = [
             'id' => $itemId, 'name' => $item['name'], 'description' => $item['description'],
-            'cover_asset_id' => $coverId, 'images' => $images,
+            'cover_asset_id' => $coverId, 'images' => $images, 'scope' => $scope, 'can_edit' => $editable,
         ];
         if ($kind === 'product') {
             foreach (['brand', 'specification', 'selling_points', 'demo_action'] as $name) {
                 $result[$name] = (string)$item[$name];
             }
-            $result['image_job'] = MiniDramaProductImages::latestSummary($user, $itemId);
+            $result['image_job'] = $editable ? MiniDramaProductImages::latestSummary($owner, $itemId) : null;
         }
         return $result;
+    }
+
+    private static function sharedImageUrl(int $tenantId, int $fileId): string
+    {
+        if ($tenantId === 0) {
+            return (new MiniDramaLegacyTemplateMedia(0, 0))->url(['platform_file_id' => $fileId], FileEnum::IMAGE_TYPE);
+        }
+        if ($tenantId !== (int)(request()->tenantId ?? 0)) {
+            return '';
+        }
+        $file = TenantFile::where(['id' => $fileId, 'tenant_id' => $tenantId, 'source' => FileEnum::SOURCE_ADMIN,
+            'type' => FileEnum::IMAGE_TYPE])->findOrEmpty();
+        return $file->isEmpty() ? '' : FileService::getFileUrlByStorage(
+            $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? ''
+        );
     }
 
     private static function file(int $user, int $id, bool $required = true): TenantFile
