@@ -203,12 +203,11 @@ final class MiniDramaTemplateMaterials
         $files = [];
         foreach ($locators as $index => $locator) {
             if ($ownerTenant === 0 || isset($locator['static_path'])) {
-                $copy = MicroVideoWorkbenchAssets::copyPlatformTemplateImage($tenant, $user, $templateId,
-                    MiniDramaLegacyTemplateMedia::platformImageSource($locator));
-            } else {
-                $copy = MicroVideoWorkbenchAssets::importAsset($tenant, $user, ['kind' => 'template',
-                    'id' => $sourceId, 'image_index' => $index]);
+                $files[$index] = MiniDramaTemplateReferenceCopies::copy($tenant, $user, $templateId, $locator);
+                continue;
             }
+            $copy = MicroVideoWorkbenchAssets::importAsset($tenant, $user, ['kind' => 'template',
+                'id' => $sourceId, 'image_index' => $index]);
             $id = (int)Db::name('tenant_file')->where(['tenant_id' => $tenant, 'source_id' => $user,
                 'source' => FileEnum::SOURCE_USER, 'type' => FileEnum::IMAGE_TYPE, 'uri' => $copy['uri']])
                 ->whereRaw('(delete_time IS NULL OR delete_time=0)')->order('id', 'desc')->value('id');

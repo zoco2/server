@@ -46,13 +46,6 @@ final class MicroVideoWorkbenchAssets
         $kind=MicroVideoWorkbenchPolicy::kind((string)($p['kind']??''));if($kind==='project')throw new InvalidArgumentException('请选择模板、角色或商品素材');$r=MicroVideoWorkbenchRecords::owned($tenant,$user,$kind,(int)($p['id']??0));$body=MicroVideoStore::json($r['body_json']);$index=(int)($p['image_index']??0);$images=(array)($body['images']??[]);if(!isset($images[$index]))throw new InvalidArgumentException('所选资料尚未添加图片');
         if((int)$r['user_id']===$user)return MicroVideoWorkbenchRecords::publicAsset(MicroVideoMedia::validateImages($tenant,$user,[$images[$index]],1)[0]);$images=(int)$r['user_id']>0?MicroVideoMedia::validateImages($tenant,(int)$r['user_id'],[$images[$index]],1):self::catalogImages($tenant,[$images[$index]]);return MicroVideoWorkbenchRecords::publicAsset(self::copy($tenant,$user,'catalog',(int)$r['id'],$images[0]));
     }
-
-    /** The caller resolves the asset from an authorized platform template. */
-    public static function copyPlatformTemplateImage(int $tenant, int $user, int $templateId, array $source): array
-    {
-        return self::copy($tenant, $user, 'minidrama_template', $templateId, $source, sourceTenant: 0);
-    }
-
     public static function cloneBody(int $tenant,int $user,int $recordId,array $body,int $sourceOwner=0): array
     {
         foreach($body as $key=>$value){
@@ -70,13 +63,13 @@ final class MicroVideoWorkbenchAssets
     {self::sourceAvailable($tenant,$user);return AigcShortDramaService::subjectLibraryLists($tenant,$user,$p,false);}
     public static function importSubject(int $tenant,int $user,int $id): array
     {self::sourceAvailable($tenant,$user);$source=AigcShortDramaService::agentSubjectReference($tenant,$user,$id);$source['uri']=$source['image_uri'];return MicroVideoWorkbenchRecords::publicAsset(self::copy($tenant,$user,'subject',$id,$source));}
-    private static function copy(int $tenant,int $user,string $kind,int $id,array $source,int $type=FileEnum::IMAGE_TYPE,?int $sourceTenant=null): array
+    private static function copy(int $tenant,int $user,string $kind,int $id,array $source,int $type=FileEnum::IMAGE_TYPE): array
     {
         if($user<=0)throw new InvalidArgumentException('请使用用户创作入口引用共享素材');$identity=MicroVideoWorkbenchPolicy::hash(array_intersect_key($source,array_flip(['uri','storage_scope','storage_engine','storage_domain'])));$where=['tenant_id'=>$tenant,'user_id'=>$user,'source_kind'=>$kind,'source_id'=>$id,'source_hash'=>$identity];$prior=MicroVideoWorkbenchRecords::table('asset')->where($where)->find();
         if($prior){$img=MicroVideoStore::json($prior['image_json']);try{return self::sourceAsset($tenant,$user,(string)$img['uri'],$type);}catch(\Throwable){/* An intentionally deleted private copy can be restored from the still authorized source. */}}
         $lock=fopen(runtime_path().'micro_workbench_asset_'.hash('sha256',MicroVideoStore::encode($where)).'.lock','c');if(!$lock||!flock($lock,LOCK_EX)){if($lock)fclose($lock);throw new InvalidArgumentException('素材复制繁忙，请稍后重试');}
         try{$again=MicroVideoWorkbenchRecords::table('asset')->where($where)->find();if($again){try{return self::sourceAsset($tenant,$user,(string)MicroVideoStore::json($again['image_json'])['uri'],$type);}catch(\Throwable){}}
-            $video=$type===FileEnum::VIDEO_TYPE;$bytes=self::bytes($sourceTenant??$tenant,$source,$video?268435456:10485760);
+            $video=$type===FileEnum::VIDEO_TYPE;$bytes=self::bytes($tenant,$source,$video?268435456:10485760);
             if($video){$extension=strtolower(pathinfo((string)$source['uri'],PATHINFO_EXTENSION));$stored=AigcVideoAssetService::persistGeneratedVideo('data:video/'.(in_array($extension,['mp4','webm','mov','m4v'],true)?$extension:'mp4').';base64,'.base64_encode($bytes),$tenant,$user);}
             else{$info=@getimagesizefromstring($bytes);if(!$info||!in_array($info['mime']??'',['image/png','image/jpeg','image/webp','image/gif'],true))throw new InvalidArgumentException('源素材不是可用图片');$stored=AigcImageAssetService::persistGeneratedImage('data:'.$info['mime'].';base64,'.base64_encode($bytes),$tenant,$user);}
             $img=self::sourceAsset($tenant,$user,(string)$stored['uri'],$type);$values=['image_json'=>MicroVideoStore::encode($img),'update_time'=>time()];if($again)MicroVideoWorkbenchRecords::table('asset')->where('id',$again['id'])->update($values);else MicroVideoWorkbenchRecords::table('asset')->insert($where+$values+['create_time'=>time()]);return $img;
