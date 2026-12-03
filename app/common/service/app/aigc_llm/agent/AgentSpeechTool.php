@@ -15,6 +15,12 @@ final class AgentSpeechTool
 {
     public const CODE = 'speech_synthesis';
     private const ACTION = 'agent_speech';
+    private const CANVAS_ACTION = 'canvas_speech';
+    public static function ownsRecord(string $app,string $action): bool
+    {
+        return ($app==='aigc_llm' && $action===self::ACTION)
+            || ($app==='aigc_canvas' && $action===self::CANVAS_ACTION);
+    }
     public static function schema(): array
     {
         return ['type'=>'object','properties'=>['text'=>['type'=>'string','minLength'=>1,'maxLength'=>10000,'description'=>'需要实际朗读的完整正文，不是生成指令；最多10000字符，系统按正文长度选择可用配音服务']],'required'=>['text'],'additionalProperties'=>false];
@@ -111,6 +117,31 @@ final class AgentSpeechTool
     public static function submit(array $prepared): array
     {
         $tenant=(int)request()->tenantId;$user=(int)request()->userId;AgentStore::access($tenant,$user);
+        return self::submitSpeech($tenant,$user,$prepared,null);
+    }
+
+    private static function canvasKey(int $tenant,int $user,string $requestId): string
+    {
+        if(!preg_match('/^[a-zA-Z0-9_-]{16,96}$/D',$requestId))throw new \InvalidArgumentException('配音请求编号无效');
+        return sha1('canvas-speech|'.$tenant.'|'.$user.'|'.$requestId);
+    }
+
+    public static function canvasReceipt(int $tenant,int $user,string $requestId): ?AiAppTask
+    {
+        return AiAppTask::where([
+            'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>'aigc_canvas','action_code'=>self::CANVAS_ACTION,
+            'idempotency_key'=>self::canvasKey($tenant,$user,$requestId),
+        ])->find();
+    }
+
+    /** Canvas membership and the accepted quote are checked by the canvas controller. */
+    public static function submitCanvas(int $tenant,int $user,array $prepared,string $requestId): array
+    {
+        return self::submitSpeech($tenant,$user,$prepared,$requestId);
+    }
+
+    private static function submitSpeech(int $tenant,int $user,array $prepared,?string $requestId): array
+    {
         $source=UpdateSourceClient::getSource();$key=trim((string)($source['active_api_key']??$source['api_key']??$source['license_key']??''));
         $parts=parse_url((string)($source['active_base_url']??$source['base_url']??''));
         if(!$key||empty($parts['host']))throw new \InvalidArgumentException('配音服务未配置');
@@ -119,18 +150,38 @@ final class AgentSpeechTool
         $api=(string)($prepared['quote']['snapshot']['speech_api']??'tts');
         if(!in_array($api,['tts','tts_async'],true))throw new \InvalidArgumentException('配音接口无效');
         $fingerprint=hash('sha256',$base.'|'.$key);
-        $reservation=Db::transaction(function()use($tenant,$user,$prepared,$api,$fingerprint){
-            $run=AgentStore::owner('run',$tenant,$user)->where('id',$prepared['run_id'])->lock(true)->find();
-            if(!$run||(int)$run['cancel_requested']||$run['status']!=='running'||$run['phase']!=='tools')throw new \InvalidArgumentException('配音已停止');
-            $step=AgentStore::owner('step',$tenant,$user)->where(['id'=>$prepared['step_id'],'run_id'=>$run['id'],'tool_code'=>self::CODE])->lock(true)->find();
-            if(!$step||$step['status']!=='submitting')throw new \InvalidArgumentException('配音步骤状态已变化');
-            if((int)$step['task_id'])return ['fresh'=>false,'task_id'=>(int)$step['task_id']];
+        $canvas=$requestId!==null;
+        $app=$canvas?'aigc_canvas':'aigc_llm';
+        $action=$canvas?self::CANVAS_ACTION:self::ACTION;
+        $reservation=Db::transaction(function()use($tenant,$user,$prepared,$api,$fingerprint,$requestId,$canvas,$app,$action){
+            if($canvas){
+                // Claim an idempotency key before reserving points or contacting the provider.
+                if(!Db::name('user')->where('id',$user)->lock(true)->find())throw new \InvalidArgumentException('用户不存在');
+                $existing=self::canvasReceipt($tenant,$user,$requestId);
+                if($existing){
+                    if(($existing['request_summary']['quote_id']??'')!==$prepared['params']['quote_id'])
+                        throw new \InvalidArgumentException('同一请求不能更换配音正文或报价');
+                    return ['fresh'=>false,'task_id'=>(int)$existing['id']];
+                }
+                $businessTable='aigc_canvas_audio';
+                $businessId=0;
+                $idempotencyKey=self::canvasKey($tenant,$user,$requestId);
+            }else{
+                $run=AgentStore::owner('run',$tenant,$user)->where('id',$prepared['run_id'])->lock(true)->find();
+                if(!$run||(int)$run['cancel_requested']||$run['status']!=='running'||$run['phase']!=='tools')throw new \InvalidArgumentException('配音已停止');
+                $step=AgentStore::owner('step',$tenant,$user)->where(['id'=>$prepared['step_id'],'run_id'=>$run['id'],'tool_code'=>self::CODE])->lock(true)->find();
+                if(!$step||$step['status']!=='submitting')throw new \InvalidArgumentException('配音步骤状态已变化');
+                if((int)$step['task_id'])return ['fresh'=>false,'task_id'=>(int)$step['task_id']];
+                $businessTable='aigc_llm_agent_step';
+                $businessId=(int)$step['id'];
+                $idempotencyKey=sha1('agent-speech|'.$tenant.'|'.$businessId);
+            }
             $q=$prepared['quote'];$now=time();$no='CSP'.bin2hex(random_bytes(12));
             PointService::assertCanConsumeAmounts($tenant,$user,$q['tenant'],$q['user']);
-            $task=AiAppTask::create(['task_no'=>'ASP'.bin2hex(random_bytes(12)),'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>'aigc_llm','action_code'=>self::ACTION,'business_table'=>'aigc_llm_agent_step','business_id'=>$step['id'],'status'=>'running','progress'=>10,'request_summary'=>$prepared['params'],'result_summary'=>[],'estimated_tenant_cost'=>$q['tenant'],'estimated_user_price'=>$q['user'],'idempotency_key'=>sha1('agent-speech|'.$tenant.'|'.$step['id']),'create_time'=>$now,'update_time'=>$now]);
-            $log=AiConsumptionLog::create(['consume_no'=>$no,'app_task_id'=>$task['id'],'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>'aigc_llm','action_code'=>self::ACTION,'resource_type'=>'app_api','product_id'=>$q['snapshot']['product_id'],'sku_id'=>$q['snapshot']['sku_id'],'api_code'=>$api,'protocol'=>'application_api','provider'=>'power_market','quantity'=>$prepared['params']['characters'],'usage_unit'=>'character','price_snapshot'=>$q,'request_summary'=>$prepared['params'],'response_summary'=>['transport_fingerprint'=>$fingerprint],'usage_snapshot'=>['characters'=>$prepared['params']['characters']],'run_status'=>'running','billing_status'=>'reserved','reserved_tenant_cost'=>$q['tenant'],'reserved_user_price'=>$q['user'],'tenant_point_sn'=>$no.'-reserve','user_point_sn'=>$no.'-reserve','create_time'=>$now,'update_time'=>$now]);
+            $task=AiAppTask::create(['task_no'=>'ASP'.bin2hex(random_bytes(12)),'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>$app,'action_code'=>$action,'business_table'=>$businessTable,'business_id'=>$businessId,'status'=>'running','progress'=>10,'request_summary'=>$prepared['params'],'result_summary'=>[],'estimated_tenant_cost'=>$q['tenant'],'estimated_user_price'=>$q['user'],'idempotency_key'=>$idempotencyKey,'create_time'=>$now,'update_time'=>$now]);
+            $log=AiConsumptionLog::create(['consume_no'=>$no,'app_task_id'=>$task['id'],'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>$app,'action_code'=>$action,'resource_type'=>'app_api','product_id'=>$q['snapshot']['product_id'],'sku_id'=>$q['snapshot']['sku_id'],'api_code'=>$api,'protocol'=>'application_api','provider'=>'power_market','quantity'=>$prepared['params']['characters'],'usage_unit'=>'character','price_snapshot'=>$q,'request_summary'=>$prepared['params'],'response_summary'=>['transport_fingerprint'=>$fingerprint],'usage_snapshot'=>['characters'=>$prepared['params']['characters']],'run_status'=>'running','billing_status'=>'reserved','reserved_tenant_cost'=>$q['tenant'],'reserved_user_price'=>$q['user'],'tenant_point_sn'=>$no.'-reserve','user_point_sn'=>$no.'-reserve','create_time'=>$now,'update_time'=>$now]);
             PointService::reserveBusinessAmountsInCurrentTransaction($tenant,$user,$q['tenant'],$q['user'],$no.'-reserve','文字配音预占',self::extra($task->toArray(),$log->toArray()));
-            AgentStore::table('step')->where('id',$step['id'])->update(['task_id'=>$task['id'],'update_time'=>$now]);
+            if(!$canvas)AgentStore::table('step')->where('id',$businessId)->update(['task_id'=>$task['id'],'update_time'=>$now]);
             return ['fresh'=>true,'task_id'=>(int)$task['id'],'log'=>$log->toArray()];
         });
         if($reservation['fresh']){
@@ -139,11 +190,11 @@ final class AgentSpeechTool
             try{self::record($log,self::request($url,$key,$prepared['speech_payload'],$source));self::reconcile((int)$log['id'],$tenant,true);}
             catch(\Throwable $e){self::uncertain((int)$log['id']);\think\facade\Log::error('Home Agent speech '.$log['id'].': '.get_class($e));}
         }
-        return self::query($tenant,$user,$reservation['task_id']);
+        return self::query($tenant,$user,$reservation['task_id'],$canvas);
     }
     private static function extra(array $task,array $log): array
     {
-        return ['app_code'=>'aigc_llm','app_task_id'=>(int)$task['id'],'app_task_no'=>$task['task_no'],'consumption_id'=>(int)$log['id'],'consume_no'=>$log['consume_no']];
+        return ['app_code'=>$task['app_code'],'app_task_id'=>(int)$task['id'],'app_task_no'=>$task['task_no'],'consumption_id'=>(int)$log['id'],'consume_no'=>$log['consume_no']];
     }
     private static function uncertain(int $id): void
     {
@@ -164,8 +215,8 @@ final class AgentSpeechTool
     }
     public static function reconcile(int $id,int $tenant,bool $received=false): array
     {
-        $log=AiConsumptionLog::where(['id'=>$id,'tenant_id'=>$tenant,'app_code'=>'aigc_llm','action_code'=>self::ACTION])->find();
-        if(!$log)throw new \InvalidArgumentException('配音记录不存在');$log=$log->toArray();
+        $log=AiConsumptionLog::where(['id'=>$id,'tenant_id'=>$tenant])->whereIn('action_code',[self::ACTION,self::CANVAS_ACTION])->find();
+        if(!$log || !self::ownsRecord($log['app_code'],$log['action_code']))throw new \InvalidArgumentException('配音记录不存在');$log=$log->toArray();
         if(in_array($log['billing_status'],['settled','refunded'],true)){self::wake($log);return ['resolved'=>true];}
         $created=is_numeric($log['create_time'])?(int)$log['create_time']:strtotime((string)$log['create_time']);
         if(!$received&&$log['api_code']!=='tts_async'&&$log['run_status']==='running'&&$created>time()-240)return ['resolved'=>false];
@@ -272,17 +323,22 @@ final class AgentSpeechTool
         if(empty($stored['stored']))throw new \RuntimeException('配音音频保存失败');
         return ['audio_uri'=>$stored['uri'],'mime'=>'audio/mpeg','size'=>$stored['file_size'],'duration'=>$stored['duration'],'storage_scope'=>$stored['storage_scope'],'storage_engine'=>$stored['storage_engine'],'storage_domain'=>$stored['storage_domain'],'tenant_id'=>$tenant,'user_id'=>$user];
     }
-    public static function query(int $tenant,int $user,int $task): array
+    public static function query(int $tenant,int $user,int $task,bool $canvas=false): array
     {
-        $row=AiAppTask::where(['id'=>$task,'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>'aigc_llm','action_code'=>self::ACTION])->find();
+        $app=$canvas?'aigc_canvas':'aigc_llm';
+        $action=$canvas?self::CANVAS_ACTION:self::ACTION;
+        $row=AiAppTask::where(['id'=>$task,'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>$app,'action_code'=>$action])->find();
         if(!$row)throw new \InvalidArgumentException('配音任务不存在');
-        $log=AiConsumptionLog::where(['app_task_id'=>$task,'tenant_id'=>$tenant,'user_id'=>$user,'action_code'=>self::ACTION,'api_code'=>'tts_async','billing_status'=>'reserved'])->find();
+        $pending=AiConsumptionLog::where(['app_task_id'=>$task,'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>$app,'action_code'=>$action,'billing_status'=>'reserved']);
+        if(!$canvas)$pending->where('api_code','tts_async');
+        $log=$pending->find();
         if($log){try{self::reconcile((int)$log['id'],$tenant);}catch(\Throwable $e){self::uncertain((int)$log['id']);}$row=AiAppTask::find($task);}
-        $billing=array_values(array_unique(AiConsumptionLog::where(['app_task_id'=>$task,'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>'aigc_llm','action_code'=>self::ACTION])->column('billing_status')));
+        $billing=array_values(array_unique(AiConsumptionLog::where(['app_task_id'=>$task,'tenant_id'=>$tenant,'user_id'=>$user,'app_code'=>$app,'action_code'=>$action])->column('billing_status')));
         return ['task_id'=>$task,'status'=>$row['status'],'billing_status'=>count($billing)===1?$billing[0]:'unknown','results'=>((array)$row['result_summary'])['results']??[]];
     }
     private static function wake(array $log): void
     {
+        if($log['action_code']!==self::ACTION)return;
         Db::transaction(function()use($log){
             $task=AiAppTask::find($log['app_task_id']);$step=AgentStore::owner('step',(int)$log['tenant_id'],(int)$log['user_id'])->where(['id'=>$task['business_id'],'task_id'=>$task['id'],'tool_code'=>self::CODE])->find();if(!$step)return;
             $run=AgentStore::owner('run',(int)$log['tenant_id'],(int)$log['user_id'])->where('id',$step['run_id'])->lock(true)->find();
@@ -293,7 +349,16 @@ final class AgentSpeechTool
     }
     public static function scan(): void
     {
-        $rows=AiConsumptionLog::where(['app_code'=>'aigc_llm','action_code'=>self::ACTION,'billing_status'=>'reserved'])->where('update_time','<',time()-60)->order('update_time')->limit(5)->select();
+        $rows = AiConsumptionLog::where('billing_status', 'reserved')
+            ->where(function ($owners) {
+                $owners->where(function ($agent) {
+                    $agent->where(['app_code' => 'aigc_llm', 'action_code' => self::ACTION]);
+                })->whereOr(function ($canvas) {
+                    $canvas->where(['app_code' => 'aigc_canvas', 'action_code' => self::CANVAS_ACTION]);
+                });
+            })
+            ->where('update_time', '<', time() - 60)
+            ->order('update_time')->limit(5)->select();
         foreach($rows as $row)try{self::reconcile((int)$row['id'],(int)$row['tenant_id']);}catch(\Throwable $e){self::uncertain((int)$row['id']);}
         // A crash after settlement but before waking the Agent must also recover.
         $tasks=AgentStore::table('step')->where('tool_code',self::CODE)->whereIn('status',['running','needs_review','submitting'])->where('task_id','>',0)->column('task_id');
