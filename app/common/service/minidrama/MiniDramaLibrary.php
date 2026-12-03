@@ -83,20 +83,60 @@ final class MiniDramaLibrary
         }
     }
 
-    /** 只读取本次选中的文字资料，图片和未选择的资料不进入剧本提示词。 */
-    public static function scriptReferenceDetails(int $user, array $roleIds, ?int $productId): array
+    /** 所选资料提供文字背景，只有明确引用的角色和商品才附带形象图。 */
+    public static function scriptReferenceDetails(int $user, array $roleIds, ?int $productId, array $mentions = []): array
     {
         $roles = $roleIds === [] ? [] : self::records('role', $user, true)
-            ->whereIn('id', $roleIds)->field('name,description')->order('id')->select()->toArray();
+            ->whereIn('id', $roleIds)->field('id,tenant_id,user_id,cover_asset_id,name,description')->order('id')->select()->all();
         if (count($roles) !== count($roleIds)) {
             throw new InvalidArgumentException('请选择可用的人物资料');
         }
         $product = $productId === null ? null : self::records('product', $user, true)->where('id', $productId)
-            ->field('name,description,brand,specification,selling_points,demo_action')->findOrEmpty();
+            ->field('id,tenant_id,user_id,cover_asset_id,name,description,brand,specification,selling_points,demo_action')->findOrEmpty();
         if ($product !== null && $product->isEmpty()) {
             throw new InvalidArgumentException('请选择可用的商品资料');
         }
-        return ['roles' => $roles, 'product' => $product?->toArray()];
+
+        $images = [];
+        foreach ($roles as $role) {
+            $key = 'role:' . $role['id'];
+            if (isset($mentions[$key])) {
+                $asset = self::currentRoleAsset($role);
+                if (!$asset->isEmpty()) {
+                    $images[$key] = self::assetDto($asset)['url'];
+                }
+            }
+        }
+        if ($product !== null && isset($mentions['product:' . $productId])) {
+            $assets = self::itemAssets('product', $product);
+            if ((int)$product['user_id'] === 0) {
+                $assets->where('file_id', '>', 0);
+            }
+            $coverId = (int)$product['cover_asset_id'];
+            if ($coverId > 0) {
+                $cover = (clone $assets)->where('id', $coverId)->findOrEmpty();
+                if (!$cover->isEmpty()) {
+                    $images['product:' . $productId] = self::assetDto($cover)['url'];
+                }
+            }
+            if (empty($images['product:' . $productId])) {
+                foreach ($assets->order('id')->select() as $asset) {
+                    $url = self::assetDto($asset)['url'];
+                    $images['product:' . $productId] = $url;
+                    if ($url !== '') {
+                        break;
+                    }
+                }
+            }
+        }
+
+        $roleFields = array_flip(['name', 'description']);
+        $productFields = $roleFields + array_flip(['brand', 'specification', 'selling_points', 'demo_action']);
+        return [
+            'roles' => array_map(static fn(MiniDramaRole $role): array => array_intersect_key($role->toArray(), $roleFields), $roles),
+            'product' => $product === null ? null : array_intersect_key($product->toArray(), $productFields),
+            'images' => $images,
+        ];
     }
 
     public static function save(string $kind, int $user, array $input): array
