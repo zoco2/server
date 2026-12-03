@@ -1023,11 +1023,11 @@ PROMPT;
             $db->execute($sqlite);
         }
         $db->execute('CREATE TABLE la_tenant_file (id INTEGER PRIMARY KEY, tenant_id INTEGER, source INTEGER, source_id INTEGER,
-            type INTEGER, uri TEXT, storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, delete_time INTEGER)');
+            type INTEGER, name TEXT, uri TEXT, storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, delete_time INTEGER)');
         $fileSource = \app\common\enum\FileEnum::SOURCE_USER;
         $imageType = \app\common\enum\FileEnum::IMAGE_TYPE;
         $file = ['tenant_id' => 2, 'source_id' => 2, 'source' => $fileSource, 'type' => $imageType,
-            'uri' => 'https://images.example.test/upload.png'];
+            'name' => '上传照片.png', 'uri' => 'https://images.example.test/upload.png'];
         $db->name('tenant_file')->insert($file + ['id' => 101]);
         $db->name('tenant_file')->insert($file + ['id' => 102]);
         $db->name('tenant_file')->insert(array_replace($file, ['id' => 103, 'source_id' => 3]));
@@ -1554,7 +1554,8 @@ PROMPT;
         $saveShots = static fn(array $state, array $items): array =>
             $send($projectQuery + ['revision' => $state['revision'], 'items' => $items], $token, path: $mini . 'saveShots');
         $beforeShots = $loadShots();
-        check($beforeShots['items'] === [] && $beforeShots['project']['id'] === $script['id'], '已保存剧本可打开空分镜');
+        check($beforeShots['items'] === [] && $beforeShots['project']['id'] === $script['id']
+            && $beforeShots['project']['reference_materials'] === [], '旧剧本可打开空分镜和空参考素材');
         check($send([], $sameTenantOtherToken, 'GET', path: $mini . 'shots', query: $projectQuery)['code'] === 0,
             '其他用户无法读取该剧本的分镜');
         $firstShot = ['name' => '店主提壶', 'prompt_template' => '画面缓慢推进', 'dialogue' => '来喝茶。',
@@ -1564,10 +1565,12 @@ PROMPT;
         check($saveReply['code'] === 1, '保存分镜失败：' . $saveReply['msg']);
         $savedShots = $saveReply['data'];
         [$firstSaved, $secondSaved] = $savedShots['items'];
-        $legacyItems = array_map(static fn(array $item): array => array_diff_key($item, ['model' => true, 'model_options' => true]),
-            $savedShots['items']);
-        check($savedShots['revision'] === hash('sha256', json_encode([$savedShots['project'], $legacyItems], JSON_THROW_ON_ERROR)),
-            '没有模型配置的分镜继续使用原快照摘要');
+        $legacyItems = array_map(static fn(array $item): array => array_diff_key($item,
+            ['model' => true, 'model_options' => true, 'reference_file_ids' => true]), $savedShots['items']);
+        $legacyProject = array_diff_key($savedShots['project'], ['reference_materials' => true]);
+        check($firstSaved['reference_file_ids'] === [] && $savedShots['revision'] === hash('sha256',
+            json_encode([$legacyProject, $legacyItems], JSON_THROW_ON_ERROR)),
+            '没有模型配置或参考素材的分镜继续使用原快照摘要');
         check($loadShots() === $savedShots && array_intersect_key($firstSaved, $firstShot) === $firstShot,
             '重新读取多个分镜时，保持顺序、台词、毫秒时长和资料引用');
         $reordered = $saveShots($savedShots, [$secondSaved, $firstSaved])['data'];
@@ -1579,6 +1582,82 @@ PROMPT;
         check($withoutReferences['items'][1]['role_ids'] === [] && !$withoutReferences['items'][1]['use_product']
             && $saveShots($withoutReferences, $withoutReferences['items'])['code'] === 1,
             '剧本移除引用后仍能保存已有分镜');
+
+        $audioType = \app\common\enum\FileEnum::AUDIO_TYPE;
+        $audioUrl = 'https://images.example.test/voice.mp3';
+        $db->name('tenant_file')->insert(array_replace($file, [
+            'id' => 110, 'type' => $audioType, 'name' => '独白.mp3', 'uri' => $audioUrl,
+        ]));
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 111, 'type' => \app\common\enum\FileEnum::VIDEO_TYPE]));
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 112, 'delete_time' => time()]));
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 113, 'source' => \app\common\enum\FileEnum::SOURCE_ADMIN]));
+        $referenceScript = array_replace($scriptDraft, ['name' => '剧本参考素材', 'reference_file_ids' => [110, 101, 110]]);
+        $referenceShot = array_replace($secondShot, ['use_product' => false, 'reference_file_ids' => [101, 110, 101]]);
+        $saveReferences = static fn(array $input): array => $send($input, $token, path: $mini . 'saveScript');
+        $tooManyReferences = $saveReferences(array_replace($referenceScript, ['reference_file_ids' => range(200, 230)]));
+        check($tooManyReferences['code'] === 0 && str_contains($tooManyReferences['msg'], '30'), '限制项目素材总数');
+        foreach ([103, 104, 111, 112, 113, 999] as $unavailableId) {
+            check($saveReferences(array_replace($referenceScript, ['reference_file_ids' => [110, $unavailableId]]))['code'] === 0,
+                '剧本素材必须属于本人和当前租户，且是未删除的图片或音频');
+        }
+        $badReferenceShot = array_replace($referenceShot, ['reference_file_ids' => [102]]);
+        $previousProjectCount = $db->name('minidrama_project')->count();
+        check($saveReferences($referenceScript + ['shots' => [$badReferenceShot]])['code'] === 0
+            && $db->name('minidrama_project')->count() === $previousProjectCount,
+            '拒绝分镜引用未关联到剧本的文件并回滚整个创建');
+        $referenceReply = $saveReferences($referenceScript + ['shots' => [$referenceShot]]);
+        check($referenceReply['code'] === 1, '保存参考素材失败：' . $referenceReply['msg']);
+        $withFiles = $referenceReply['data'];
+        $materials = [
+            ['id' => 110, 'name' => '独白.mp3', 'kind' => 'audio', 'url' => $audioUrl],
+            ['id' => 101, 'name' => '上传照片.png', 'kind' => 'image', 'url' => $file['uri']],
+        ];
+        $scriptList = $send([], $token, 'GET', path: $mini . 'scripts')['data'];
+        check($scriptList['supports_reference_materials'] === true && in_array($withFiles, $scriptList['items'], true)
+            && $withFiles['reference_materials'] === $materials, '保存与列表返回有序去重的图片和音频素材');
+        $referenceQuery = ['project_id' => $withFiles['id']];
+        $readReferences = static fn(): array => $send([], $token, 'GET', path: $mini . 'shots', query: $referenceQuery)['data'];
+        $attached = $readReferences();
+        check($attached['project']['reference_materials'] === $materials && $attached['items'][0]['reference_file_ids'] === [101, 110],
+            '重新进入工作台后保持剧本素材和分镜引用各自的顺序');
+        $db->name('tenant_file')->where('id', 110)->update(['uri' => 'https://images.example.test/voice-new.mp3']);
+        $freshLinks = $readReferences();
+        check($freshLinks['project']['reference_materials'][0]['url'] !== $audioUrl && $freshLinks['revision'] === $attached['revision'],
+            '重新解析素材地址，链接变化不会使编辑版本失效');
+        $db->name('tenant_config')->insert(['tenant_id' => 2, 'type' => 'storage', 'name' => 'qiniu',
+            'value' => '{"private_access":true,"domain":""}']);
+        $db->name('tenant_file')->where('id', 110)->update([
+            'uri' => 'uploads/voice.mp3', 'storage_scope' => 'tenant', 'storage_engine' => 'qiniu', 'storage_domain' => '',
+        ]);
+        $unavailablePreview = $readReferences();
+        check($unavailablePreview['project']['reference_materials'][0] === array_replace($materials[0], ['url' => ''])
+            && $unavailablePreview['revision'] === $freshLinks['revision']
+            && $unavailablePreview['items'][0]['reference_file_ids'] === [101, 110]
+            && $saveReferences($referenceScript + ['id' => $withFiles['id'], 'shots' => $unavailablePreview['items'],
+                'revision' => $unavailablePreview['revision']])['code'] === 1,
+            '私有素材无法签名时保留 ID、分镜关联和版本，保存工作台不解除引用');
+        $freshLinks = $readReferences();
+        $existingReferenceShot = $freshLinks['items'][0];
+        unset($existingReferenceShot['reference_file_ids']);
+        $editReferences = $scriptDraft + ['id' => $withFiles['id']];
+        $unchangedRefs = $saveReferences($editReferences + ['shots' => [$existingReferenceShot], 'revision' => $freshLinks['revision']]);
+        check($unchangedRefs['code'] === 1 && array_column($unchangedRefs['data']['reference_materials'], 'id') === [110, 101]
+            && $readReferences()['items'][0]['reference_file_ids'] === [101, 110],
+            '旧客户端同时省略两级参考素材字段时保留原关联');
+        $withFiles = $readReferences();
+        check($saveReferences($editReferences + ['reference_file_ids' => [110], 'shots' => [$existingReferenceShot],
+            'revision' => $withFiles['revision']])['code'] === 1 && $readReferences()['items'][0]['reference_file_ids'] === [110],
+            '剧本移除图片且分镜省略引用时，只清除分镜对应的图片绑定');
+        check($saveReferences($editReferences + ['reference_file_ids' => [110, 101]])['code'] === 1
+            && $readReferences()['items'][0]['reference_file_ids'] === [110], '重新附加项目素材不会还原分镜已移除的绑定');
+        $db->name('tenant_file')->where('id', 110)->update(['delete_time' => time()]);
+        $afterFileDeletion = $readReferences();
+        check(array_column($afterFileDeletion['project']['reference_materials'], 'id') === [101]
+            && $afterFileDeletion['items'][0]['reference_file_ids'] === []
+            && $saveReferences($editReferences + ['shots' => [$existingReferenceShot], 'revision' => $afterFileDeletion['revision']])['code'] === 1,
+            '上传记录另行删除时读取忽略旧素材，仍允许旧客户端继续编辑剧本');
+        check($saveReferences($editReferences + ['reference_file_ids' => []])['code'] === 1
+            && $readReferences()['project']['reference_materials'] === [], '可明确清空已保存的全部参考素材');
 
         // 用已保存分镜走真实 Server HTTP 路由，网关报价、生成和账单由本地 fixture 返回。
         $shotGatewayState = 'in_progress';
