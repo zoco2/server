@@ -9,6 +9,7 @@ use app\common\model\minidrama\MiniDramaAsset;
 use app\common\model\minidrama\MiniDramaJob;
 use app\common\model\minidrama\MiniDramaShot;
 use app\common\service\model_hub\ModelHubBillingClient;
+use app\common\service\model_hub\ModelHubCatalogService;
 use app\common\service\model_hub\ModelHubMediaSettlement;
 use app\common\service\model_hub\ModelHubMediaWebhook;
 use app\common\service\model_hub\ModelHubRuntimeService;
@@ -29,7 +30,7 @@ final class MiniDramaShotVideos
     {
         $options = self::options($input);
         $prompt = self::prompt(self::shot($user, $options['project_id'], $options['shot_id']));
-        $quote = self::findQuote($options);
+        $quote = self::findQuote($options, localEstimate: true);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
             'quote_key' => self::quoteKey($user, $options, $prompt, $quote),
@@ -247,11 +248,14 @@ final class MiniDramaShotVideos
         return $prompt;
     }
 
-    private static function findQuote(array $options): array
+    private static function findQuote(array $options, bool $localEstimate = false): array
     {
-        return ModelHubVideoClient::configured()->quote($options['provider'], [
+        $client = ModelHubVideoClient::configured();
+        $spec = [
             'capability' => 'video', 'model' => $options['model'], 'size' => $options['size'], 'seconds' => $options['seconds'],
-        ]);
+        ];
+        return $localEstimate ? ModelHubCatalogService::quote($options['provider'], $spec, $client)
+            : $client->quote($options['provider'], $spec);
     }
 
     private static function quoteKey(int $user, array $options, string $prompt, array $quote): string

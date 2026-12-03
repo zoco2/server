@@ -1,0 +1,246 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\common\service\model_hub;
+
+use InvalidArgumentException;
+use RuntimeException;
+use think\facade\Cache;
+
+final class ModelHubCatalogService
+{
+    private const CACHE_KEY = 'model_hub:platform_catalog:v1';
+    private const EMPTY_SNAPSHOT = ['synced_at' => null, 'models' => [], 'skus' => []];
+    private const MAX_BILLING_AMOUNT_NANO = 1_000_000_000_000_000_000;
+    private const TOKENS_PER_PRICE_UNIT = 1_000_000;
+    private const VIDEO_VARIANTS = [
+        'ark' => [
+            '864x480' => '480p', '480x864' => '480p',
+            '1280x720' => '720p', '720x1280' => '720p', '960x960' => '720p',
+            '1920x1080' => '1080p', '1080x1920' => '1080p',
+        ],
+        'bailian' => [
+            '832x480' => '480p', '480x832' => '480p', '624x624' => '480p',
+            '1280x720' => '720p', '720x1280' => '720p', '960x960' => '720p',
+            '1104x832' => '720p', '832x1104' => '720p', '1088x832' => '720p', '832x1088' => '720p',
+            '1920x1080' => '1080p', '1080x1920' => '1080p', '1440x1440' => '1080p',
+            '1648x1248' => '1080p', '1248x1648' => '1080p', '1632x1248' => '1080p', '1248x1632' => '1080p',
+        ],
+    ];
+
+    public static function cached(): array
+    {
+        $snapshot = Cache::get(self::CACHE_KEY);
+        if (!is_array($snapshot) || !is_int($snapshot['synced_at'] ?? null)
+            || !is_array($snapshot['models'] ?? null) || !is_array($snapshot['skus'] ?? null)) {
+            return self::EMPTY_SNAPSHOT;
+        }
+        return array_intersect_key($snapshot, self::EMPTY_SNAPSHOT);
+    }
+
+    public static function snapshot(?ModelHubBillingClient $client = null): array
+    {
+        $snapshot = self::cached();
+        return $snapshot['synced_at'] === null ? self::sync($client) : $snapshot;
+    }
+
+    public static function sync(?ModelHubBillingClient $client = null): array
+    {
+        $catalog = ($client ?? ModelHubBillingClient::configured())->catalog();
+        if (!is_array($catalog['models'] ?? null) || !array_is_list($catalog['models'])
+            || !is_array($catalog['skus'] ?? null) || !array_is_list($catalog['skus'])) {
+            throw new RuntimeException('Model Hub 计费目录格式无效');
+        }
+        $snapshot = ['synced_at' => time(), 'models' => $catalog['models'], 'skus' => $catalog['skus']];
+        // 模型与 SKU 共用一份目录，远端失败时保留上次同步结果。
+        if (!Cache::set(self::CACHE_KEY, $snapshot, 0)) {
+            throw new RuntimeException('Model Hub 目录缓存写入失败');
+        }
+        return $snapshot;
+    }
+
+    public static function hasMediaQuote(
+        array $snapshot,
+        string $capability,
+        string $provider,
+        string $model,
+        string $size,
+    ): bool {
+        try {
+            self::resolvePrice($snapshot, $capability, $provider, $model, $size);
+            return true;
+        } catch (InvalidArgumentException | RuntimeException) {
+            return false;
+        }
+    }
+
+    public static function quote(string $provider, array $spec, ?ModelHubBillingClient $client = null): array
+    {
+        $capability = $spec['capability'] ?? null;
+        $model = $spec['model'] ?? null;
+        $size = $spec['size'] ?? '';
+        if (!in_array($capability, ['image', 'video'], true)
+            || !is_string($model) || !is_string($size)) {
+            throw new InvalidArgumentException('Model Hub 报价规格无效');
+        }
+        [$sku, $variant, $limits, $rates] = self::resolvePrice(self::snapshot($client), $capability, $provider, $model, $size);
+
+        if ($capability === 'image') {
+            $quantity = self::parseQuantity($spec['n'] ?? 1);
+            $maximum = $limits['max_images'] ?? 0;
+            if ($quantity === null || isset($spec['seconds']) || ($maximum > 0 && $quantity > $maximum)) {
+                throw new InvalidArgumentException('Model Hub 生图报价规格无效');
+            }
+            // 大图档位按较高单价预留，最终账单按供应商返回的实际图片尺寸结算。
+            $amount = self::multiplyPrice(max($rates), $quantity);
+        } else {
+            $seconds = self::parseQuantity($spec['seconds'] ?? null);
+            $minimum = $limits['min_seconds'] ?? 0;
+            $maximum = $limits['max_seconds'] ?? 0;
+            if ($seconds === null || $seconds > 4294967295 || $seconds < $minimum
+                || ($maximum > 0 && $seconds > $maximum) || isset($spec['n'])) {
+                throw new InvalidArgumentException('Model Hub 视频报价规格无效');
+            }
+            $amount = isset($rates['video_seconds'])
+                ? self::multiplyPrice($rates['video_seconds'], $seconds)
+                : self::estimateVideoTokenPrice($rates['video_output_tokens'], $seconds, $variant);
+        }
+
+        return [
+            'estimated_amount_nano' => $amount,
+            'sku_id' => $sku['id'],
+            'price_version' => $sku['version'],
+            'provider' => $provider,
+        ];
+    }
+
+    private static function resolvePrice(array $snapshot, string $capability, string $provider, string $model, string $size): array
+    {
+        if (!in_array($capability, ['image', 'video'], true) || !ModelHubBillingClient::isRoute($provider, $model)) {
+            throw new InvalidArgumentException('Model Hub 报价规格无效');
+        }
+        $limits = self::routeLimits($snapshot, $model, $provider, $capability);
+        if ($capability === 'image') {
+            $variant = strtolower(trim($size));
+            if ($variant !== '' && !ModelHubImageClient::isSize($variant)) {
+                throw new InvalidArgumentException('Model Hub 生图报价规格无效');
+            }
+        } else {
+            $variant = self::VIDEO_VARIANTS[$provider][$size] ?? null;
+            $sizes = $limits['sizes'] ?? [];
+            if ($variant === null || !is_array($sizes) || ($sizes !== [] && !in_array($size, $sizes, true))) {
+                throw new InvalidArgumentException('Model Hub 视频报价规格无效');
+            }
+        }
+        $sku = self::pickSku($snapshot, $model, $capability, $variant);
+        return [$sku, $variant, $limits, self::rates($sku, $capability)];
+    }
+
+    private static function routeLimits(array $snapshot, string $model, string $provider, string $capability): array
+    {
+        foreach ($snapshot['models'] as $entry) {
+            if (($entry['id'] ?? null) !== $model) {
+                continue;
+            }
+            foreach ((array)($entry['providers'] ?? []) as $offer) {
+                if (($offer['id'] ?? null) === $provider && in_array($capability, (array)($offer['capabilities'] ?? []), true)) {
+                    $metadata = $offer['model_metadata'][$capability] ?? [];
+                    if (($metadata['features']['text'] ?? true) !== false) {
+                        return (array)($metadata['limits'] ?? []);
+                    }
+                }
+            }
+        }
+        throw new InvalidArgumentException('所选 Model Hub 供应商、模型或能力暂不可用');
+    }
+
+    private static function pickSku(array $snapshot, string $model, string $capability, string $variant): array
+    {
+        $exact = null;
+        $default = null;
+        foreach ($snapshot['skus'] as $sku) {
+            if (($sku['model'] ?? null) !== $model || ($sku['capability'] ?? null) !== $capability) {
+                continue;
+            }
+            $size = $sku['variant'] ?? null;
+            if ($size === $variant) {
+                $exact = $sku;
+                break;
+            }
+            if ($size === '') {
+                $default = $sku;
+            }
+        }
+        // 公开目录可能未返回停用规则。提交时由在线报价核对该规格和版本。
+        $selected = $exact ?? $default;
+        if (($selected['enabled'] ?? null) !== true || !is_string($selected['id'] ?? null) || $selected['id'] === ''
+            || !is_int($selected['version'] ?? null) || $selected['version'] < 1) {
+            throw new RuntimeException('所选 Model Hub 模型或规格暂无可用报价');
+        }
+        return $selected;
+    }
+
+    private static function rates(array $sku, string $capability): array
+    {
+        $allowed = $capability === 'image' ? ['images', 'images_large'] : ['video_seconds', 'video_output_tokens'];
+        $prices = [];
+        foreach ((array)($sku['rates'] ?? []) as $rate) {
+            $metric = $rate['metric'] ?? null;
+            $price = self::parseNano($rate['price_nano'] ?? null);
+            if (!in_array($metric, $allowed, true) || $price === null || isset($prices[$metric])) {
+                throw new RuntimeException('Model Hub SKU 单价格式无效');
+            }
+            $prices[$metric] = $price;
+        }
+        if ($capability === 'image' ? !isset($prices['images']) || (isset($prices['images_large']) && ($sku['image_large_above_pixels'] ?? 0) <= 0)
+            : count($prices) !== 1) {
+            throw new RuntimeException('Model Hub SKU 单价格式无效');
+        }
+        return $prices;
+    }
+
+    private static function estimateVideoTokenPrice(int $price, int $seconds, string $variant): int
+    {
+        // 与 Model Hub 保持同一预算：像素上限、30 fps、每 1024 像素一个 Token 向上取整。
+        $pixels = match ($variant) {
+            '480p' => 450_000,
+            '720p' => 1_050_000,
+            '1080p' => 2_400_000,
+        };
+        $tokens = intdiv($seconds * $pixels * 30 + 1023, 1024);
+        $unit = self::TOKENS_PER_PRICE_UNIT;
+        $remaining = $tokens % $unit;
+        // 先拆分整百万和余量，避免乘法转成浮点数。只在最后一步四舍五入到纳元。
+        $amount = self::multiplyPrice($price, intdiv($tokens, $unit))
+            + self::multiplyPrice(intdiv($price, $unit), $remaining)
+            + intdiv(($price % $unit) * $remaining + intdiv($unit, 2), $unit);
+        if ($amount > self::MAX_BILLING_AMOUNT_NANO) {
+            throw new RuntimeException('Model Hub 预估金额超出可计费范围');
+        }
+        return $price > 0 ? max(1, $amount) : 0;
+    }
+
+    private static function multiplyPrice(int $price, int $quantity): int
+    {
+        if ($price > 0 && $quantity > intdiv(self::MAX_BILLING_AMOUNT_NANO, $price)) {
+            throw new RuntimeException('Model Hub 预估金额超出可计费范围');
+        }
+        return $price * $quantity;
+    }
+
+    private static function parseQuantity(mixed $value): ?int
+    {
+        $quantity = is_int($value) ? $value : self::parseNano($value);
+        return $quantity !== null && $quantity > 0 ? $quantity : null;
+    }
+
+    private static function parseNano(mixed $value): ?int
+    {
+        if (!is_string($value)) {
+            return null;
+        }
+        $amount = (int)$value;
+        return $amount >= 0 && (string)$amount === $value ? $amount : null;
+    }
+}

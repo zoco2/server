@@ -6,7 +6,6 @@ namespace app\common\service\model_hub;
 
 use InvalidArgumentException;
 use RuntimeException;
-use WpOrg\Requests\Exception as RequestException;
 use WpOrg\Requests\Requests;
 use WpOrg\Requests\Response;
 
@@ -19,21 +18,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
     /** 公开目录按供应商分别声明规格，同一模型在不同供应商可以有不同的尺寸或时长。 */
     public function textVideoModels(): array
     {
-        try {
-            $response = Requests::get($this->baseUrl . '/models', $this->headers(), ['max_bytes' => 2 * 1024 * 1024] + self::options());
-        } catch (RequestException $error) {
-            throw new RuntimeException('无法连接 Model Hub 获取视频模型目录', 0, $error);
-        }
-        if ((int)$response->status_code !== 200) {
-            throw new RuntimeException('读取 Model Hub 视频模型目录失败（HTTP ' . (int)$response->status_code . '）');
-        }
-        $catalog = json_decode($response->body, true);
-        if (!is_array($catalog['data'] ?? null) || !array_is_list($catalog['data'])) {
-            throw new RuntimeException('Model Hub 模型目录格式无效');
-        }
-
+        $catalog = ModelHubCatalogService::snapshot($this);
         $models = [];
-        foreach ($catalog['data'] as $entry) {
+        foreach ($catalog['models'] as $entry) {
             $model = $entry['id'] ?? null;
             foreach ((array)($entry['providers'] ?? []) as $offer) {
                 $provider = $offer['id'] ?? null;
@@ -46,7 +33,8 @@ final class ModelHubVideoClient extends ModelHubBillingClient
                     || $limits['max_seconds'] < $limits['min_seconds']) {
                     continue;
                 }
-                $sizes = array_values(array_unique(array_filter($limits['sizes'], self::isSize(...))));
+                $sizes = array_values(array_unique(array_filter($limits['sizes'], static fn($size): bool =>
+                    self::isSize($size) && ModelHubCatalogService::hasMediaQuote($catalog, 'video', $provider, $model, $size))));
                 if ($sizes !== []) {
                     $models[] = [
                         'provider' => $provider,

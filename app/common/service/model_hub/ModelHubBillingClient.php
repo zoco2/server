@@ -63,7 +63,7 @@ class ModelHubBillingClient
         if ((int)$response->status_code !== 200) {
             throw new RuntimeException('读取 Model Hub 计费目录失败（HTTP ' . (int)$response->status_code . '）');
         }
-        // 在 JSON 类型层面区分空列表和空对象，损坏的快照不能覆盖本地目录。
+        // 在 JSON 类型层面区分空列表和空对象，损坏的返回不能覆盖本地目录。
         $catalog = json_decode($response->body);
         if (!is_array($catalog->models ?? null) || !is_array($catalog->skus ?? null)) {
             throw new RuntimeException('Model Hub 计费目录格式无效');

@@ -21,7 +21,7 @@ final class MiniDramaProductImages
     public static function quote(string $provider, string $model, string $size): array
     {
         self::requireSquare($size);
-        $quote = MiniDramaRoleImages::findQuote(ModelHubImageClient::configured(), $provider, $model, $size, true);
+        $quote = MiniDramaRoleImages::findQuote(ModelHubImageClient::configured(), $provider, $model, $size, true, localEstimate: true);
         return ['reserved_points' => number_format(ModelHubBillingClient::points($quote['estimated_amount_nano'], true), 2, '.', '')];
     }
 
