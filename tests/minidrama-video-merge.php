@@ -512,6 +512,74 @@ namespace {
     check($trimmed['changes'] === ['shots' => [['key' => 'a', 'prompt_template' => "\r\n保留的台词\r\n"]],
         'script_text' => " \r\n\r\n保留的台词\r\n\n\n"], 'Deleting edge lines retains the original spacing in both fields');
 
+    Db::name('minidrama_product')->insertAll([
+        ['id' => 12, 'tenant_id' => 1, 'user_id' => 1, 'name' => '烧饼'],
+        ['id' => 13, 'tenant_id' => 1, 'user_id' => 1, 'name' => '纸巾包装'],
+    ]);
+    $scriptLines = array_replace(array_fill(1, 13, '保留画面'), [
+        1 => '剧本正文',
+        2 => '参考 @商品「12·烧饼」 为画面中 @商品「12·烧饼」 烧饼的形象。',
+        7 => '主角喊（卖刚出炉的烧饼咯），灰衣男子听到卖烧饼的突然转过身回头，说他是卖烧饼的，快看啊！他是卖烧饼的！',
+        8 => '老人说：什么？居然是卖烧饼的！此等人才怎么会在这',
+        9 => '皇帝说：真是卖烧饼的！',
+        12 => '前皇帝说：送我两麻袋刚出炉的芝麻烧饼啊？',
+    ]);
+    $shotLines = array_replace($scriptLines, [1 => '分镜画面']);
+    Requests::$textEdits = [
+        [2, '烧饼', '纸巾包装', 0],
+        [7, '卖刚出炉的烧饼咯', '卖刚拆封的纸巾咯', 0],
+        [7, '听到卖烧饼的突然转过身回头', '听到卖纸巾的突然转过身回头', 1],
+        [7, '他是卖烧饼的，快看啊！他是卖烧饼的！', '他是卖纸巾的，快看啊！他是卖纸巾的！', 2],
+        [8, '什么？居然是卖烧饼的！此等人才怎么会在这', '什么？居然是卖纸巾的！此等人才怎么会在这', 3],
+        [9, '真是卖烧饼的！', '真是卖纸巾的！', 4],
+        [12, '送我两麻袋刚出炉的芝麻烧饼啊？', '送我两箱纸巾啊？', 5],
+        [15, '烧饼', '纸巾包装', 6],
+        [20, '卖刚出炉的烧饼咯', '卖刚拆封的纸巾咯', 7],
+        [20, '听到卖烧饼的突然转过身回头', '听到卖纸巾的突然转过身回头', 8],
+        [20, '他是卖烧饼的，快看啊！他是卖烧饼的！', '他是卖纸巾的，快看啊！他是卖纸巾的！', 9],
+        [21, '什么？居然是卖烧饼的！此等人才怎么会在这', '什么？居然是卖纸巾的！此等人才怎么会在这', 10],
+        [22, '真是卖烧饼的！', '真是卖纸巾的！', 11],
+        [25, '送我两麻袋刚出炉的芝麻烧饼啊？', '送我两箱纸巾啊？', 12],
+    ];
+    Requests::$textUsage = ['prompt_tokens' => 2518, 'completion_tokens' => 408, 'total_tokens' => 2926];
+    $globalIndexes = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, [
+        'request_id' => 'swap-global-edit-numbers', 'old_product_id' => 12, 'new_product_id' => 13,
+        'script_text' => implode("\n", $scriptLines),
+        'shots' => [['key' => 'a', 'use_product' => true, 'prompt_template' => implode("\n", $shotLines), 'dialogue' => '']],
+    ]));
+    $expectedLines = array_replace($scriptLines, [
+        2 => '参考 @商品「13·纸巾包装」 为画面中 @商品「13·纸巾包装」 纸巾包装的形象。',
+        7 => '主角喊（卖刚拆封的纸巾咯），灰衣男子听到卖纸巾的突然转过身回头，说他是卖纸巾的，快看啊！他是卖纸巾的！',
+        8 => '老人说：什么？居然是卖纸巾的！此等人才怎么会在这',
+        9 => '皇帝说：真是卖纸巾的！',
+        12 => '前皇帝说：送我两箱纸巾啊？',
+    ]);
+    check($globalIndexes['status'] === 'settled' && $globalIndexes['charged_points'] === '2.93'
+        && $globalIndexes['changes'] === ['shots' => [['key' => 'a',
+            'prompt_template' => implode("\n", array_replace($expectedLines, [1 => '分镜画面']))]],
+            'script_text' => implode("\n", $expectedLines)],
+        'A complete response using global edit numbers still applies when each matched phrase is unique on its line');
+
+    $repeatInput = array_replace($rewriteInput, [
+        'script_text' => '@角色「5·主角」拿起茶壶，又拿起茶壶。哈哈哈。', 'shots' => [],
+    ]);
+    Requests::$textEdits = [[1, '又拿起茶壶', '又拿起玻璃水杯']];
+    $withoutIndex = MiniDramaProductRewrite::run(1, array_replace($repeatInput, ['request_id' => 'swap-unique-phrase']));
+    check($withoutIndex['changes']['script_text'] === '@角色「5·主角」拿起茶壶，又拿起玻璃水杯。哈哈哈。',
+        'A unique short phrase can omit its occurrence number');
+    foreach ([
+        'ambiguous' => [1, '茶壶', '玻璃水杯'],
+        'overlapping-matches' => [1, '哈哈', '微笑'],
+        'invalid-occurrence' => [1, '茶壶', '玻璃水杯', 2],
+        'protected' => [1, '主角', '配角', 12],
+        'different-punctuation' => [1, '拿起茶壶,', '拿起玻璃水杯,', 0],
+    ] as $reason => $edit) {
+        Requests::$textEdits = [$edit];
+        $badEdit = MiniDramaProductRewrite::run(1, array_replace($repeatInput, ['request_id' => 'swap-' . $reason]));
+        check($badEdit['changes'] === null && $badEdit['reason'] === 'invalid_rewrite_result',
+            'An unresolvable edit remains invalid: ' . $reason);
+    }
+
     $truncatedInput = array_replace($mirroredInput, ['request_id' => 'swap-truncated']);
     $beforeCalls = count(Requests::$textRequests);
     Requests::$textFinishReason = 'length';
