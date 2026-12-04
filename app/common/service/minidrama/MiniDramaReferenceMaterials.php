@@ -43,6 +43,9 @@ final class MiniDramaReferenceMaterials
                 throw new InvalidArgumentException('分镜参考素材不存在或无权使用');
             }
             if ((int)$files[$id]['type'] === FileEnum::IMAGE_TYPE) {
+                if (trim((string)$files[$id]['uri']) === '') {
+                    throw new InvalidArgumentException('分镜参考图片不可用，请重新选择素材');
+                }
                 $images[] = $files[$id];
             }
         }

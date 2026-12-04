@@ -34,11 +34,14 @@ final class MiniDramaShotVideos
         $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
         $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
         $manifest = MiniDramaVideoReferences::manifest($sources);
-        $quote = self::findQuote($options, MiniDramaVideoReferences::urls($sources), localEstimate: true);
+        $referenceImageCount = count($sources);
+        $quote = ModelHubCatalogService::quote($options['provider'], self::quoteSpec($options) + [
+            'reference_image_count' => $referenceImageCount,
+        ]);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
             'quote_key' => self::quoteKey($user, $options, $prompt, $quote, $manifest),
-            'reference_image_count' => count($sources),
+            'reference_image_count' => $referenceImageCount,
         ];
     }
 
@@ -68,7 +71,7 @@ final class MiniDramaShotVideos
         $manifest = MiniDramaVideoReferences::manifest($sources);
         $referenceImages = MiniDramaVideoReferences::urls($sources);
         [$webhookId] = ModelHubMediaWebhook::config();
-        $quote = self::findQuote($options, $referenceImages);
+        $quote = self::liveQuote($options, $referenceImages);
         if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote, $manifest), $quoteKey)) {
             throw new InvalidArgumentException('镜头、参考图片或报价已更新，请重新获取报价');
         }
@@ -328,22 +331,24 @@ final class MiniDramaShotVideos
         return $prompt;
     }
 
-    private static function findQuote(array $options, array $referenceImages, bool $localEstimate = false): array
+    private static function quoteSpec(array $options): array
     {
-        $client = ModelHubVideoClient::configured();
-        $spec = [
+        return [
             'capability' => 'video', 'model' => $options['model'], 'size' => $options['size'], 'seconds' => $options['seconds'],
         ];
+    }
+
+    private static function liveQuote(array $options, array $referenceImages): array
+    {
+        $spec = self::quoteSpec($options);
         if ($referenceImages !== []) {
             $spec['reference_images'] = $referenceImages;
-            $quote = $client->quote($options['provider'], $spec);
-            if (($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
-                throw new RuntimeException('Model Hub 未确认参考图片，请更新网关后重试');
-            }
-            return $quote;
         }
-        return $localEstimate ? ModelHubCatalogService::quote($options['provider'], $spec, $client)
-            : $client->quote($options['provider'], $spec);
+        $quote = ModelHubVideoClient::configured()->quote($options['provider'], $spec);
+        if ($referenceImages !== [] && ($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
+            throw new RuntimeException('Model Hub 未确认参考图片，请更新网关后重试');
+        }
+        return $quote;
     }
 
     private static function quoteKey(int $user, array $options, string $prompt, array $quote, array $manifest): string

@@ -80,11 +80,15 @@ final class ModelHubCatalogService
         $capability = $spec['capability'] ?? null;
         $model = $spec['model'] ?? null;
         $size = $spec['size'] ?? '';
+        $referenceImageCount = $spec['reference_image_count'] ?? 0;
         if (!in_array($capability, ['image', 'video'], true)
-            || !is_string($model) || !is_string($size)) {
+            || !is_string($model) || !is_string($size) || !is_int($referenceImageCount) || $referenceImageCount < 0
+            || ($capability !== 'video' && $referenceImageCount !== 0)) {
             throw new InvalidArgumentException('Model Hub 报价规格无效');
         }
-        [$sku, $variant, $limits, $rates] = self::resolvePrice(self::snapshot($client), $capability, $provider, $model, $size);
+        [$sku, $variant, $limits, $rates] = self::resolvePrice(
+            self::snapshot($client), $capability, $provider, $model, $size, $referenceImageCount
+        );
 
         if ($capability === 'image') {
             $quantity = self::parseQuantity($spec['n'] ?? 1);
@@ -115,12 +119,13 @@ final class ModelHubCatalogService
         ];
     }
 
-    private static function resolvePrice(array $snapshot, string $capability, string $provider, string $model, string $size): array
+    private static function resolvePrice(array $snapshot, string $capability, string $provider, string $model, string $size,
+        int $referenceImageCount = 0): array
     {
         if (!in_array($capability, ['image', 'video'], true) || !ModelHubBillingClient::isRoute($provider, $model)) {
             throw new InvalidArgumentException('Model Hub 报价规格无效');
         }
-        $limits = self::routeLimits($snapshot, $model, $provider, $capability);
+        $limits = self::routeLimits($snapshot, $model, $provider, $capability, $referenceImageCount);
         if ($capability === 'image') {
             $variant = strtolower(trim($size));
             if ($variant !== '' && !ModelHubImageClient::isSize($variant)) {
@@ -137,7 +142,7 @@ final class ModelHubCatalogService
         return [$sku, $variant, $limits, self::rates($sku, $capability)];
     }
 
-    private static function routeLimits(array $snapshot, string $model, string $provider, string $capability): array
+    private static function routeLimits(array $snapshot, string $model, string $provider, string $capability, int $referenceImageCount): array
     {
         foreach ($snapshot['models'] as $entry) {
             if (($entry['id'] ?? null) !== $model) {
@@ -146,8 +151,19 @@ final class ModelHubCatalogService
             foreach ((array)($entry['providers'] ?? []) as $offer) {
                 if (($offer['id'] ?? null) === $provider && in_array($capability, (array)($offer['capabilities'] ?? []), true)) {
                     $metadata = $offer['model_metadata'][$capability] ?? [];
+                    $limits = (array)($metadata['limits'] ?? []);
+                    if ($referenceImageCount > 0) {
+                        $maximum = $limits['max_reference_images'] ?? null;
+                        if (($metadata['features']['reference_image'] ?? false) !== true || !is_int($maximum) || $maximum < 1) {
+                            throw new InvalidArgumentException('当前目录未确认所选模型支持参考图，请同步 Model Hub 目录或更换模型');
+                        }
+                        if ($referenceImageCount > $maximum) {
+                            throw new InvalidArgumentException('所选视频模型最多支持 ' . $maximum . ' 张参考图');
+                        }
+                        return $limits;
+                    }
                     if (($metadata['features']['text'] ?? true) !== false) {
-                        return (array)($metadata['limits'] ?? []);
+                        return $limits;
                     }
                 }
             }

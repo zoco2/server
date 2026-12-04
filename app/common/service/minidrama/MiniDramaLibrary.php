@@ -99,7 +99,7 @@ final class MiniDramaLibrary
             }
             $role = $roles[$roleId];
             $cover = self::currentRoleAsset($role);
-            if ($cover->isEmpty()) {
+            if ($cover->isEmpty() || !self::hasVideoCoverSource($cover)) {
                 throw new InvalidArgumentException('分镜关联的人物缺少参考图片');
             }
             $sources['role:' . $roleId] = ['name' => (string)$role['name'], 'asset' => $cover];
@@ -117,12 +117,33 @@ final class MiniDramaLibrary
             if ($cover->isEmpty()) {
                 $cover = $assets->order('id')->findOrEmpty();
             }
-            if ($cover->isEmpty()) {
+            if ($cover->isEmpty() || !self::hasVideoCoverSource($cover)) {
                 throw new InvalidArgumentException('分镜关联的商品缺少参考图片');
             }
             $sources['product:' . $productId] = ['name' => (string)$product['name'], 'asset' => $cover];
         }
         return $sources;
+    }
+
+    /** 预估只检查有权读取的素材记录，实际提交时再签发 URL。 */
+    private static function hasVideoCoverSource(MiniDramaAsset $asset): bool
+    {
+        $fileId = (int)$asset['file_id'];
+        $owner = (int)$asset['user_id'];
+        $tenant = (int)$asset['tenant_id'];
+        if ($fileId <= 0) {
+            return $owner > 0 && MiniDramaRoleImages::hasArchivedImageSource($asset);
+        }
+        if ($owner === 0 && $tenant === 0) {
+            try {
+                MiniDramaLegacyTemplateMedia::platformImageSource(['platform_file_id' => $fileId]);
+                return true;
+            } catch (InvalidArgumentException) {
+                return false;
+            }
+        }
+        $file = $owner > 0 ? self::file($owner, $fileId, false) : self::sharedTenantImage($tenant, $fileId);
+        return !$file->isEmpty() && (string)$file['uri'] !== '';
     }
 
     /** 所选资料提供文字背景，只有明确引用的角色和商品才附带形象图。 */
@@ -424,11 +445,16 @@ final class MiniDramaLibrary
         if ($tenantId !== (int)(request()->tenantId ?? 0)) {
             return '';
         }
-        $file = TenantFile::where(['id' => $fileId, 'tenant_id' => $tenantId, 'source' => FileEnum::SOURCE_ADMIN,
-            'type' => FileEnum::IMAGE_TYPE])->findOrEmpty();
+        $file = self::sharedTenantImage($tenantId, $fileId);
         return $file->isEmpty() ? '' : FileService::getFileUrlByStorage(
             $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? '', $signedUrlTtlSeconds
         );
+    }
+
+    private static function sharedTenantImage(int $tenantId, int $fileId): TenantFile
+    {
+        return TenantFile::where(['id' => $fileId, 'tenant_id' => $tenantId, 'source' => FileEnum::SOURCE_ADMIN,
+            'type' => FileEnum::IMAGE_TYPE])->findOrEmpty();
     }
 
     private static function file(int $user, int $id, bool $required = true): TenantFile

@@ -1782,6 +1782,7 @@ PROMPT;
         $initialShotBalance = $imageBalance();
         $shotPosts = count($httpCalls);
         $shotCallCount = $db->name('model_hub_call')->count();
+        $videoCatalogIndex = count($imageCatalog['models']);
         $imageCatalog['models'] = array_merge($imageCatalog['models'], $catalog);
         $imageCatalog['skus'] = array_merge($imageCatalog['skus'], $videoSKUs);
         ModelHubCatalogService::sync();
@@ -1789,20 +1790,49 @@ PROMPT;
             && $send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job'] === null,
             '可在已保存的分镜上加载网关目录和空任务');
         $quoteNano = 30_000_000;
-        $acknowledgeVideoImages = false;
-        $oldGateway = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
-        check($oldGateway['code'] === 0 && str_contains($oldGateway['msg'], 'Model Hub 未确认参考图片')
-            && count($httpCalls) === $shotPosts && $imageBalance() === $initialShotBalance,
-            '参考图不被旧网关确认时阻止任务提交');
-        $acknowledgeVideoImages = true;
         $beforeShotQuotes = count($quoteCalls);
+        $beforeShotCatalogGets = $imageCatalogGets;
+        $oldCatalog = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        $imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video']['features']['reference_image'] = true;
+        $imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video']['limits']['max_reference_images'] = 2;
+        check($oldCatalog['code'] === 0 && str_contains($oldCatalog['msg'], '同步 Model Hub 目录')
+            && $send($shotOptions, $token, path: $mini . 'quoteShotVideo') === $oldCatalog
+            && count($quoteCalls) === $beforeShotQuotes && $imageCatalogGets === $beforeShotCatalogGets,
+            '目录没有已同步的参考图能力时拒绝，本地预估不会请求在线报价或自动覆盖已有目录');
+        ModelHubCatalogService::sync();
+        $tooManyImages = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        check($tooManyImages['code'] === 0 && str_contains($tooManyImages['msg'], '最多支持 2 张参考图')
+            && count($quoteCalls) === $beforeShotQuotes, '参考图数量上限取当前供应商已同步的模型配置');
+        $imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video']['limits']['max_reference_images'] = 3;
+        ModelHubCatalogService::sync();
+        $beforeShotCatalogGets = $imageCatalogGets;
+        $db->name('model_hub_call')->where('id', $roleCall)->update(['update_time' => time() - 600]);
+        $beforeShotImageReads = count($imageTaskGets);
+        $db->name('tenant_file')->where('id', 102)->update(['delete_time' => time()]);
+        $missingCover = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        $db->name('tenant_file')->where('id', 102)->update(['delete_time' => null]);
+        check($missingCover['code'] === 0 && str_contains($missingCover['msg'], '商品缺少参考图片')
+            && count($quoteCalls) === $beforeShotQuotes, '本地预估拒绝已删除的商品封面');
         $shotQuote = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
         check($shotQuote['code'] === 1, '分镜报价失败：' . $shotQuote['msg']);
         $quoteKey = $shotQuote['data']['quote_key'];
         $shotSubmit = $shotOptions + ['request_id' => 'shot-video-1', 'quote_key' => $quoteKey];
         check($shotQuote['data']['reserved_points'] === '3.00' && $shotQuote['data']['reference_image_count'] === 3
-            && count($quoteCalls) === $beforeShotQuotes + 1 && count(end($quoteCalls)[1]['reference_images']) === 3
-            && $imageBalance() === $initialShotBalance, '分镜图片报价携带关联的角色图、商品图和参考图，未预占');
+            && count($quoteCalls) === $beforeShotQuotes && count($imageTaskGets) === $beforeShotImageReads
+            && $imageCatalogGets === $beforeShotCatalogGets && $imageBalance() === $initialShotBalance,
+            '缓存已同步后本地报参考图价格和数量，不请求网关、也不提前刷新图片签名');
+        $otherProvider = $send(array_replace($shotOptions, ['provider' => 'bailian', 'size' => '720x1280']),
+            $token, path: $mini . 'quoteShotVideo');
+        check($otherProvider['code'] === 0 && str_contains($otherProvider['msg'], '同步 Model Hub 目录')
+            && count($quoteCalls) === $beforeShotQuotes && $imageCatalogGets === $beforeShotCatalogGets,
+            '同名模型的参考图能力不跨供应商复用');
+        $acknowledgeVideoImages = false;
+        $oldGateway = $send($shotSubmit, $token, path: $mini . 'generateShotVideo');
+        check($oldGateway['code'] === 0 && str_contains($oldGateway['msg'], 'Model Hub 未确认参考图片')
+            && count($httpCalls) === $shotPosts && count($quoteCalls) === $beforeShotQuotes + 1
+            && $db->name('model_hub_call')->count() === $shotCallCount && $imageBalance() === $initialShotBalance,
+            '提交前仍须由网关确认实际参考图，旧网关不确认时不预占和派单');
+        $acknowledgeVideoImages = true;
         $quoteNano = 40_000_000;
         check($send($shotSubmit, $token, path: $mini . 'generateShotVideo')['code'] === 0
             && count($httpCalls) === $shotPosts && $db->name('model_hub_call')->count() === $shotCallCount,
@@ -1814,6 +1844,7 @@ PROMPT;
             '视频报价金额相同但 SKU 版本变化时也要重新确认');
         $quoteVersion = 7;
         $replies[] = [202, 'req_shot_video', '', ['id' => 'vid_shot', 'status' => 'queued']];
+        $beforeLiveShotQuote = count($quoteCalls);
         $shotReply = $send($shotSubmit, $token, path: $mini . 'generateShotVideo');
         check($shotReply['code'] === 1, '分镜生成提交失败：' . $shotReply['msg']);
         $shotJob = $shotReply['data']['job'];
@@ -1823,6 +1854,7 @@ PROMPT;
             && str_contains($shotPayload['prompt'], $firstShot['prompt_template'])
             && str_contains($shotPayload['prompt'], $firstShot['dialogue'])
             && str_contains($shotPayload['prompt'], '图片1拿起图片2') && str_contains($shotPayload['prompt'], '参考 图片3')
+            && count($quoteCalls) === $beforeLiveShotQuote + 1 && count($shotPayload['reference_images']) === 3
             && $shotPayload['reference_images'] === end($quoteCalls)[1]['reference_images']
             && $shotPayload['seconds'] === 4 && $imageBalance() === [round($initialShotBalance[0] - 3, 2), round($initialShotBalance[1] - 3, 2)],
             '提交真实网关协议前入库预占，提示词来自已保存分镜');
@@ -1891,8 +1923,8 @@ PROMPT;
         $nextShot = array_replace($shotOptions, ['shot_id' => $secondSaved['id']]);
         $beforeTextOnlyQuote = count($quoteCalls);
         $nextQuote = $send($nextShot, $token, path: $mini . 'quoteShotVideo')['data'];
-        check($nextQuote['reference_image_count'] === 0 && count($quoteCalls) === $beforeTextOnlyQuote,
-            '无参考图片的分镜继续使用本地缓存报价');
+        check($nextQuote['reference_image_count'] === 0 && $nextQuote['reserved_points'] === $shotQuote['data']['reserved_points']
+            && count($quoteCalls) === $beforeTextOnlyQuote, '同一模型和规格在无图与三张参考图时使用相同的本地报价');
         $beforeFailedShot = $imageBalance();
         $replies[] = [202, 'req_shot_failed', '', ['id' => 'vid_shot_failed', 'status' => 'queued']];
         $pendingShot = $send($nextShot + ['request_id' => 'shot-video-2', 'quote_key' => $nextQuote['quote_key']],
