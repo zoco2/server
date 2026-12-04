@@ -42,6 +42,16 @@ class SmartEditWorker extends Command
 
         $output->writeln('smart-edit worker started');
         while ($running) {
+            $interrupted = SmartEditTask::where('status', SmartEditTask::STATUS_SUBMITTING)
+                ->where('provider_job_id', '')->where('next_poll_time', '>', 0)->where('next_poll_time', '<=', time())
+                ->order('next_poll_time', 'asc')->limit($batch)->select();
+            foreach ($interrupted as $task) {
+                try {
+                    SmartEditService::recoverClipSubmission($task);
+                } catch (\Throwable $e) {
+                    $output->writeln(sprintf('[%d] 剪辑准备恢复失败: %s', (int)$task['id'], $e->getMessage()));
+                }
+            }
             $tasks = SmartEditTask::whereIn('status', SmartEditTask::RUNNING_STATUSES)
                 ->where('provider_job_id', '<>', '')
                 ->where('next_poll_time', '<=', time())

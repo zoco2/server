@@ -25,6 +25,7 @@ class SmartEditService
 {
     public const MAX_CLIPS = 20;
     public const MAX_POLL_ATTEMPTS = 240;
+    public const CLIP_STAGE_TIMEOUT = 900;
 
     /** 单组内最多贴纸数（对齐竞品） */
     public const MAX_STICKERS_PER_GROUP = 2;
@@ -165,6 +166,7 @@ class SmartEditService
      * @param string $batchNo    所属组号，空串表示单任务
      * @param int    $comboIndex 组内组合序号，从 1 起
      * @param int    $workGroupId 当前事务已校验的视频作品分组
+     * @param list<string> $modelHubVideoIds 已校验归属的内部合并素材，不能来自接口参数
      * @return SmartEditTask
      */
     public static function createTask(
@@ -174,7 +176,8 @@ class SmartEditService
         array $clips,
         string $batchNo = '',
         int $comboIndex = 0,
-        int $workGroupId = 0
+        int $workGroupId = 0,
+        array $modelHubVideoIds = []
     ): SmartEditTask {
         $editType = (string)($shared['edit_type'] ?? SmartEditTask::TYPE_MERGE);
         $title = (string)($shared['title'] ?? '多视频合并');
@@ -189,9 +192,17 @@ class SmartEditService
         [, $outputHeight] = self::resolveOutputSize($aspectRatio);
 
         $items = [];
+        if ($modelHubVideoIds !== []) {
+            $clips = array_map(static fn(string $videoId): array => [
+                'uri' => SmartEditModelHubClips::objectKey($tenantId, $userId, $videoId),
+            ], $modelHubVideoIds);
+        }
         foreach ($clips as $clip) {
+            $uri = (string)$clip['uri'];
             $items[] = [
-                'media_url' => SmartEditMaterialService::mediaUrl($config, $tenantId, (string)$clip['uri']),
+                'media_url' => $modelHubVideoIds === []
+                    ? SmartEditMaterialService::mediaUrl($config, $tenantId, $uri)
+                    : SmartEditImsConfigService::joinUrl($config['domain'], $uri),
                 'in' => (float)($clip['in'] ?? 0),
                 'out' => (float)($clip['out'] ?? 0),
                 // 消除原声：交给 Timeline 构建给该片段加 Volume=0 效果
@@ -299,7 +310,9 @@ class SmartEditService
                 'audios' => $audioInputs,
                 'batch_no' => $batchNo,
                 'combo_index' => $comboIndex,
-            ],
+            ] + ($modelHubVideoIds === [] ? [] : [
+                'model_hub_video_ids' => $modelHubVideoIds, 'model_hub_clip_bucket' => $config['bucket'],
+            ]),
             'timeline_json' => $timeline,
             'provider' => 'aliyun_ims',
             'region' => $config['region'],
@@ -317,6 +330,7 @@ class SmartEditService
                 $items
             )),
             'status' => SmartEditTask::STATUS_SUBMITTING,
+            'next_poll_time' => $modelHubVideoIds === [] ? 0 : time() + self::CLIP_STAGE_TIMEOUT,
             'create_time' => time(),
             'update_time' => time(),
         ]);
@@ -536,6 +550,11 @@ class SmartEditService
         $changed = SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $task, ?SmartEditGroup $group) use ($output) {
             $params = (array)$task['params_json'];
             $params['billing_attempt'] = SmartEditBillingService::attempt($task) + 1;
+            $stagedClips = !empty($params['model_hub_video_ids']);
+            if ($stagedClips) {
+                $params['next_model_hub_clip'] = 0;
+                $params['model_hub_stage_recoveries'] = 0;
+            }
             // 整组尚未结算时沿用原预占，组结束后的重试才重新预占。
             if (empty($group['config_json']['reserved_points'])) {
                 SmartEditBillingService::reserve((int)$task['tenant_id'], (int)$task['user_id'],
@@ -548,7 +567,7 @@ class SmartEditService
                 'error_code' => '',
                 'error_message' => '',
                 'poll_attempts' => 0,
-                'next_poll_time' => 0,
+                'next_poll_time' => $stagedClips ? time() + self::CLIP_STAGE_TIMEOUT : 0,
                 'output_target' => $output['uri'],
                 'finish_time' => 0,
                 'update_time' => time(),
@@ -560,17 +579,50 @@ class SmartEditService
         self::dispatch($task->refresh());
     }
 
-    private static function dispatch(SmartEditTask $task): void
+    /** 调用方已提交建任务与预占的事务。 */
+    public static function dispatch(SmartEditTask $task): void
     {
         $tenantId = (int)$task['tenant_id'];
+        $params = (array)$task['params_json'];
+        $clipIndex = empty($params['model_hub_video_ids']) ? null : (int)($params['next_model_hub_clip'] ?? 0);
         try {
             SmartEditSubmitJob::dispatch([
                 'task_ids' => [(int)$task['id']], 'billing_attempt' => SmartEditBillingService::attempt($task),
-            ], 0, '', $tenantId);
+            ] + ($clipIndex === null ? [] : ['model_hub_clip_index' => $clipIndex]), 0, '', $tenantId);
             Log::channel('mns')->info('[smart_edit] submit dispatched task=' . $task['task_no'] . ' id=' . (int)$task['id']);
         } catch (\Throwable $e) {
             Log::channel('mns')->error('[smart_edit] 投递失败 task=' . $task['task_no'] . ' ' . $e->getMessage());
-            SmartEditBillingService::fail($task, self::failPayload($e));
+            if ($clipIndex === null) {
+                SmartEditBillingService::fail($task, self::failPayload($e));
+            } else {
+                SmartEditBillingService::failSubmission(
+                    $tenantId, [(int)$task['id']], SmartEditBillingService::attempt($task), self::failPayload($e), $clipIndex
+                );
+            }
+        }
+    }
+
+    /** 已提交的素材准备在进程异常退出后仍可由剪辑轮询进程恢复。 */
+    public static function recoverClipSubmission(SmartEditTask $task): void
+    {
+        $requeue = null;
+        $cutoff = time();
+        SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $current) use (&$requeue, $cutoff) {
+            $due = (int)$current['next_poll_time'];
+            $params = (array)$current['params_json'];
+            if ($due > 0 && $due <= $cutoff && !empty($params['model_hub_video_ids'])) {
+                $recoveries = (int)($params['model_hub_stage_recoveries'] ?? 0);
+                if ($recoveries >= 2) {
+                    SmartEditBillingService::fail($current, self::failPayload(new Exception('分镜视频准备超时，请重新合并')));
+                    return;
+                }
+                $params['model_hub_stage_recoveries'] = $recoveries + 1;
+                $current->save(['next_poll_time' => $cutoff + self::CLIP_STAGE_TIMEOUT, 'params_json' => $params]);
+                $requeue = $current;
+            }
+        });
+        if ($requeue !== null) {
+            self::dispatch($requeue);
         }
     }
 
