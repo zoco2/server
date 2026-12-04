@@ -15,6 +15,7 @@ use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
 use app\common\service\minidrama\MiniDramaTemplateMaterials;
 use app\common\service\minidrama\MiniDramaTemplates;
+use app\common\service\minidrama\MiniDramaVideoMerge;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubVideoClient;
 use InvalidArgumentException;
@@ -96,7 +97,7 @@ final class MinidramaController extends BaseApiController
                 $kind === '' ? null : $kind,
                 MiniDramaLibrary::id($this->request->get('project_id')),
                 MiniDramaLibrary::id($this->request->get('before_id'))
-            );
+            ) + ['supports_project_video_merge' => true];
         });
     }
 
@@ -208,6 +209,21 @@ final class MinidramaController extends BaseApiController
     public function projectVideoRecords(): Json
     {
         return $this->run(false, fn(int $user): array => MiniDramaShotVideos::projectRecords($user, $this->request->get()));
+    }
+
+    public function projectVideoMerge(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaVideoMerge::status(
+            $user, MiniDramaLibrary::id($this->request->get('project_id')) ?? throw new InvalidArgumentException('请选择剧本')
+        ));
+    }
+
+    public function mergeProjectVideos(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaVideoMerge::submit(
+            $user, MiniDramaLibrary::id($this->request->post('project_id')) ?? throw new InvalidArgumentException('请选择剧本'),
+            $this->request->post('revision')
+        ));
     }
 
     public function shotVideoContent(): Response

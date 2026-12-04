@@ -13,6 +13,7 @@ use WpOrg\Requests\Response;
 final class ModelHubVideoClient extends ModelHubBillingClient
 {
     private const MEDIA_LIMIT = 32 * 1024 * 1024;
+    private const MERGE_MEDIA_LIMIT = 256 * 1024 * 1024;
     private const VIDEO_STATES = ['queued', 'in_progress', 'completed', 'failed'];
 
     /** 公开目录按供应商分别声明规格，同一模型在不同供应商可以有不同的尺寸或时长。 */
@@ -96,6 +97,24 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             throw new RuntimeException('视频没有可播放内容或超出 32 MiB 预览限制');
         }
         return ['body' => $response->body, 'type' => $type === 'application/octet-stream' ? 'video/mp4' : $type];
+    }
+
+    /** Stream an owned, archived clip to a temporary file for the Smart Edit worker. */
+    public function downloadForMerge(string $videoId, string $filename): string
+    {
+        $response = Requests::get(
+            $this->baseUrl . '/videos/' . self::videoId($videoId) . '/content',
+            ['Authorization' => 'Bearer ' . $this->apiKey, 'Accept' => 'video/*, application/octet-stream'],
+            ['filename' => $filename, 'max_bytes' => self::MERGE_MEDIA_LIMIT + 1, 'timeout' => 120] + self::options()
+        );
+        clearstatcache(true, $filename);
+        $bytes = filesize($filename);
+        $type = strtolower(trim(explode(';', (string)($response->headers['content-type'] ?? ''), 2)[0]));
+        if ((int)$response->status_code !== 200 || !$bytes || $bytes > self::MERGE_MEDIA_LIMIT
+            || !in_array($type, ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'], true)) {
+            throw new RuntimeException('无法读取分镜视频，或视频超过 256 MiB');
+        }
+        return $type === 'application/octet-stream' ? 'video/mp4' : $type;
     }
 
     public static function isVideoId(mixed $id): bool

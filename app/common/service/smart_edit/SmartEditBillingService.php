@@ -71,13 +71,21 @@ class SmartEditBillingService
     }
 
     /** 投递失败和重投耗尽共用同一终态处理，旧消息不能结束新提交。 */
-    public static function failSubmission(int $tenantId, array $ids, int $attempt, array $failure): void
+    public static function failSubmission(int $tenantId, array $ids, int $attempt, array $failure, ?int $clipIndex = null): void
     {
         $tasks = SmartEditTask::where('tenant_id', $tenantId)->whereIn('id', $ids)
             ->where('status', SmartEditTask::STATUS_SUBMITTING)->select();
         foreach ($tasks as $task) {
             if (self::attempt($task) === $attempt) {
-                self::fail($task, $failure);
+                if ($clipIndex === null) {
+                    self::fail($task, $failure);
+                } else {
+                    self::withCurrentTask($task, static function (SmartEditTask $current) use ($clipIndex, $failure) {
+                        if ((int)($current['params_json']['next_model_hub_clip'] ?? 0) === $clipIndex) {
+                            self::fail($current, $failure);
+                        }
+                    });
+                }
             }
         }
     }

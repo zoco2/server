@@ -171,6 +171,53 @@ final class MiniDramaShotVideos
         return ['items' => $items, 'next_before_id' => $hasMore ? (int)end($jobs)['id'] : null];
     }
 
+    /** 调用方已校验项目归属。每个分镜仅考察最新任务，包括尚在生成或失败的任务。 */
+    public static function mergeSources(int $user, int $projectId, array $shotIds): array
+    {
+        $latest = self::jobs($user)->where('project_id', $projectId)->whereIn('shot_id', $shotIds)
+            ->fieldRaw('shot_id, MAX(id) AS job_id')->group('shot_id')->select()->column('job_id', 'shot_id');
+        $jobs = [];
+        $bills = [];
+        $assets = [];
+        if ($latest !== []) {
+            foreach (self::jobs($user)->whereIn('id', array_values($latest))->select() as $job) {
+                $jobs[(int)$job['shot_id']] = $job;
+            }
+            $callIds = array_map(static fn(MiniDramaJob $job): int => (int)$job['model_hub_call_id'], $jobs);
+            foreach (ModelHubCall::where(['user_id' => $user, 'capability' => 'video'])->whereIn('id', $callIds)->select() as $call) {
+                if (($call['result']['minidrama_shot_video'] ?? false) === true) {
+                    $bills[(int)$call['id']] = $call;
+                }
+            }
+            foreach (self::videoOutputs($user)->whereIn('job_id', array_values($latest))->select() as $asset) {
+                $assets[(int)$asset['job_id']] = $asset;
+            }
+        }
+
+        $sources = [];
+        $pending = 0;
+        foreach ($shotIds as $shotId) {
+            $job = $jobs[$shotId] ?? null;
+            if ($job === null) {
+                continue;
+            }
+            $jobId = (int)$job['id'];
+            $bill = $bills[(int)$job['model_hub_call_id']] ?? null;
+            $asset = $assets[$jobId] ?? null;
+            $videoId = $asset['gateway_resource_id'] ?? null;
+            if ($job['status'] === 'completed' && ($bill['status'] ?? '') === 'settled'
+                && (int)($asset['target_id'] ?? 0) === $shotId && ModelHubVideoClient::isVideoId($videoId)) {
+                $sources[] = [
+                    'shot_id' => $shotId, 'job_id' => $jobId, 'asset_id' => (int)$asset['id'],
+                    'video_id' => $videoId, 'size' => (string)$job['size'],
+                ];
+            } elseif (in_array($job['status'], ['queued', 'in_progress'], true) || ($bill['status'] ?? '') === 'running') {
+                $pending++;
+            }
+        }
+        return [$sources, $pending];
+    }
+
     /** 业务归属和结算都校验之后才通过网关读取已登记的产物。 */
     public static function content(int $user, array $input): ?array
     {
