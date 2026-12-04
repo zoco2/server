@@ -62,6 +62,7 @@ class MenuLogic extends BaseLogic
             self::ensurePcNoticeMenu($tenantId);
             self::ensureLatestNewsMenu($tenantId);
             self::ensureTutorialMenu($tenantId);
+            self::ensureMiniDramaTemplateReviewMenu($tenantId);
             \app\common\service\point_alert\AlertMenus::sync($tenantId);
         }
 
@@ -83,6 +84,7 @@ class MenuLogic extends BaseLogic
             if ($template->isEmpty()) {
                 return [];
             }
+            self::ensureMiniDramaTemplateReviewMenu($templateId);
             $shared = TenantSystemMenu::withoutGlobalScope(['tenantId'])
                 ->where('tenant_id', $templateId)->whereIn('type', ['M', 'C'])->where('is_disable', 0);
             if ((int)$template['tactics'] === 1) {
@@ -122,6 +124,47 @@ class MenuLogic extends BaseLogic
             ->toArray();
 
         return self::sortTopLevelTailMenus(linear_to_tree($menu, 'children'));
+    }
+
+    private static function ensureMiniDramaTemplateReviewMenu(int $tenantId): void
+    {
+        if ($tenantId <= 0) {
+            return;
+        }
+        $table = self::tenantMenuTables($tenantId)['menu'];
+        if ($table === 'tenant_system_menu') {
+            return;
+        }
+        $root = 'core_tenant_minidrama';
+        $page = $root . '_template_approval';
+        $keys = [$root, $page, $page . '_detail', $page . '_review', $page . '_catalog', $page . '_catalogDetail'];
+        $menu = Db::name('tenant_system_menu')->where(['tenant_id' => 0, 'is_core' => 1])
+            ->whereIn('source_menu_key', $keys)->order('id')->select()->all();
+        if (count($menu) !== count($keys)) {
+            return;
+        }
+        $target = Db::name($table);
+        if (!in_array('source_menu_key', $target->getConnection()->getTableFields($target->getTable()), true)) {
+            self::ensureMenuSourceColumns($table);
+        }
+        $existing = (int)$target->where('tenant_id', $tenantId)->whereIn('source_menu_key', $keys)->count();
+        if ($existing === count($keys)) {
+            return;
+        }
+
+        Db::transaction(static function () use ($tenantId, $table, $keys, $menu): void {
+            Db::name('tenant')->where('id', $tenantId)->lock(true)->find();
+            $existing = Db::name($table)->where('tenant_id', $tenantId)->whereIn('source_menu_key', $keys)
+                ->column('id', 'source_menu_key');
+            $parents = [0 => 0];
+            foreach ($menu as $row) {
+                $data = array_diff_key($row, array_flip(['id', 'tenant_id', 'create_time', 'update_time']));
+                $data['pid'] = $parents[(int)$row['pid']];
+                // Keep existing menu IDs and role assignments; new actions require explicit grants.
+                $parents[(int)$row['id']] = $existing[$row['source_menu_key']]
+                    ?? self::upsertSystemMenu($table, $tenantId, $data);
+            }
+        });
     }
 
     private static function ensurePackageMenus(int $tenantId): void

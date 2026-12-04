@@ -15,13 +15,90 @@ final class OpenSafeHttp
     }
     public static function get(string $url,int $maxBytes=20971520,int $timeout=25,array $requestHeaders=[]): array
     {
-        if($maxBytes<1||$maxBytes>536870912)throw new OpenException('invalid_limit','下载上限无效');
-        for($redirect=0;$redirect<4;$redirect++){
-            [$host,$ip]=self::resolve($url,false);$port=parse_url($url,PHP_URL_SCHEME)==='https'?443:80;$headers=[];$body='';$oversize=false;$curl=curl_init($url);
-            curl_setopt_array($curl,[CURLOPT_RESOLVE=>filter_var($host,FILTER_VALIDATE_IP)?[]:[$host.':'.$port.':'.(str_contains($ip,':')?'['.$ip.']':$ip)],CURLOPT_FOLLOWLOCATION=>false,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_CONNECTTIMEOUT=>min(5,$timeout),CURLOPT_TIMEOUT=>$timeout,CURLOPT_PROTOCOLS=>CURLPROTO_HTTP|CURLPROTO_HTTPS,CURLOPT_USERAGENT=>'LikeAdminOpenPlatform/1.0',CURLOPT_HTTPHEADER=>$requestHeaders,CURLOPT_HEADERFUNCTION=>function($ch,$line)use(&$headers){if(str_starts_with($line,'HTTP/'))$headers=[];elseif(str_contains($line,':')){[$name,$value]=explode(':',$line,2);$headers[strtolower(trim($name))]=trim($value);}return strlen($line);},CURLOPT_WRITEFUNCTION=>function($ch,$bytes)use(&$body,&$oversize,$maxBytes){if(strlen($body)+strlen($bytes)>$maxBytes){$oversize=true;return 0;}$body.=$bytes;return strlen($bytes);}]);
-            $ok=curl_exec($curl);$status=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE);curl_close($curl);if($ok===false)throw new OpenException('asset_fetch_failed',$oversize?'素材超出下载上限':'素材连接失败',502);
-            if(in_array($status,[301,302,303,307,308],true)&&isset($headers['location'])){$url=self::redirectUrl($url,$headers['location']);continue;}
-            if($status<200||$status>=300)throw new OpenException('asset_fetch_failed','素材地址返回 HTTP '.$status,502);return ['body'=>$body,'status'=>$status,'headers'=>$headers,'url'=>$url];
+        return self::read($url, $maxBytes, $timeout, $requestHeaders);
+    }
+
+    /** The caller owns the temporary path and cleans it up when the transfer fails. */
+    public static function download(string $url, string $path, int $maxBytes, int $timeout = 25): void
+    {
+        $destination = fopen($path, 'wb');
+        if ($destination === false) {
+            throw new OpenException('asset_fetch_failed', '素材临时文件不可写', 502);
+        }
+        try {
+            self::read($url, $maxBytes, $timeout, [], $destination);
+        } finally {
+            fclose($destination);
+        }
+    }
+
+    /** @param resource|null $destination */
+    private static function read(string $url, int $maxBytes, int $timeout, array $requestHeaders, $destination = null): array
+    {
+        if ($maxBytes < 1 || $maxBytes > 536870912) {
+            throw new OpenException('invalid_limit', '下载上限无效');
+        }
+        for ($redirect = 0; $redirect < 4; $redirect++) {
+            [$host, $ip] = self::resolve($url, false);
+            $port = parse_url($url, PHP_URL_SCHEME) === 'https' ? 443 : 80;
+            if ($destination !== null && (!rewind($destination) || !ftruncate($destination, 0))) {
+                throw new OpenException('asset_fetch_failed', '素材临时文件不可写', 502);
+            }
+            $headers = [];
+            $body = '';
+            $received = 0;
+            $oversize = false;
+            $curl = curl_init($url);
+            try {
+                curl_setopt_array($curl, [
+                    CURLOPT_RESOLVE => filter_var($host, FILTER_VALIDATE_IP) ? [] : [$host . ':' . $port . ':' . (str_contains($ip, ':') ? '[' . $ip . ']' : $ip)],
+                    CURLOPT_FOLLOWLOCATION => false,
+                    CURLOPT_SSL_VERIFYPEER => true,
+                    CURLOPT_SSL_VERIFYHOST => 2,
+                    CURLOPT_CONNECTTIMEOUT => min(5, $timeout),
+                    CURLOPT_TIMEOUT => $timeout,
+                    CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+                    CURLOPT_USERAGENT => 'LikeAdminOpenPlatform/1.0',
+                    CURLOPT_HTTPHEADER => $requestHeaders,
+                    CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$headers): int {
+                        if (str_starts_with($line, 'HTTP/')) {
+                            $headers = [];
+                        } elseif (str_contains($line, ':')) {
+                            [$name, $value] = explode(':', $line, 2);
+                            $headers[strtolower(trim($name))] = trim($value);
+                        }
+                        return strlen($line);
+                    },
+                    CURLOPT_WRITEFUNCTION => static function ($ch, string $bytes) use (&$body, &$oversize, &$received, $maxBytes, $destination): int {
+                        $length = strlen($bytes);
+                        $received += $length;
+                        if ($received > $maxBytes) {
+                            $oversize = true;
+                            return 0;
+                        }
+                        if ($destination !== null) {
+                            return (int)fwrite($destination, $bytes);
+                        }
+                        $body .= $bytes;
+                        return $length;
+                    },
+                ]);
+                $ok = curl_exec($curl);
+                $status = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
+            } finally {
+                curl_close($curl);
+            }
+            if ($ok === false) {
+                throw new OpenException('asset_fetch_failed', $oversize ? '素材超出下载上限' : '素材连接失败', 502);
+            }
+            if (in_array($status, [301, 302, 303, 307, 308], true) && isset($headers['location'])) {
+                $url = self::redirectUrl($url, $headers['location']);
+                continue;
+            }
+            if ($status < 200 || $status >= 300) {
+                throw new OpenException('asset_fetch_failed', '素材地址返回 HTTP ' . $status, 502);
+            }
+            return ['body' => $body, 'status' => $status, 'headers' => $headers, 'url' => $url];
         }
         throw new OpenException('asset_fetch_failed','素材重定向次数超限',502);
     }

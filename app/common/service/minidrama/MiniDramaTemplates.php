@@ -286,6 +286,8 @@ final class MiniDramaTemplates
         $preview = $metadata ? new MiniDramaLegacyTemplateMedia((int)$template['tenant_id'], (int)($metadata['source_owner'] ?? 0)) : null;
         $native = MiniDramaProjectTemplates::ownedMetadata($user, $template);
         $projectBacked = isset($native['source_project_id']);
+        $published = MiniDramaPublishedTemplates::metadata($template);
+        $publishedPreview = $published === null ? [] : MiniDramaPublishedTemplates::previewMedia($published);
         $cover = array_key_exists('cover_file_id', $native)
             ? MiniDramaProjectTemplates::mediaUrl($user, FileEnum::IMAGE_TYPE, $native['cover_file_id'])
             : ($preview?->url($metadata['cover'] ?? null, FileEnum::IMAGE_TYPE) ?? '');
@@ -302,10 +304,10 @@ final class MiniDramaTemplates
             'category' => $category['name'] ?? '未分类',
             'script_template' => (string)$template['script_template'],
             'shots' => self::shotDefaults($template, $projectBacked),
-            'ratio' => $native['ratio'] ?? $metadata['ratio'] ?? '',
-            'cover_url' => $cover,
-            'example_video_url' => $video,
-            'has_imported_materials' => $projectBacked || MiniDramaTemplateMaterials::supported($template),
+            'ratio' => $published['ratio'] ?? $native['ratio'] ?? $metadata['ratio'] ?? '',
+            'cover_url' => $publishedPreview['cover_url'] ?? $cover,
+            'example_video_url' => $publishedPreview['example_video_url'] ?? $video,
+            'has_imported_materials' => $published !== null || $projectBacked || MiniDramaTemplateMaterials::supported($template),
             'update_time' => (int)$template->getData('update_time'),
         ] + ($native === [] ? [] : [
             'source_project_id' => $native['source_project_id'] ?? null,

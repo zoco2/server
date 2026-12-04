@@ -56,6 +56,11 @@ class AuthMiddleware
 
         // 当前访问路径
         $accessUri = strtolower($request->controller() . '/' . $request->action());
+        $templateUri = str_replace(['_', '-'], '', $accessUri);
+        $templateApproval = str_starts_with($templateUri, 'minidrama.templateapproval/');
+        if ($templateApproval) {
+            $accessUri = $templateUri;
+        }
         $requiresUserEditPermission = in_array($accessUri, ['user.user/add', 'merchant.brand/add', 'merchant.brand/delete'], true);
         if ($requiresUserEditPermission) {
             $accessUri = 'user.user/edit';
@@ -68,13 +73,17 @@ class AuthMiddleware
         $allUri = $this->formatUrl($adminAuthCache->getAllUri());
 
         // 判断该当前访问的uri是否存在，不存在无需验证
-        if (!$requiresUserEditPermission && !$marketPricingAction && !str_starts_with($accessUri, 'distribution.poster/') && !in_array($accessUri, $allUri)) {
+        if (!$requiresUserEditPermission && !$marketPricingAction && !$templateApproval
+            && !str_starts_with($accessUri, 'distribution.poster/') && !in_array($accessUri, $allUri)) {
             return $next($request);
         }
 
         // 当前管理员拥有的路由权限
         $AdminUris = $adminAuthCache->getAdminUri() ?? [];
         $AdminUris = $this->formatUrl($AdminUris);
+        if ($templateApproval) {
+            $AdminUris = str_replace(['_', '-'], '', $AdminUris);
+        }
 
         if (in_array($accessUri, $AdminUris)) {
             return $next($request);
