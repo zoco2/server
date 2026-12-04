@@ -230,7 +230,8 @@ namespace {
         delete_time INTEGER, create_time INTEGER, update_time INTEGER)');
     Db::execute('CREATE TABLE la_minidrama_template_category (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, name TEXT,
         delete_time INTEGER, create_time INTEGER, update_time INTEGER)');
-    Db::execute('CREATE TABLE la_minidrama_role (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, delete_time INTEGER)');
+    Db::execute('CREATE TABLE la_minidrama_role (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, delete_time INTEGER,
+        cover_asset_id INTEGER, name TEXT, description TEXT)');
     Db::execute('CREATE TABLE la_minidrama_product (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, delete_time INTEGER,
         cover_asset_id INTEGER, name TEXT, description TEXT, brand TEXT, specification TEXT, selling_points TEXT, demo_action TEXT)');
 
@@ -297,7 +298,7 @@ namespace {
         && PointService::$settled[0][5] === 7, 'Playable private output and Smart Edit settlement');
     check(MiniDramaVideoMerge::submit(1, 10, $ready['revision'])['job']['id'] === $id && count(PointService::$reserved) === 1, 'Same already merged footage is reused');
 
-    Db::name('minidrama_role')->insert(['id' => 5, 'tenant_id' => 1, 'user_id' => 0]);
+    Db::name('minidrama_role')->insert(['id' => 5, 'tenant_id' => 1, 'user_id' => 0, 'name' => '主角', 'description' => '穿灰衣']);
     Db::name('minidrama_product')->insert(['id' => 6, 'tenant_id' => 1, 'user_id' => 1]);
     Db::name('tenant_file')->insert(['id' => 20, 'tenant_id' => 1, 'source' => 1, 'source_id' => 1, 'type' => 10,
         'uri' => 'reference.png', 'name' => '参考图', 'storage_engine' => 'local']);
@@ -411,6 +412,44 @@ namespace {
         'request_id' => 'swap-3', 'old_product_id' => null, 'project_id' => null, 'shots' => [],
     ]));
     check($firstProduct['changes'] === ['shots' => []], 'A template draft without an old product or shots may preview a new product');
+
+    Db::name('minidrama_role')->insertAll([
+        ['id' => 9, 'tenant_id' => 1, 'user_id' => 1, 'name' => '配角'],
+        ['id' => 10, 'tenant_id' => 1, 'user_id' => 1, 'name' => '主角'],
+        ['id' => 11, 'tenant_id' => 2, 'user_id' => 1, 'name' => '其他租户角色'],
+    ]);
+    $stale = array_replace($rewriteInput, [
+        'request_id' => 'swap-materials', 'role_ids' => [5, 9], 'reference_file_ids' => [20],
+        'script_text' => '@角色「99·主角」遇见@角色「9·配角」。',
+        'shots' => [['key' => 'a', 'use_product' => true,
+            'prompt_template' => '@角色「99·主角」和@角色「9·配角」拿起茶壶。@商品「6·茶壶」',
+            'dialogue' => '@图片 「199·参考图」']],
+    ]);
+    Requests::$textEdits = [
+        ['shot_key' => 'a', 'field' => 'prompt_template', 'before' => '茶壶', 'after' => '玻璃水杯', 'occurrence' => 0],
+    ];
+    $fixed = MiniDramaProductRewrite::run(1, $stale);
+    check($fixed['changes'] === [
+        'shots' => [['key' => 'a', 'prompt_template' => '@角色「5·主角」和@角色「9·配角」拿起玻璃水杯。@商品「7·玻璃水杯」',
+            'dialogue' => '@图片「20·参考图」']],
+        'script_text' => '@角色「5·主角」遇见@角色「9·配角」。',
+    ], 'Changing a product repairs only uniquely resolvable old role and image references');
+    $request = end(Requests::$textRequests)['messages'];
+    $facts = json_decode($request[1]['content'], true, flags: JSON_THROW_ON_ERROR);
+    check(str_contains($request[0]['content'], '@角色「ID·名称」')
+        && array_column($facts['当前素材']['角色'], '引用') === ['@角色「5·主角」', '@角色「9·配角」']
+        && array_column($facts['当前素材']['图片'], '引用') === ['@图片「20·参考图」']
+        && $facts['新品']['引用'] === '@商品「7·玻璃水杯」'
+        && !str_contains($request[1]['content'], '99·主角') && !str_contains($request[1]['content'], 'reference.png'),
+        'The model sees canonical draft tokens and only authorized selected material metadata');
+    $calls = count(Requests::$textRequests);
+    rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($stale, [
+        'request_id' => 'swap-ambiguous', 'role_ids' => [5, 9, 10],
+    ])));
+    rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($stale, [
+        'request_id' => 'swap-unauthorized', 'role_ids' => [5, 9, 11],
+    ])));
+    check(count(Requests::$textRequests) === $calls, 'Ambiguous or unauthorized materials never trigger a paid model call');
 
     echo "MiniDrama video merge integration passed\n";
 }

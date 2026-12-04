@@ -13,7 +13,6 @@ use InvalidArgumentException;
 final class MiniDramaVideoReferences
 {
     private const URL_TTL_SECONDS = 3600;
-    private const MENTION = '/@(角色|商品|图片)\h*「([1-9][0-9]*)·[^」\r\n]*」/u';
     private const KINDS = ['角色' => 'role', '商品' => 'product', '图片' => 'image'];
 
     public static function sources(int $user, MiniDramaProject $project, MiniDramaShot $shot): array
@@ -23,15 +22,16 @@ final class MiniDramaVideoReferences
         $projectRoles = array_map('intval', (array)($values['role_ids'] ?? []));
         $projectFiles = array_map('intval', (array)($values['reference_file_ids'] ?? []));
         $projectProduct = MiniDramaLibrary::id($values['product_id'] ?? null);
-        $mentions = self::mentions($shot, ['role' => $projectRoles, 'image' => $projectFiles,
-            'product' => $projectProduct === null ? [] : [$projectProduct]]);
+        $attached = ['role' => (array)($bindings['role_ids'] ?? []), 'image' => (array)($bindings['reference_file_ids'] ?? [])];
+        [$mentions, $aliases] = self::mentions($user, $shot, ['role' => $projectRoles, 'image' => $projectFiles,
+            'product' => $projectProduct === null ? [] : [$projectProduct]], $attached);
         $roles = array_values(array_unique(array_intersect(
-            array_merge((array)($bindings['role_ids'] ?? []), $mentions['role']), $projectRoles
+            array_merge($attached['role'], $mentions['role']), $projectRoles
         )));
         $usesProduct = ($bindings['use_product'] ?? false) === true || $mentions['product'] !== [];
         $productId = $usesProduct ? $projectProduct : null;
         $fileIds = array_values(array_unique(array_intersect(
-            array_merge((array)($bindings['reference_file_ids'] ?? []), $mentions['image']), $projectFiles
+            array_merge($attached['image'], $mentions['image']), $projectFiles
         )));
         $sources = MiniDramaLibrary::videoCovers($user, $roles, $productId);
         foreach (MiniDramaReferenceMaterials::imageFiles($user, $fileIds) as $file) {
@@ -42,23 +42,53 @@ final class MiniDramaVideoReferences
                 throw new InvalidArgumentException('分镜中的 @图片 引用必须是图片素材');
             }
         }
+        foreach ($aliases as $sourceKey => $tokens) {
+            $sources[$sourceKey]['mention_aliases'] = $tokens;
+        }
         return $sources;
     }
 
-    private static function mentions(MiniDramaShot $shot, array $authorized): array
+    private static function mentions(int $user, MiniDramaShot $shot, array $authorized, array $attached): array
     {
         // 旧版模板或 AI 起草可能只保存了正文中的标记，仍按当前项目的关联校验使用范围。
-        preg_match_all(self::MENTION, (string)$shot['prompt_template'] . "\n" . (string)$shot['dialogue'], $matches, PREG_SET_ORDER);
+        preg_match_all(MiniDramaMaterialMentions::PATTERN, (string)$shot['prompt_template'] . "\n" . (string)$shot['dialogue'],
+            $matches, PREG_SET_ORDER);
         $mentions = ['role' => [], 'product' => [], 'image' => []];
-        foreach ($matches as [, $label, $rawId]) {
+        $aliases = [];
+        $namesByKind = [];
+        foreach ($matches as [$token, $label, $rawId, $name]) {
+            if (!isset(self::KINDS[$label])) {
+                continue;
+            }
             $kind = self::KINDS[$label];
             $id = MiniDramaLibrary::id($rawId);
             if (!in_array($id, $authorized[$kind], true)) {
-                throw new InvalidArgumentException('分镜中的 @' . $label . ' 引用已失效，请重新选择素材');
+                $resolved = null;
+                if ($id !== null && !empty($attached[$kind])) {
+                    $namesByKind[$kind] ??= self::materialNames($user, $kind, $authorized[$kind]);
+                    $resolved = MiniDramaMaterialMentions::uniqueNamedId($namesByKind[$kind], $name);
+                }
+                // 只找回已绑定到本分镜的同名素材，避免重新引用已移除或仅在项目内的资料。
+                if ($resolved === null || !in_array($resolved, array_map('intval', $attached[$kind]), true)) {
+                    throw new InvalidArgumentException('分镜中的 @' . $label . ' 引用已失效，请重新选择素材');
+                }
+                $id = $resolved;
+                $aliases[$kind . ':' . $id][] = $token;
             }
             $mentions[$kind][] = $id;
         }
-        return $mentions;
+        return [$mentions, $aliases];
+    }
+
+    private static function materialNames(int $user, string $kind, array $ids): array
+    {
+        if ($kind === 'role') {
+            $roles = MiniDramaLibrary::scriptReferenceDetails($user, $ids, null)['role_references'];
+            return array_map(static fn(array $role): string => $role['name'], $roles);
+        }
+        $images = array_filter(MiniDramaReferenceMaterials::mentionDetails($user, $ids),
+            static fn(array $file): bool => $file['kind'] === 'image');
+        return array_column($images, 'name', 'id');
     }
 
     public static function manifest(array $sources): array
@@ -78,16 +108,21 @@ final class MiniDramaVideoReferences
             return $prompt;
         }
         $numbers = array_flip(array_keys($sources));
-        $prompt = preg_replace_callback(self::MENTION,
-            static function (array $match) use ($numbers): string {
-                $index = $numbers[self::KINDS[$match[1]] . ':' . $match[2]] ?? null;
-                return $index === null ? $match[0] : '图片' . ($index + 1);
-            }, $prompt) ?? $prompt;
+        $aliases = [];
         $names = [];
         foreach ($sources as $key => $source) {
+            foreach ($source['mention_aliases'] ?? [] as $token) {
+                $aliases[$token] = $numbers[$key];
+            }
             $name = preg_replace('/\s+/u', ' ', $source['name']) ?? '';
             $names[] = '图片' . ($numbers[$key] + 1) . '为' . $name;
         }
+        $prompt = preg_replace_callback(MiniDramaMaterialMentions::PATTERN,
+            static function (array $match) use ($numbers, $aliases): string {
+                $kind = self::KINDS[$match[1]] ?? null;
+                $index = $aliases[$match[0]] ?? ($kind === null ? null : ($numbers[$kind . ':' . $match[2]] ?? null));
+                return $index === null ? $match[0] : '图片' . ($index + 1);
+            }, $prompt) ?? $prompt;
         return '参考图对应：' . implode('；', $names) . "。\n" . $prompt;
     }
 

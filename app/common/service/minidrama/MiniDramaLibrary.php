@@ -195,8 +195,13 @@ final class MiniDramaLibrary
 
         $roleFields = array_flip(['name', 'description']);
         $productFields = $roleFields + array_flip(['brand', 'specification', 'selling_points', 'demo_action']);
+        $roleReferences = [];
+        foreach ($roles as $role) {
+            $roleReferences[(int)$role['id']] = array_intersect_key($role->toArray(), $roleFields);
+        }
         return [
-            'roles' => array_map(static fn(MiniDramaRole $role): array => array_intersect_key($role->toArray(), $roleFields), $roles),
+            'roles' => array_values($roleReferences),
+            'role_references' => $roleReferences,
             'product' => $product === null ? null : array_intersect_key($product->toArray(), $productFields),
             'images' => $images,
         ];

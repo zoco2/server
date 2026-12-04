@@ -82,6 +82,15 @@ final class MiniDramaReferenceMaterials
         return $items;
     }
 
+    /** @return list<array{id:int,name:string,kind:string}> */
+    public static function mentionDetails(int $user, array $ids): array
+    {
+        return array_values(array_map(static fn(TenantFile $file): array => [
+            'id' => (int)$file['id'], 'name' => (string)$file['name'],
+            'kind' => (int)$file['type'] === FileEnum::IMAGE_TYPE ? 'image' : 'audio',
+        ], self::files($user, $ids)));
+    }
+
     /** @return array<int, TenantFile> */
     private static function files(int $user, array $ids): array
     {
