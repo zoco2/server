@@ -1,6 +1,7 @@
 <?php
 
 namespace app\common\service\ai;
+use app\common\service\app\aigc_llm\agent\AgentSpeechTool;
 
 use app\common\model\ai\AiAppTask;
 use app\common\model\ai\AiConsumptionLog;
@@ -310,8 +311,8 @@ class AiTaskJobService
         if ($consumption->isEmpty()) return true;
         // Micro-video's worker replays its synchronous STT receipt; generic polling must not settle it.
         if($consumption['app_code']==='aigc_micro_video'&&$consumption['action_code']==='micro_subtitle')return true;
-        if($consumption['app_code']==='aigc_llm'&&$consumption['action_code']==='agent_speech'){
-            \app\common\service\app\aigc_llm\agent\AgentSpeechTool::reconcile($consumptionId,(int)$consumption['tenant_id']);
+        if(AgentSpeechTool::ownsRecord($consumption['app_code'],$consumption['action_code'])){
+            AgentSpeechTool::reconcile($consumptionId,(int)$consumption['tenant_id']);
             return true;
         }
         if($consumption['app_code']==='aigc_llm'&&$consumption['action_code']==='agent_transcribe'){
