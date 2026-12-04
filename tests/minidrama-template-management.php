@@ -139,3 +139,65 @@ check(isset($clientTemplates[3]), '重新上架后在用户端可见');
 check($db->name('minidrama_template')->where('id', 4)->find() === $private, '私有模板内容不变');
 check($db->name('minidrama_template_approval')->where('id', 1)->find() === $pending, '审核记录不变');
 echo "PASS: 共享模板管理接口、分类归属、上下架和用户端可见性\n";
+
+check(Review::catalogCategories(7)['lists'] === [['id' => 12, 'name' => '租户分类']], '租户接口返回既有分类结构');
+$empty = Review::catalogCategorySave(0, ['name' => '空分类']);
+$disabledCategory = Review::catalogCategorySave(0, ['name' => '仅有下架模板']);
+$deletedCategory = Review::catalogCategorySave(0, ['name' => '仅有软删除模板']);
+$db->name('minidrama_template')->insertAll([
+    ['id' => 7, 'tenant_id' => 0, 'user_id' => 0, 'category_id' => $disabledCategory['id'],
+        'name' => '下架平台模板', 'enabled' => 0, 'delete_time' => null] + $definition,
+    ['id' => 8, 'tenant_id' => 0, 'user_id' => 0, 'category_id' => $deletedCategory['id'],
+        'name' => '已删除平台模板', 'enabled' => 1, 'delete_time' => 1] + $definition,
+    ['id' => 9, 'tenant_id' => 8, 'user_id' => 18, 'category_id' => $deletedCategory['id'],
+        'name' => '历史错误关联的模板', 'enabled' => 0, 'delete_time' => 1] + $definition,
+]);
+$counts = array_column(Review::catalogCategories(0)['lists'], 'template_count', 'id');
+check($counts[10] === 1 && $counts[$empty['id']] === 0
+    && $counts[$disabledCategory['id']] === 1 && $counts[$deletedCategory['id']] === 2, '平台统计所有保留的分类引用');
+foreach ([10, $disabledCategory['id'], $deletedCategory['id']] as $used) {
+    rejected(fn() => Review::catalogCategoryDelete(['id' => $used]), '该分类仍有模板使用，无法删除');
+}
+foreach ([12, 13, 14] as $foreign) {
+    rejected(fn() => Review::catalogCategoryDelete(['id' => $foreign]), '平台模板分类不存在或已删除');
+}
+check(!method_exists($tenant, 'catalogCategoryDelete'), '租户后台没有删除路由');
+$request->setMethod('GET')->withGet(['id' => $empty['id']]);
+check($platform->catalogCategoryDelete()->getData()['code'] === 0, 'GET 不可删除分类');
+
+final class TemplateAdminPermissionFixture
+{
+    public static array $allowed = ['minidrama.templateApproval/catalogCategorySave'];
+
+    public function __construct(int $adminId)
+    {
+    }
+
+    public function getAllUri(): array
+    {
+        return self::$allowed;
+    }
+
+    public function getAdminUri(): array
+    {
+        return self::$allowed;
+    }
+}
+
+class_alias(TemplateAdminPermissionFixture::class, \app\common\cache\AdminAuthCache::class);
+$request->adminInfo = ['admin_id' => 7, 'root' => 0, 'login_ip' => $request->ip()];
+$request->controllerObject = $platform;
+$request->setController('minidrama.templateApproval')->setAction('catalogCategoryDelete');
+$request->setMethod('POST')->withPost(['id' => $empty['id']]);
+$auth = new \app\platformapi\http\middleware\AuthMiddleware();
+$delete = fn() => $platform->catalogCategoryDelete();
+check($auth->handle($request, $delete)->getData()['code'] === 0, '分类编辑权限不能删除');
+check($db->name('minidrama_template_category')->where('id', $empty['id'])->value('id') === $empty['id'], '拒绝时分类未删除');
+TemplateAdminPermissionFixture::$allowed[] = 'minidrama.templateApproval/catalogCategoryDelete';
+$result = $auth->handle($request, $delete)->getData();
+check($result['code'] === 1 && $result['data'] === ['id' => $empty['id']], '平台有专属权限可删除空分类');
+check($db->name('minidrama_template_category')->where('id', $empty['id'])->find() === null, '空分类已删除');
+rejected(fn() => Review::catalogCategoryDelete(['id' => $empty['id']]), '平台模板分类不存在或已删除');
+rejected(fn() => Review::catalogSave(0, 1, array_replace($changes, ['category_id' => $empty['id']])),
+    '该分类不属于当前共享范围');
+echo "PASS: 平台分类引用统计、空分类删除与独立权限\n";
