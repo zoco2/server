@@ -1855,6 +1855,43 @@ PROMPT;
             && count($quoteCalls) === $beforeShotQuotes && count($imageTaskGets) === $beforeShotImageReads
             && $imageCatalogGets === $beforeShotCatalogGets && $imageBalance() === $initialShotBalance,
             '缓存已同步后本地报参考图价格和数量，不请求网关、也不提前刷新图片签名');
+        $storedShot = $db->name('minidrama_shot')->where('id', $firstSaved['id'])->find();
+        $stalePrompt = str_replace(
+            ['@角色「' . $role['id'] . '·店主」', '@图片「101·场景」'],
+            ['@角色 「987654·' . $role['name'] . '」', '@图片「987654·上传照片.png」'],
+            $storedShot['prompt_template']
+        );
+        check($stalePrompt !== $storedShot['prompt_template'], '夹具模拟已存入库的模板旧素材号');
+        $bindings = json_decode($storedShot['bindings_json'], true, flags: JSON_THROW_ON_ERROR);
+        $saveStaleShot = static fn(array $references) => $db->name('minidrama_shot')->where('id', $firstSaved['id'])->update([
+            'prompt_template' => $stalePrompt, 'bindings_json' => json_encode($references + $bindings, JSON_THROW_ON_ERROR),
+        ]);
+        $saveStaleShot(['role_ids' => [], 'reference_file_ids' => [101]]);
+        $unboundRole = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        check($unboundRole['code'] === 0 && str_contains($unboundRole['msg'], '@角色 引用已失效'),
+            '分镜已移除的人物不会仅凭项目名单的同名项恢复引用');
+        $saveStaleShot(['role_ids' => [(int)$role['id']], 'reference_file_ids' => []]);
+        $unboundImage = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        check($unboundImage['code'] === 0 && str_contains($unboundImage['msg'], '@图片 引用已失效'),
+            '分镜已移除的图片不会仅凭项目名单的同名项恢复引用');
+        $saveStaleShot(['role_ids' => [(int)$role['id']], 'reference_file_ids' => [101]]);
+        $duplicateRole = (int)$db->name('minidrama_role')->insertGetId([
+            'tenant_id' => 2, 'user_id' => 2, 'name' => $role['name'], 'description' => '',
+        ]);
+        $savedValues = $db->name('minidrama_project')->where('id', $script['id'])->value('form_values_json');
+        $withDuplicate = json_decode($savedValues, true, flags: JSON_THROW_ON_ERROR);
+        $withDuplicate['role_ids'][] = $duplicateRole;
+        $db->name('minidrama_project')->where('id', $script['id'])
+            ->update(['form_values_json' => json_encode($withDuplicate, JSON_THROW_ON_ERROR)]);
+        $ambiguousRole = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        check($ambiguousRole['code'] === 0 && str_contains($ambiguousRole['msg'], '@角色 引用已失效'),
+            '同项目的角色重名时保持拒绝，即使其中一个已经绑定到该分镜');
+        $db->name('minidrama_project')->where('id', $script['id'])->update(['form_values_json' => $savedValues]);
+        $db->name('minidrama_role')->where('id', $duplicateRole)->delete();
+        check($send($shotOptions, $token, path: $mini . 'quoteShotVideo') === $shotQuote
+            && count($quoteCalls) === $beforeShotQuotes && count($imageTaskGets) === $beforeShotImageReads
+            && $imageBalance() === $initialShotBalance,
+            '唯一同名且分镜仍绑定的旧人物和图片 ID 恢复为同一报价和图片列表，无额外网关请求');
         $otherProvider = $send(array_replace($shotOptions, ['provider' => 'bailian', 'size' => '720x1280']),
             $token, path: $mini . 'quoteShotVideo');
         check($otherProvider['code'] === 0 && str_contains($otherProvider['msg'], '同步 Model Hub 目录')
@@ -1888,6 +1925,7 @@ PROMPT;
             && str_contains($shotPayload['prompt'], $firstShot['prompt_template'])
             && str_contains($shotPayload['prompt'], $firstShot['dialogue'])
             && str_contains($shotPayload['prompt'], '图片1拿起图片2') && str_contains($shotPayload['prompt'], '参考 图片3')
+            && !str_contains($shotPayload['prompt'], '987654')
             && count($quoteCalls) === $beforeLiveShotQuote + 1 && count($shotPayload['reference_images']) === 3
             && $shotPayload['reference_images'] === end($quoteCalls)[1]['reference_images']
             && $shotPayload['seconds'] === 4 && $imageBalance() === [round($initialShotBalance[0] - 3, 2), round($initialShotBalance[1] - 3, 2)],
