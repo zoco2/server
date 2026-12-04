@@ -80,6 +80,9 @@ namespace WpOrg\Requests {
         public static array $downloads = [];
         public static array $textRequests = [];
         public static array $textEdits = [];
+        public static ?string $textReply = null;
+        public static string $textFinishReason = 'stop';
+        public static array $textUsage = ['prompt_tokens' => 900, 'completion_tokens' => 100, 'total_tokens' => 1000];
 
         public static function get(string $url, array $headers, array $options): Response
         {
@@ -100,8 +103,10 @@ namespace WpOrg\Requests {
             $response->headers = new Response\Headers();
             $response->headers['X-Model-Hub-Usage-Source'] = 'upstream';
             $response->body = json_encode([
-                'choices' => [['message' => ['content' => json_encode(['edits' => self::$textEdits], JSON_THROW_ON_ERROR)]]],
-                'usage' => ['prompt_tokens' => 900, 'completion_tokens' => 100, 'total_tokens' => 1000],
+                'choices' => [['finish_reason' => self::$textFinishReason, 'message' => [
+                    'content' => self::$textReply ?? json_encode(['edits' => self::$textEdits], JSON_THROW_ON_ERROR),
+                ]]],
+                'usage' => self::$textUsage,
             ], JSON_THROW_ON_ERROR);
             return $response;
         }
@@ -386,9 +391,9 @@ namespace {
     rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['new_product_id' => 8])));
     rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['project_id' => 10])));
     Requests::$textEdits = [
-        ['shot_key' => null, 'field' => 'script_text', 'before' => '茶壶', 'after' => '玻璃水杯', 'occurrence' => 0],
-        ['shot_key' => 'a', 'field' => 'prompt_template', 'before' => '茶壶', 'after' => '玻璃水杯', 'occurrence' => 0],
-        ['shot_key' => 'a', 'field' => 'dialogue', 'before' => '用茶壶', 'after' => '用玻璃水杯', 'occurrence' => 0],
+        [2, '茶壶', '玻璃水杯', 0],
+        [3, '茶壶', '玻璃水杯', 0],
+        [4, '用茶壶', '用玻璃水杯', 0],
     ];
     $rewritten = MiniDramaProductRewrite::run(1, $rewriteInput);
     check($rewritten['status'] === 'settled' && $rewritten['reserved_points'] === '10.00' && $rewritten['charged_points'] === '1.00'
@@ -404,7 +409,7 @@ namespace {
         'The same request replays the charged preview');
     rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['script_text' => '已有新编辑'])));
 
-    Requests::$textEdits[] = ['shot_key' => 'a', 'field' => 'prompt_template', 'before' => '主角', 'after' => '另一个人', 'occurrence' => 0];
+    Requests::$textEdits[] = [3, '主角', '另一个人', 0];
     $invalid = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['request_id' => 'swap-2']));
     check($invalid['changes'] === null && $invalid['reason'] === 'invalid_rewrite_result', 'The model cannot mutate a role reference');
     Requests::$textEdits = [];
@@ -425,9 +430,7 @@ namespace {
             'prompt_template' => '@角色「99·主角」和@角色「9·配角」拿起茶壶。@商品「6·茶壶」',
             'dialogue' => '@图片 「199·参考图」']],
     ]);
-    Requests::$textEdits = [
-        ['shot_key' => 'a', 'field' => 'prompt_template', 'before' => '茶壶', 'after' => '玻璃水杯', 'occurrence' => 0],
-    ];
+    Requests::$textEdits = [[2, '茶壶', '玻璃水杯', 0]];
     $fixed = MiniDramaProductRewrite::run(1, $stale);
     check($fixed['changes'] === [
         'shots' => [['key' => 'a', 'prompt_template' => '@角色「5·主角」和@角色「9·配角」拿起玻璃水杯。@商品「7·玻璃水杯」',
@@ -450,6 +453,60 @@ namespace {
         'request_id' => 'swap-unauthorized', 'role_ids' => [5, 9, 11],
     ])));
     check(count(Requests::$textRequests) === $calls, 'Ambiguous or unauthorized materials never trigger a paid model call');
+
+    $scenes = ['@商品「6·茶壶」@商品 「茶壶」[@茶壶]@角色「5·主角」拿起茶壶，又放下茶壶。'];
+    for ($scene = 2; $scene <= 8; $scene++) {
+        $scenes[] = "分镜{$scene} (4.5s)，@角色「5·主角」递出茶壶。";
+    }
+    $prompt = implode("\r\n\r\n", $scenes);
+    $mirroredInput = array_replace($rewriteInput, [
+        'request_id' => 'swap-mirrored', 'script_text' => " \r\n" . $prompt . "\n\n",
+        'shots' => [['key' => 'a', 'use_product' => true, 'prompt_template' => $prompt, 'dialogue' => '']],
+    ]);
+    Requests::$textEdits = [[1, '茶壶', '玻璃水杯', 1]];
+    for ($line = 2; $line <= 8; $line++) {
+        Requests::$textEdits[] = [$line, '茶壶', '玻璃水杯', 0];
+    }
+    $mirrored = MiniDramaProductRewrite::run(1, $mirroredInput);
+    $modelRequest = end(Requests::$textRequests);
+    $facts = json_decode($modelRequest['messages'][1]['content'], true, flags: JSON_THROW_ON_ERROR);
+    $expected = "@商品「7·玻璃水杯」@商品「7·玻璃水杯」@商品「7·玻璃水杯」@角色「5·主角」拿起茶壶，又放下玻璃水杯。\r\n\r\n"
+        . str_replace('茶壶', '玻璃水杯', implode("\r\n\r\n", array_slice($scenes, 1)));
+    check(array_values($facts['原稿行']) === $scenes && $modelRequest['max_tokens'] === 4096
+        && $mirrored['changes'] === ['shots' => [['key' => 'a', 'prompt_template' => $expected]],
+            'script_text' => " \r\n" . $expected . "\n\n"],
+        'Eight mirrored scenes are sent once, count only editable occurrences, and retain original line endings and bindings');
+
+    $distinctInput = array_replace($mirroredInput, [
+        'request_id' => 'swap-distinct', 'script_text' => "旁白单独介绍茶壶。\n" . $prompt,
+    ]);
+    Requests::$textEdits = [[1, '茶壶', '玻璃水杯', 0]];
+    $distinct = MiniDramaProductRewrite::run(1, $distinctInput);
+    $modelRequest = end(Requests::$textRequests);
+    $facts = json_decode($modelRequest['messages'][1]['content'], true, flags: JSON_THROW_ON_ERROR);
+    check(count($facts['原稿行']) === 17 && str_starts_with($distinct['changes']['script_text'], '旁白单独介绍玻璃水杯。')
+        && str_contains($distinct['changes']['shots'][0]['prompt_template'], '放下茶壶。'),
+        'Independently authored script and shot lines are edited independently');
+
+    Db::name('minidrama_role')->where('id', 9)->update(['name' => '茶壶']);
+    Requests::$textEdits = [];
+    $ambiguousTag = MiniDramaProductRewrite::run(1, array_replace($mirroredInput, [
+        'request_id' => 'swap-ambiguous-legacy', 'role_ids' => [5, 9],
+    ]));
+    check(str_contains($ambiguousTag['changes']['shots'][0]['prompt_template'], '@商品「7·玻璃水杯」[@茶壶]'),
+        'An untyped legacy label shared by a selected role and product still requires its original reference');
+
+    $truncatedInput = array_replace($mirroredInput, ['request_id' => 'swap-truncated']);
+    $beforeCalls = count(Requests::$textRequests);
+    Requests::$textFinishReason = 'length';
+    Requests::$textReply = '{"edits":[[2,"茶壶","玻璃水杯",0],[';
+    Requests::$textUsage = ['prompt_tokens' => 2603, 'completion_tokens' => 2048, 'total_tokens' => 4651];
+    $truncated = MiniDramaProductRewrite::run(1, $truncatedInput);
+    check($truncated['reason'] === 'rewrite_output_truncated' && $truncated['changes'] === null
+        && $truncated['status'] === 'settled' && $truncated['charged_points'] === '4.65'
+        && MiniDramaProductRewrite::run(1, $truncatedInput + ['lookup_only' => true]) === $truncated
+        && count(Requests::$textRequests) === $beforeCalls + 1,
+        'A length-stopped response produces no partial patch, settles reported usage and replays without another request');
 
     echo "MiniDrama video merge integration passed\n";
 }
