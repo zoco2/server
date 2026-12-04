@@ -461,6 +461,7 @@ namespace {
     $prompt = implode("\r\n\r\n", $scenes);
     $mirroredInput = array_replace($rewriteInput, [
         'request_id' => 'swap-mirrored', 'script_text' => " \r\n" . $prompt . "\n\n",
+        'role_ids' => [5], 'reference_file_ids' => [20],
         'shots' => [['key' => 'a', 'use_product' => true, 'prompt_template' => $prompt, 'dialogue' => '']],
     ]);
     Requests::$textEdits = [[1, '茶壶', '玻璃水杯', 1]];
@@ -495,6 +496,21 @@ namespace {
     ]));
     check(str_contains($ambiguousTag['changes']['shots'][0]['prompt_template'], '@商品「7·玻璃水杯」[@茶壶]'),
         'An untyped legacy label shared by a selected role and product still requires its original reference');
+
+    $legacyInput = array_replace($mirroredInput, ['request_id' => 'swap-no-draft-selection']);
+    unset($legacyInput['role_ids'], $legacyInput['reference_file_ids']);
+    $legacy = MiniDramaProductRewrite::run(1, $legacyInput);
+    check(str_contains($legacy['changes']['shots'][0]['prompt_template'], '@商品「7·玻璃水杯」[@茶壶]'),
+        'A client without the current selection cannot resolve ambiguous legacy labels');
+
+    $editable = "茶壶\r\n保留的台词\r\n茶壶";
+    Requests::$textEdits = [[1, '茶壶', '', 0], [3, '茶壶', '', 0]];
+    $trimmed = MiniDramaProductRewrite::run(1, array_replace($mirroredInput, [
+        'request_id' => 'swap-mirrored-deletions', 'script_text' => " \r\n" . $editable . "\n\n",
+        'shots' => [['key' => 'a', 'use_product' => true, 'prompt_template' => $editable, 'dialogue' => '']],
+    ]));
+    check($trimmed['changes'] === ['shots' => [['key' => 'a', 'prompt_template' => "\r\n保留的台词\r\n"]],
+        'script_text' => " \r\n\r\n保留的台词\r\n\n\n"], 'Deleting edge lines retains the original spacing in both fields');
 
     $truncatedInput = array_replace($mirroredInput, ['request_id' => 'swap-truncated']);
     $beforeCalls = count(Requests::$textRequests);

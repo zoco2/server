@@ -76,7 +76,9 @@ PROMPT;
             [$lines, $parts] = self::lines($modelTexts, $mirror !== []);
             $newToken = MiniDramaMaterialMentions::token('商品', $newId, $newProduct['name']);
             $oldName = MiniDramaMaterialMentions::name($oldProduct['name'] ?? '');
-            $shortName = self::legacyProductName($oldName, $materials);
+            // 旧客户端只提供正文时，无法用当前素材排除同名角色和图片。
+            $shortName = isset($selection['role_ids'], $selection['reference_file_ids'])
+                ? self::legacyProductName($oldName, $materials) : '';
             $content = json_encode([
                 '原稿行' => $lines, '当前素材' => array_map('array_values', $materials),
                 '旧商品' => $oldProduct, '新品' => ['引用' => $newToken] + $newProduct,
@@ -224,9 +226,10 @@ PROMPT;
         $ranges = [];
         $offset = 0;
         foreach ($texts as $key => $fields) {
-            if ($key === '' || ($prompt = trim($fields['prompt_template'])) === '') {
+            if ($key === '' || trim($fields['prompt_template']) === '') {
                 continue;
             }
+            $prompt = $fields['prompt_template'];
             $offset += strspn($script, " \t\r\n", $offset);
             $length = strlen($prompt);
             if (substr($script, $offset, $length) !== $prompt) {
@@ -303,7 +306,7 @@ PROMPT;
         if ($mirror !== []) {
             $script = $texts['']['script_text'];
             foreach (array_reverse($mirror) as [$key, $start, $length]) {
-                $script = substr_replace($script, trim($rewritten[$key]['prompt_template']), $start, $length);
+                $script = substr_replace($script, $rewritten[$key]['prompt_template'], $start, $length);
             }
             $rewritten['']['script_text'] = $script;
         }
