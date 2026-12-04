@@ -6,6 +6,8 @@ namespace app\common\service\model_hub;
 
 use InvalidArgumentException;
 use RuntimeException;
+use think\cache\Driver;
+use think\cache\driver\File;
 use think\facade\Cache;
 
 final class ModelHubCatalogService
@@ -31,7 +33,7 @@ final class ModelHubCatalogService
 
     public static function cached(): array
     {
-        $snapshot = Cache::get(self::CACHE_KEY);
+        $snapshot = self::catalogCache()->get(self::CACHE_KEY);
         if (!is_array($snapshot) || !is_int($snapshot['synced_at'] ?? null)
             || !is_array($snapshot['models'] ?? null) || !is_array($snapshot['skus'] ?? null)) {
             return self::EMPTY_SNAPSHOT;
@@ -54,10 +56,26 @@ final class ModelHubCatalogService
         }
         $snapshot = ['synced_at' => time(), 'models' => $catalog['models'], 'skus' => $catalog['skus']];
         // 模型与 SKU 共用一份目录，远端失败时保留上次同步结果。
-        if (!Cache::set(self::CACHE_KEY, $snapshot, 0)) {
+        if (!self::catalogCache()->set(self::CACHE_KEY, $snapshot, 0)) {
             throw new RuntimeException('Model Hub 目录缓存写入失败');
         }
         return $snapshot;
+    }
+
+    private static function catalogCache(): Driver
+    {
+        $cache = Cache::store();
+        if (!$cache instanceof File) {
+            return $cache;
+        }
+        $options = Cache::getStoreConfig(Cache::getDefaultDriver());
+        if (!empty($options['path'])) {
+            return $cache;
+        }
+        // 多应用模式默认按应用分开文件缓存，平台同步和生成报价需要同一份目录。
+        $app = app();
+        $path = $app->getRootPath() . 'runtime' . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . 'model_hub_catalog';
+        return new File($app, ['path' => $path] + $options);
     }
 
     public static function hasMediaQuote(
