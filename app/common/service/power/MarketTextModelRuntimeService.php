@@ -52,6 +52,22 @@ class MarketTextModelRuntimeService
         return max(1, (int)ceil(mb_strlen($text, 'UTF-8') / 1.5));
     }
 
+    /** Public requests have no user account. Use the configured market transport directly. */
+    public static function generatePublicText(array $model, string $prompt): string
+    {
+        $result = self::request(
+            $model,
+            [['role' => 'user', 'content' => $prompt]],
+            '',
+            1024,
+            [],
+            null,
+            60
+        );
+
+        return (string) ($result['content'] ?? '');
+    }
+
     /** @return array<string, mixed> */
     public static function resolveModel(int $tenantId, $selection, bool $requiresVision = false): array
     {
