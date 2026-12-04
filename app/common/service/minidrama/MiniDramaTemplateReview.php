@@ -68,10 +68,10 @@ final class MiniDramaTemplateReview
             ?? throw new InvalidArgumentException('请选择有效的共享分类'));
 
         $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId): array {
-            $template = self::catalogRow($tenant, $id, true);
             if ($categoryId !== null && self::sharedCategoryRows($tenant)->where('id', $categoryId)->lock(true)->find() === null) {
                 throw new InvalidArgumentException('该分类不属于当前共享范围');
             }
+            $template = self::catalogRow($tenant, $id, true);
             return self::updateCatalogRow($tenant, $template, [
                 'name' => $name, 'description' => $description, 'category_id' => $categoryId,
             ]);
@@ -93,9 +93,45 @@ final class MiniDramaTemplateReview
     public static function catalogCategories(int $tenant): array
     {
         $categories = self::sharedCategoryRows($tenant)->field('id,name')->order('name')->order('id')->select()->all();
-        return ['lists' => array_map(static fn(array $category): array => [
+        $lists = array_map(static fn(array $category): array => [
             'id' => (int)$category['id'], 'name' => $category['name'],
-        ], $categories)];
+        ], $categories);
+        if ($tenant === 0 && $lists !== []) {
+            $references = Db::name('minidrama_template')->whereIn('category_id', array_column($lists, 'id'))
+                ->fieldRaw('category_id, COUNT(*) AS template_count')->group('category_id')->select()->all();
+            $counts = array_column($references, 'template_count', 'category_id');
+            foreach ($lists as &$category) {
+                $category['template_count'] = (int)($counts[$category['id']] ?? 0);
+            }
+            unset($category);
+        }
+        return ['lists' => $lists];
+    }
+
+    public static function catalogCategoryDelete(array $input): array
+    {
+        $id = MiniDramaLibrary::id($input['id'] ?? null) ?? throw new InvalidArgumentException('请选择有效的平台模板分类');
+        try {
+            return Db::transaction(static function () use ($id): array {
+                $category = self::sharedCategoryRows(0)->where('id', $id);
+                if ((clone $category)->lock(true)->find() === null) {
+                    throw new InvalidArgumentException('平台模板分类不存在或已删除');
+                }
+                // 加锁读取，确保看到等待分类锁时刚提交的模板关联。
+                $reference = Db::name('minidrama_template')->where('category_id', $id)->field('id')->lock('LOCK IN SHARE MODE')->find();
+                if ($reference !== null) {
+                    throw new InvalidArgumentException('该分类仍有模板使用，无法删除');
+                }
+                $category->delete();
+                return ['id' => $id];
+            });
+        } catch (PDOException $error) {
+            $code = (int)($error->getData()['PDO Error Info']['Driver Error Code'] ?? 0);
+            if (!in_array($code, [1205, 1213], true)) {
+                throw $error;
+            }
+            throw new InvalidArgumentException('模板分类正在使用，请稍后重试', previous: $error);
+        }
     }
 
     public static function catalogCategorySave(int $tenant, array $input): array
@@ -369,7 +405,10 @@ final class MiniDramaTemplateReview
         $scope = ['tenant_id' => $tenant, 'user_id' => 0, 'name' => $name];
         $existing = Db::name('minidrama_template_category')->where($scope)->value('id');
         if ($existing !== null) {
-            return (int)$existing;
+            $locked = Db::name('minidrama_template_category')->where($scope + ['id' => $existing])->lock(true)->value('id');
+            if ($locked !== null) {
+                return (int)$locked;
+            }
         }
         try {
             return (int)Db::name('minidrama_template_category')->insertGetId($scope + ['create_time' => time(), 'update_time' => time()]);
