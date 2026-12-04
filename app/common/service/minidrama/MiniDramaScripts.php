@@ -51,7 +51,7 @@ final class MiniDramaScripts
         $revision = $input['revision'] ?? null;
 
         return Db::transaction(static function () use (
-            $user, $id, $templateId, $name, $script, $roleIds, $productId, $referenceIds, $shots, $revision
+            $user, $id, $templateId, $name, $script, $roleIds, $productId, $referenceIds, $shots, $revision, $input
         ): array {
             $existing = null;
             if ($id === null) {
@@ -64,13 +64,25 @@ final class MiniDramaScripts
                     $template = MiniDramaTemplates::available($user, $templateId);
                     $project->template_id = $templateId;
                     $project->form_schema_json = $template->formSchema();
+                    $metadata = MiniDramaProjectTemplates::ownedMetadata($user, $template);
+                    $projectTemplate = isset($metadata['source_project_id']);
+                    if ($projectTemplate) {
+                        $script = array_key_exists('script_text', $input) ? $script : (string)$template['script_template'];
+                        $roleIds = array_key_exists('role_ids', $input) ? $roleIds : ($metadata['role_ids'] ?? []);
+                        $productId = array_key_exists('product_id', $input) ? $productId : ($metadata['product_id'] ?? null);
+                        $referenceIds ??= $metadata['reference_file_ids'] ?? [];
+                    }
                     if ($shots === null) {
-                        $shots = MiniDramaShots::normalizeList(array_map(
-                            static fn(array $shot): array => array_replace($shot, [
-                                'role_ids' => [], 'use_product' => $productId !== null && $shot['use_product'],
-                            ]),
-                            MiniDramaTemplates::shotDefaults($template)
-                        ));
+                        $defaults = MiniDramaTemplates::shotDefaults($template, $projectTemplate);
+                        foreach ($defaults as &$shot) {
+                            $shot['role_ids'] = array_values(array_intersect($shot['role_ids'] ?? [], $roleIds));
+                            $shot['use_product'] = $productId !== null && $shot['use_product'];
+                            if ($projectTemplate) {
+                                $shot['reference_file_ids'] = array_values(array_intersect($shot['reference_file_ids'], $referenceIds));
+                            }
+                        }
+                        unset($shot);
+                        $shots = MiniDramaShots::normalizeList($defaults);
                     }
                 }
             } else {
@@ -123,6 +135,7 @@ final class MiniDramaScripts
     public static function describe(MiniDramaProject $project): array
     {
         $values = (array)($project['form_values_json'] ?? []);
+        $sourceTemplate = MiniDramaLibrary::id($project['template_id'] ?? null);
         return [
             'id' => (int)$project['id'],
             'name' => (string)$project['name'],
@@ -133,6 +146,6 @@ final class MiniDramaScripts
             'reference_materials' => MiniDramaReferenceMaterials::describe(
                 (int)$project['user_id'], $values['reference_file_ids'] ?? []
             ),
-        ];
+        ] + ($sourceTemplate === null ? [] : ['source_template_id' => $sourceTemplate]);
     }
 }

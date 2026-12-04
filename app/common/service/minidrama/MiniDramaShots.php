@@ -11,9 +11,9 @@ use think\facade\Db;
 
 final class MiniDramaShots
 {
-    public static function list(int $user, int $projectId): array
+    public static function list(int $user, int $projectId, bool $lock = false): array
     {
-        $project = MiniDramaScripts::describe(MiniDramaScripts::project($user, $projectId));
+        $project = MiniDramaScripts::describe(MiniDramaScripts::project($user, $projectId, $lock));
         return self::snapshot($project, self::rows($user, $projectId));
     }
 
@@ -141,7 +141,7 @@ final class MiniDramaShots
         $projectFileIds = array_column($project['reference_materials'], 'id');
         $revisionProject = $project;
         // 签名链接会过期重签，快照只比较关联的素材 ID。旧项目没有素材时沿用原摘要。
-        unset($revisionProject['reference_materials']);
+        unset($revisionProject['reference_materials'], $revisionProject['source_template_id']);
         if ($projectFileIds !== []) {
             $revisionProject['reference_file_ids'] = $projectFileIds;
         }

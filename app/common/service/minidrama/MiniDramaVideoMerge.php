@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\enum\FileEnum;
+use app\common\model\file\TenantFile;
 use app\common\model\minidrama\MiniDramaProject;
 use app\common\model\minidrama\MiniDramaShot;
 use app\common\model\smart_edit\SmartEditTask;
@@ -71,6 +73,30 @@ final class MiniDramaVideoMerge
             SmartEditService::dispatch($created);
         }
         return self::status($user, $projectId);
+    }
+
+    /** 按当前项目关联的剪辑任务取已入库的原始对象，模板无需保存签名 URL 或调用单。 */
+    public static function templateOutput(int $user, int $projectId, int $taskId): array
+    {
+        [, , , $task] = self::snapshot(MiniDramaScripts::project($user, $projectId));
+        if ($task === null || (int)$task['id'] !== $taskId || $task['status'] !== SmartEditTask::STATUS_SUCCESS
+            || (string)$task['output_uri'] === '') {
+            throw new InvalidArgumentException('请选择来源项目已合并完成的成片');
+        }
+
+        $fileId = (int)TenantFile::where([
+            'tenant_id' => (int)$task['tenant_id'], 'source' => FileEnum::SOURCE_USER, 'source_id' => $user,
+            'type' => FileEnum::VIDEO_TYPE, 'uri' => $task['output_uri'], 'storage_domain' => $task['storage_domain'],
+            'storage_engine' => $task['storage_engine'],
+        ])->value('id');
+        if ($fileId <= 0 || MiniDramaProjectTemplates::mediaUrl($user, FileEnum::VIDEO_TYPE, $fileId, true) === '') {
+            throw new InvalidArgumentException('合并成片暂时无法播放，请重新选择');
+        }
+
+        return [
+            'example_video_file_id' => $fileId, 'example_video_storage' => 'smart_edit',
+            'ratio' => (string)($task['params_json']['aspect_ratio'] ?? ''),
+        ];
     }
 
     private static function snapshot(MiniDramaProject $project): array

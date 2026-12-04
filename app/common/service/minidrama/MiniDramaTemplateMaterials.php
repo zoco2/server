@@ -87,6 +87,10 @@ final class MiniDramaTemplateMaterials
     {
         $tenant = (int)(request()->tenantId ?? 0);
         $template = MiniDramaTemplates::available($user, $templateId);
+        $native = MiniDramaProjectTemplates::ownedMetadata($user, $template);
+        if (isset($native['source_project_id'])) {
+            return MiniDramaProjectTemplates::prepare($user, $template, $native);
+        }
         $ownerTenant = (int)$template['tenant_id'];
         $owner = (int)$template['user_id'];
         $metadata = $template->legacyTemplate();

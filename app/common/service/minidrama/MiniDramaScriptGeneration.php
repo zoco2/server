@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\model\ai\ModelHubCall;
 use app\common\service\model_hub\ModelHubChatClient;
 use app\common\service\model_hub\ModelHubRuntimeService;
 use InvalidArgumentException;
@@ -30,15 +31,13 @@ PROMPT;
             'model' => self::MODEL,
             'prompt_max_length' => self::MAX_PROMPT_LENGTH,
             'reserved_points' => number_format($quote['reserved_points'], 2, '.', ''),
+            'supports_template_product_rewrite' => true,
         ];
     }
 
     public static function generate(int $user, array $input): array
     {
-        $requestId = $input['request_id'] ?? null;
-        if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
-            throw new InvalidArgumentException('请求号无效');
-        }
+        $requestId = self::requestId($input['request_id'] ?? null);
         $prompt = $input['prompt'] ?? '';
         $prompt = is_string($prompt) ? trim($prompt) : '';
         if ($prompt === '' || mb_strlen($prompt, 'UTF-8') > self::MAX_PROMPT_LENGTH) {
@@ -48,20 +47,11 @@ PROMPT;
         sort($roleIds);
         $productId = MiniDramaLibrary::id($input['product_id'] ?? null);
         $key = 'minidrama-script:' . $requestId;
-        $request = [
-            'capability' => 'chat',
-            'model' => self::MODEL,
-            'estimated_units' => self::ESTIMATED_TOKENS,
-            'parameters' => ['prompt' => $prompt, 'role_ids' => $roleIds, 'product_id' => $productId],
-        ];
+        $request = self::runtimeRequest(['prompt' => $prompt, 'role_ids' => $roleIds, 'product_id' => $productId]);
         // 重查已接受的请求时直接返回调用单，避免图片删除或签名失败影响结果读取。
         $call = ModelHubRuntimeService::findCallForUser($user, $key, $request);
         if ($call === null) {
-            $apiKey = trim((string)env('model_hub.api_key', ''));
-            if ($apiKey === '') {
-                throw new RuntimeException('请在 Server 配置 Model Hub 的 API Key');
-            }
-            $client = new ModelHubChatClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $apiKey);
+            $client = self::chatClient();
             $content = self::content($user, $prompt, $roleIds, $productId);
             $call = ModelHubRuntimeService::runForUser($user, $key, $request,
                 static fn(string $capability, string $model): array => $client->completeMessages($model, [
@@ -72,17 +62,8 @@ PROMPT;
         }
 
         $result = (array)$call['result'];
-        $status = (string)$call['status'];
-        $response = [
-            'call_id' => (int)$call['id'],
-            'status' => $status,
-            'reason' => (string)($call['reason'] ?: ($result['error_code'] ?? '')),
-            'model' => (string)$call['model'],
-            'reserved_points' => number_format((float)$call['reserved_points'], 2, '.', ''),
-            'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
-            'model_hub_request_id' => (string)($result['model_hub_request_id'] ?? ''),
-        ];
-        if ($status === 'settled') {
+        $response = self::describeCall($call);
+        if ($response['status'] === 'settled') {
             $reply = trim((string)($result['reply'] ?? ''));
             $lines = preg_split('/\R/u', $reply, 2) ?: [];
             $body = trim($lines[1] ?? '');
@@ -98,6 +79,45 @@ PROMPT;
             }
         }
         return $response;
+    }
+
+    public static function requestId(mixed $id): string
+    {
+        if (!is_string($id) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $id)) {
+            throw new InvalidArgumentException('请求号无效');
+        }
+        return $id;
+    }
+
+    public static function runtimeRequest(array $parameters): array
+    {
+        return [
+            'capability' => 'chat', 'model' => self::MODEL,
+            'estimated_units' => self::ESTIMATED_TOKENS, 'parameters' => $parameters,
+        ];
+    }
+
+    public static function chatClient(): ModelHubChatClient
+    {
+        $apiKey = trim((string)env('model_hub.api_key', ''));
+        if ($apiKey === '') {
+            throw new RuntimeException('请在 Server 配置 Model Hub 的 API Key');
+        }
+        return new ModelHubChatClient((string)env('model_hub.base_url', 'http://127.0.0.1:8080'), $apiKey);
+    }
+
+    public static function describeCall(ModelHubCall $call): array
+    {
+        $result = (array)$call['result'];
+        return [
+            'call_id' => (int)$call['id'],
+            'status' => (string)$call['status'],
+            'reason' => (string)($call['reason'] ?: ($result['error_code'] ?? '')),
+            'model' => (string)$call['model'],
+            'reserved_points' => number_format((float)$call['reserved_points'], 2, '.', ''),
+            'charged_points' => number_format((float)$call['charged_points'], 2, '.', ''),
+            'model_hub_request_id' => (string)($result['model_hub_request_id'] ?? ''),
+        ];
     }
 
     private static function content(int $user, string $prompt, array $roleIds, ?int $productId): string|array
