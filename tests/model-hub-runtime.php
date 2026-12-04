@@ -1462,7 +1462,8 @@ PROMPT;
         $foreignPersonalTemplateId = $scopeTemplate(1, 2, '其他租户的同用户 ID 模板', $foreignPersonalCategoryId);
         $disabledTemplateId = $scopeTemplate(0, 42, '停用的平台模板', null, ['enabled' => 0]);
         $deletedTemplateId = $scopeTemplate(2, 0, '已删除的租户模板', null, ['delete_time' => 1000]);
-        $mislinkedPlatformId = $scopeTemplate(0, 42, '分类归属不符的平台模板', $platformCategoryId);
+        $platformPeerTemplateId = $scopeTemplate(0, 42, '使用平台历史分类的模板', $platformCategoryId);
+        $mislinkedPlatformId = $scopeTemplate(0, 42, '分类归属不符的平台模板', $tenantCategoryId);
 
         $personalTemplate = $send([
             'name' => '个人模板', 'script_template' => '个人模板正文。', 'category' => '同名题材',
@@ -1528,6 +1529,7 @@ PROMPT;
             && $scopedItems[$tenantTemplateId]['scope'] === 'tenant'
             && $scopedItems[$tenantTemplateId]['category_id'] === $tenantCategoryId
             && $scopedItems[$personalTemplateId]['scope'] === 'user'
+            && $scopedItems[$platformPeerTemplateId]['category_id'] === $platformCategoryId
             && $scopedItems[$mislinkedPlatformId]['scope'] === 'platform'
             && $scopedItems[$mislinkedPlatformId]['category_id'] === null
             && $scopedItems[$mislinkedPlatformId]['category'] === '未分类'

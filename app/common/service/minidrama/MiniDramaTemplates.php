@@ -45,8 +45,9 @@ final class MiniDramaTemplates
         foreach ($templates as $template) {
             $category = $categoriesById[(int)$template->getData('category_id')] ?? null;
             // 分类必须和模板属于同一个平台、租户或用户。
-            if ($category !== null && ((int)$category['tenant_id'] !== (int)$template['tenant_id']
-                    || (int)$category['user_id'] !== (int)$template['user_id'])) {
+            $tenant = (int)$template['tenant_id'];
+            if ($category !== null && ((int)$category['tenant_id'] !== $tenant
+                    || ($tenant !== 0 && (int)$category['user_id'] !== (int)$template['user_id']))) {
                 $category = null;
             }
             $items[] = self::describe($user, $template, $category) + ['approval' => $approvals[(int)$template['id']] ?? null];

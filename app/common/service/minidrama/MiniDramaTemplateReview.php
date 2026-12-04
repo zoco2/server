@@ -39,6 +39,9 @@ final class MiniDramaTemplateReview
     public static function catalog(int $tenant, array $input): array
     {
         $query = self::catalogRows($tenant);
+        if (array_key_exists('enabled', $input)) {
+            $query->where('enabled', self::enabled($input['enabled']));
+        }
         $keyword = self::text($input['keyword'] ?? '', 120, '关键词');
         if ($keyword !== '') {
             $query->whereLike('name', '%' . $keyword . '%');
@@ -48,11 +51,91 @@ final class MiniDramaTemplateReview
 
     public static function catalogDetail(int $tenant, int $id): array
     {
-        $row = self::catalogRows($tenant)->where('id', $id)->find();
-        if (!$row) {
-            throw new InvalidArgumentException('共享模板不存在');
+        return self::describeCatalog(self::catalogRow($tenant, $id), true);
+    }
+
+    public static function catalogSave(int $tenant, int $id, array $input): array
+    {
+        $name = self::text($input['name'] ?? '', 120, '模板名称');
+        if ($name === '') {
+            throw new InvalidArgumentException('请填写模板名称');
         }
+        $description = self::text($input['description'] ?? '', 500, '说明');
+        if (!array_key_exists('category_id', $input)) {
+            throw new InvalidArgumentException('请选择模板分类或未分类');
+        }
+        $categoryId = $input['category_id'] === null ? null : (MiniDramaLibrary::id($input['category_id'])
+            ?? throw new InvalidArgumentException('请选择有效的共享分类'));
+
+        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId): array {
+            $template = self::catalogRow($tenant, $id, true);
+            if ($categoryId !== null && self::sharedCategoryRows($tenant)->where('id', $categoryId)->lock(true)->find() === null) {
+                throw new InvalidArgumentException('该分类不属于当前共享范围');
+            }
+            return self::updateCatalogRow($tenant, $template, [
+                'name' => $name, 'description' => $description, 'category_id' => $categoryId,
+            ]);
+        });
         return self::describeCatalog($row, true);
+    }
+
+    public static function catalogStatus(int $tenant, int $id, array $input): array
+    {
+        $enabled = self::enabled($input['enabled'] ?? null);
+        $row = Db::transaction(static function () use ($tenant, $id, $enabled): array {
+            $template = self::catalogRow($tenant, $id, true);
+            return (int)$template['enabled'] === $enabled ? $template
+                : self::updateCatalogRow($tenant, $template, ['enabled' => $enabled]);
+        });
+        return self::describeCatalog($row, true);
+    }
+
+    public static function catalogCategories(int $tenant): array
+    {
+        $categories = self::sharedCategoryRows($tenant)->field('id,name')->order('name')->order('id')->select()->all();
+        return ['lists' => array_map(static fn(array $category): array => [
+            'id' => (int)$category['id'], 'name' => $category['name'],
+        ], $categories)];
+    }
+
+    public static function catalogCategorySave(int $tenant, array $input): array
+    {
+        $id = array_key_exists('id', $input) ? (MiniDramaLibrary::id($input['id'])
+            ?? throw new InvalidArgumentException('请选择有效的共享分类')) : null;
+        $name = self::text($input['name'] ?? '', 60, '分类名称');
+        if ($name === '') {
+            throw new InvalidArgumentException('请填写分类名称');
+        }
+
+        try {
+            return Db::transaction(static function () use ($tenant, $id, $name): array {
+                $categories = self::sharedCategoryRows($tenant);
+                if ($id !== null) {
+                    $category = (clone $categories)->where('id', $id)->lock(true)->find();
+                    if ($category === null) {
+                        throw new InvalidArgumentException('该分类不属于当前共享范围');
+                    }
+                    if ($category['name'] === $name) {
+                        return ['id' => $id, 'name' => $name];
+                    }
+                }
+                if ((clone $categories)->where('name', $name)->find() !== null) {
+                    throw new InvalidArgumentException('当前共享范围已有同名分类');
+                }
+                if ($id === null) {
+                    $row = ['tenant_id' => $tenant, 'user_id' => 0, 'name' => $name,
+                        'create_time' => time(), 'update_time' => time()];
+                    return ['id' => (int)Db::name('minidrama_template_category')->insertGetId($row), 'name' => $name];
+                }
+                $categories->where('id', $id)->update(['name' => $name, 'update_time' => time()]);
+                return ['id' => $id, 'name' => $name];
+            });
+        } catch (PDOException $error) {
+            if ((int)($error->getData()['PDO Error Info']['Driver Error Code'] ?? 0) !== 1062) {
+                throw $error;
+            }
+            throw new InvalidArgumentException('当前共享范围已有同名分类', previous: $error);
+        }
     }
 
     public static function review(int $tenant, int $admin, array $input): array
@@ -144,6 +227,28 @@ final class MiniDramaTemplateReview
         return $tenant === 0 ? $query : $query->where('user_id', 0);
     }
 
+    private static function catalogRow(int $tenant, int $id, bool $lock = false): array
+    {
+        $query = self::catalogRows($tenant)->where('id', $id);
+        return ($lock ? $query->lock(true) : $query)->find() ?? throw new InvalidArgumentException('共享模板不存在');
+    }
+
+    private static function updateCatalogRow(int $tenant, array $template, array $changes): array
+    {
+        $changes['update_time'] = time();
+        self::catalogRows($tenant)->where('id', (int)$template['id'])->update($changes);
+        return array_replace($template, $changes);
+    }
+
+    private static function sharedCategoryRows(int $tenant): Query
+    {
+        if ($tenant < 0) {
+            throw new InvalidArgumentException('当前租户无效');
+        }
+        $query = Db::name('minidrama_template_category')->where('tenant_id', $tenant);
+        return $tenant === 0 ? $query : $query->where('user_id', 0);
+    }
+
     private static function ownedSource(array $request): array
     {
         $template = self::sourceRow($request);
@@ -225,15 +330,20 @@ final class MiniDramaTemplateReview
 
     private static function describeCatalog(array $row, bool $detail): array
     {
-        return self::templateInfo($row, (int)$row['tenant_id'] === 0 ? 'platform' : 'tenant', $detail)
+        $tenant = (int)$row['tenant_id'];
+        $category = empty($row['category_id']) ? null
+            : self::sharedCategoryRows($tenant)->where('id', (int)$row['category_id'])->field('id,name')->find();
+        $info = self::templateInfo($row, $tenant === 0 ? 'platform' : 'tenant', $detail, $category['name'] ?? '未分类');
+        return $info + ['category_id' => $category === null ? null : (int)$category['id'], 'enabled' => (int)$row['enabled']]
             + MiniDramaPublishedTemplates::previewCatalog($row, $detail);
     }
 
-    private static function templateInfo(array $row, string $scope, bool $detail): array
+    private static function templateInfo(array $row, string $scope, bool $detail, ?string $category = null): array
     {
         $info = [
             'id' => (int)$row['id'], 'name' => $row['name'], 'description' => $row['description'],
-            'category' => self::categoryName($row) ?: '未分类', 'scope' => $scope, 'update_time' => (int)$row['update_time'],
+            'category' => ($category ?? self::categoryName($row)) ?: '未分类',
+            'scope' => $scope, 'update_time' => (int)$row['update_time'],
         ];
         return $detail ? $info + [
             'script_template' => (string)$row['script_template'], 'shots' => MiniDramaTemplates::shotDefaults(new MiniDramaTemplate($row)),
@@ -287,5 +397,13 @@ final class MiniDramaTemplateReview
             throw new InvalidArgumentException($label . '最多 ' . $limit . ' 字');
         }
         return trim($value);
+    }
+
+    private static function enabled(mixed $value): int
+    {
+        if (!in_array($value, [0, 1, '0', '1'], true)) {
+            throw new InvalidArgumentException('请选择有效的上下架状态');
+        }
+        return (int)$value;
     }
 }

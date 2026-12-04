@@ -37,6 +37,30 @@ trait MiniDramaTemplateAdminActions
             MiniDramaTemplateReview::catalogDetail($tenant, self::templateRequestId($input)));
     }
 
+    public function catalogSave(): Json
+    {
+        return $this->templateResponse('POST', static fn(int $tenant, array $input): array =>
+            MiniDramaTemplateReview::catalogSave($tenant, self::templateRequestId($input), $input));
+    }
+
+    public function catalogStatus(): Json
+    {
+        return $this->templateResponse('POST', static fn(int $tenant, array $input): array =>
+            MiniDramaTemplateReview::catalogStatus($tenant, self::templateRequestId($input), $input));
+    }
+
+    public function catalogCategories(): Json
+    {
+        return $this->templateResponse('GET', static fn(int $tenant): array =>
+            MiniDramaTemplateReview::catalogCategories($tenant));
+    }
+
+    public function catalogCategorySave(): Json
+    {
+        return $this->templateResponse('POST', static fn(int $tenant, array $input): array =>
+            MiniDramaTemplateReview::catalogCategorySave($tenant, $input));
+    }
+
     public function review(): Json
     {
         return $this->templateResponse('POST', fn(int $tenant, array $input): array =>
