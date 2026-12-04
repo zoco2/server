@@ -411,7 +411,8 @@ namespace {
 
     Requests::$textEdits[] = [3, '主角', '另一个人', 0];
     $invalid = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['request_id' => 'swap-2']));
-    check($invalid['changes'] === null && $invalid['reason'] === 'invalid_rewrite_result', 'The model cannot mutate a role reference');
+    check($invalid['changes'] === $rewritten['changes'] && $invalid['reason'] === 'partial_rewrite_result'
+        && $invalid['skipped_edits'] === 1, 'An edit inside a role reference cannot discard otherwise usable changes');
     Requests::$textEdits = [];
     $firstProduct = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, [
         'request_id' => 'swap-3', 'old_product_id' => null, 'project_id' => null, 'shots' => [],
@@ -579,6 +580,24 @@ namespace {
         check($badEdit['changes'] === null && $badEdit['reason'] === 'invalid_rewrite_result',
             'An unresolvable edit remains invalid: ' . $reason);
     }
+
+    $anchorInput = array_replace($rewriteInput, [
+        'request_id' => 'swap-context-anchors', 'role_ids' => [5], 'reference_file_ids' => [],
+        'script_text' => "参考 @商品 「茶壶」 和 @商品「6·茶壶」 茶壶展示。\n[@主角]拿着[@茶壶]走近。\n给 @角色「5·主角」 一壶茶。\n收尾喝茶。",
+        'shots' => [],
+    ]);
+    $headerEdit = [1, '@商品 「茶壶」 和 @商品「6·茶壶」 茶壶展示', '@商品「玻璃水杯」 和 @商品「7·玻璃水杯」 水杯展示'];
+    Requests::$textEdits = [
+        $headerEdit, $headerEdit,
+        [2, '[@主角]拿着[@茶壶]走近', '[@主角]拿着[@玻璃水杯]展示'],
+        [3, '给 @角色「5·主角」 一壶茶', '给 @角色「9·配角」 一壶水'],
+        [4, '收尾喝茶', '收尾喝水'], [4, '喝茶', '饮水'], [99, '未知', '错误'],
+    ];
+    $anchored = MiniDramaProductRewrite::run(1, $anchorInput);
+    check($anchored['status'] === 'settled' && $anchored['reason'] === 'partial_rewrite_result' && $anchored['skipped_edits'] === 4
+        && $anchored['changes']['script_text'] === "参考 @商品「7·玻璃水杯」 和 @商品「7·玻璃水杯」 水杯展示。\n[@主角]拿着@商品「7·玻璃水杯」展示。\n给 @角色「5·主角」 一壶茶。\n收尾喝茶。"
+        && MiniDramaProductRewrite::run(1, $anchorInput + ['lookup_only' => true]) === $anchored,
+        'Context anchors survive verified product swaps, while unsafe and conflicting edits are skipped once');
 
     $truncatedInput = array_replace($mirroredInput, ['request_id' => 'swap-truncated']);
     $beforeCalls = count(Requests::$textRequests);
