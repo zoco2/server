@@ -14,6 +14,7 @@ use app\common\service\minidrama\MiniDramaScriptGeneration;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
+use app\common\service\minidrama\MiniDramaTemplateApprovals;
 use app\common\service\minidrama\MiniDramaTemplateMaterials;
 use app\common\service\minidrama\MiniDramaTemplates;
 use app\common\service\minidrama\MiniDramaVideoMerge;
@@ -80,6 +81,13 @@ final class MinidramaController extends BaseApiController
     public function saveTemplate(): Json
     {
         return $this->run(true, fn(int $user): array => MiniDramaTemplates::save($user, $this->request->post(false)));
+    }
+
+    public function submitTemplateApproval(): Json
+    {
+        return $this->run(true, fn(int $user): array => [
+            'approval' => MiniDramaTemplateApprovals::submit($user, $this->request->post(false)),
+        ]);
     }
 
     public function prepareTemplate(): Json

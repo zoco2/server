@@ -56,7 +56,8 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         return is_string($size) && strlen($size) <= 64 && preg_match('/\A[1-9][0-9]*x[1-9][0-9]*\z/', $size) === 1;
     }
 
-    public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId): array
+    public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId,
+        array $referenceImages = []): array
     {
         $headers = $this->headers() + [
             'Content-Type' => 'application/json',
@@ -66,12 +67,16 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         if ($webhookId !== '') {
             $headers['X-Model-Hub-Webhook-ID'] = $webhookId;
         }
-        $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode([
+        $payload = [
             'model' => $model,
             'prompt' => $prompt,
             'size' => $size,
             'seconds' => $seconds,
-        ], JSON_THROW_ON_ERROR), self::options());
+        ];
+        if ($referenceImages !== []) {
+            $payload['reference_images'] = $referenceImages;
+        }
+        $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode($payload, JSON_THROW_ON_ERROR), self::options());
         return $this->receipt($response, 202);
     }
 

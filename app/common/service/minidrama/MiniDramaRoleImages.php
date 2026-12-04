@@ -375,7 +375,7 @@ final class MiniDramaRoleImages
         return $result;
     }
 
-    public static function imageUrl(MiniDramaAsset $asset): string
+    public static function imageUrl(MiniDramaAsset $asset, ?int $minimumValiditySeconds = null): string
     {
         $kind = (string)$asset['target_kind'];
         if (!in_array($kind, ['role', 'product'], true)) {
@@ -390,7 +390,7 @@ final class MiniDramaRoleImages
         $call = self::call($job);
         $result = (array)$call['result'];
         $cachedUrl = (string)($result['images'][0]['url'] ?? '');
-        if (self::previewIsFresh($cachedUrl, (int)$call->getData('update_time'))) {
+        if (self::previewIsFresh($cachedUrl, (int)$call->getData('update_time'), $minimumValiditySeconds ?? 30)) {
             return $cachedUrl;
         }
         try {
@@ -408,19 +408,20 @@ final class MiniDramaRoleImages
                 $result['images'][0] = $image;
                 $call->save(['result' => $result]);
             }
-            return $url;
+            return $minimumValiditySeconds === null || (self::previewExpiresAt($url) ?? PHP_INT_MAX) > time() + $minimumValiditySeconds
+                ? $url : '';
         }
         // 网关暂不可达时保留尚有效的预览。已过期的签名不能占住图库的三视图位置。
-        return (self::previewExpiresAt($cachedUrl) ?? PHP_INT_MAX) > time() ? $cachedUrl : '';
+        return (self::previewExpiresAt($cachedUrl) ?? PHP_INT_MAX) > time() + ($minimumValiditySeconds ?? 0) ? $cachedUrl : '';
     }
 
-    private static function previewIsFresh(string $url, int $updatedAt): bool
+    private static function previewIsFresh(string $url, int $updatedAt, int $minimumValiditySeconds = 30): bool
     {
         if ($url === '') {
             return false;
         }
         $expiresAt = self::previewExpiresAt($url);
-        return $expiresAt === null ? $updatedAt >= time() - 300 : $expiresAt > time() + 30;
+        return $expiresAt === null ? $updatedAt >= time() - 300 : $expiresAt > time() + $minimumValiditySeconds;
     }
 
     private static function previewExpiresAt(string $url): ?int

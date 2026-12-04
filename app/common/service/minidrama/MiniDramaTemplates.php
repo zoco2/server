@@ -17,6 +17,18 @@ final class MiniDramaTemplates
     public static function list(int $user): array
     {
         $templates = self::readableTemplates($user)->order('update_time', 'desc')->order('id', 'desc')->select();
+        $supportsApproval = MiniDramaTemplateApprovals::available();
+        $approvals = [];
+        if ($supportsApproval) {
+            $tenant = self::tenantId($user);
+            $ownedIds = [];
+            foreach ($templates as $template) {
+                if ((int)$template['tenant_id'] === $tenant && (int)$template['user_id'] === $user) {
+                    $ownedIds[] = (int)$template['id'];
+                }
+            }
+            $approvals = MiniDramaTemplateApprovals::latest($user, $ownedIds);
+        }
         $categories = [];
         $categoriesById = [];
         $categoryQuery = MiniDramaTemplateCategory::withoutGlobalScope(['tenantId']);
@@ -37,9 +49,9 @@ final class MiniDramaTemplates
                     || (int)$category['user_id'] !== (int)$template['user_id'])) {
                 $category = null;
             }
-            $items[] = self::describe($user, $template, $category);
+            $items[] = self::describe($user, $template, $category) + ['approval' => $approvals[(int)$template['id']] ?? null];
         }
-        return ['items' => $items, 'categories' => $categories];
+        return ['items' => $items, 'categories' => $categories, 'supports_template_approval' => $supportsApproval];
     }
 
     public static function available(int $user, int $id): MiniDramaTemplate
@@ -167,7 +179,8 @@ final class MiniDramaTemplates
                 'description' => $description,
                 'script_template' => $script ?? $source['project']['script_text'] ?? (string)($template['script_template'] ?? ''),
             ]);
-            return self::describe($user, $template, $category);
+            $approval = MiniDramaTemplateApprovals::available() ? MiniDramaTemplateApprovals::latest($user, [(int)$template['id']]) : [];
+            return self::describe($user, $template, $category) + ['approval' => $approval[(int)$template['id']] ?? null];
         });
     }
 
