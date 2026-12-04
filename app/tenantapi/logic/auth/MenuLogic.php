@@ -137,10 +137,12 @@ class MenuLogic extends BaseLogic
         }
         $root = 'core_tenant_minidrama';
         $page = $root . '_template_approval';
-        $keys = [$root, $page, $page . '_detail', $page . '_review', $page . '_catalog', $page . '_catalogDetail'];
+        $required = [$root, $page, $page . '_detail', $page . '_review', $page . '_catalog', $page . '_catalogDetail'];
+        $management = [$page . '_catalogSave', $page . '_catalogStatus', $page . '_catalogCategories', $page . '_catalogCategorySave'];
         $menu = Db::name('tenant_system_menu')->where(['tenant_id' => 0, 'is_core' => 1])
-            ->whereIn('source_menu_key', $keys)->order('id')->select()->all();
-        if (count($menu) !== count($keys)) {
+            ->whereIn('source_menu_key', [...$required, ...$management])->order('id')->select()->all();
+        $keys = array_column($menu, 'source_menu_key');
+        if (array_diff($required, $keys) !== []) {
             return;
         }
         $target = Db::name($table);
@@ -152,16 +154,29 @@ class MenuLogic extends BaseLogic
             return;
         }
 
-        Db::transaction(static function () use ($tenantId, $table, $keys, $menu): void {
+        Db::transaction(static function () use ($tenantId, $table, $keys, $menu, $root, $page): void {
             Db::name('tenant')->where('id', $tenantId)->lock(true)->find();
             $existing = Db::name($table)->where('tenant_id', $tenantId)->whereIn('source_menu_key', $keys)
                 ->column('id', 'source_menu_key');
+            if (!isset($existing[$page])) {
+                $manualPage = Db::name($table)->where([
+                    'tenant_id' => $tenantId, 'type' => 'C', 'component' => 'minidrama/template_approval',
+                ])->order('id')->field('id,pid')->find();
+                if ($manualPage !== null) {
+                    $existing[$page] = (int)$manualPage['id'];
+                    $existing[$root] ??= (int)$manualPage['pid'];
+                }
+            }
+            $actions = array_filter($menu, static fn(array $row): bool => $row['type'] === 'A');
+            $permissions = Db::name($table)->where(['tenant_id' => $tenantId, 'type' => 'A'])
+                ->whereIn('perms', array_column($actions, 'perms'))->column('id', 'perms');
             $parents = [0 => 0];
             foreach ($menu as $row) {
                 $data = array_diff_key($row, array_flip(['id', 'tenant_id', 'create_time', 'update_time']));
                 $data['pid'] = $parents[(int)$row['pid']];
                 // Keep existing menu IDs and role assignments; new actions require explicit grants.
                 $parents[(int)$row['id']] = $existing[$row['source_menu_key']]
+                    ?? ($row['type'] === 'A' ? ($permissions[$row['perms']] ?? null) : null)
                     ?? self::upsertSystemMenu($table, $tenantId, $data);
             }
         });

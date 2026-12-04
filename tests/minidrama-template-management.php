@@ -1,0 +1,141 @@
+<?php
+
+declare(strict_types=1);
+
+use app\common\service\minidrama\MiniDramaTemplateReview as Review;
+use app\common\service\minidrama\MiniDramaTemplates as Templates;
+use app\common\service\minidrama\MiniDramaScripts as Scripts;
+use app\platformapi\controller\minidrama\TemplateApprovalController as PlatformController;
+use app\tenantapi\controller\minidrama\TemplateApprovalController as TenantController;
+use think\App;
+use think\DbManager;
+use think\Request;
+
+$vendor = $argv[1] ?? dirname(__DIR__) . '/vendor';
+$loader = require $vendor . '/autoload.php';
+$loader->setPsr4('app\\', dirname(__DIR__) . '/app');
+require_once $vendor . '/topthink/framework/src/helper.php';
+
+function check(bool $condition, string $label): void
+{
+    if (!$condition) {
+        throw new RuntimeException($label);
+    }
+}
+
+function rejected(callable $action, string $message): void
+{
+    try {
+        $action();
+        throw new RuntimeException('错误操作未被拒绝：' . $message);
+    } catch (InvalidArgumentException $error) {
+        check($error->getMessage() === $message, '意外错误：' . $error->getMessage());
+    }
+}
+
+$app = new App(dirname(__DIR__));
+$db = new DbManager();
+$app->instance(DbManager::class, $db);
+$db->setConfig(['default' => 'test', 'connections' => ['test' => [
+    'type' => 'sqlite', 'database' => ':memory:', 'prefix' => 'la_', 'fields_strict' => true,
+]]]);
+$db->execute('CREATE TABLE la_minidrama_template_category (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
+    name TEXT, create_time INTEGER, update_time INTEGER, UNIQUE(tenant_id,user_id,name))');
+$db->execute('CREATE TABLE la_minidrama_template (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
+    category_id INTEGER, name TEXT, description TEXT, script_template TEXT, form_schema_json TEXT, shots_json TEXT,
+    canvas_layout_json TEXT, enabled INTEGER, create_time INTEGER, update_time INTEGER, delete_time INTEGER)');
+$db->execute('CREATE TABLE la_minidrama_template_approval (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
+    template_id INTEGER, target_scope TEXT, target_tenant_id INTEGER, status TEXT, reason TEXT,
+    create_time INTEGER, review_time INTEGER, source_snapshot_json TEXT)');
+$db->execute('CREATE TABLE la_minidrama_project (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
+    template_id INTEGER, name TEXT, script_text TEXT, form_values_json TEXT, form_schema_json TEXT, update_time INTEGER, delete_time INTEGER)');
+$db->name('minidrama_template_category')->insertAll([
+    ['id' => 10, 'tenant_id' => 0, 'user_id' => 0, 'name' => '平台分类'],
+    ['id' => 11, 'tenant_id' => 0, 'user_id' => 19, 'name' => '旧平台分类'],
+    ['id' => 12, 'tenant_id' => 7, 'user_id' => 0, 'name' => '租户分类'],
+    ['id' => 13, 'tenant_id' => 7, 'user_id' => 17, 'name' => '个人分类'],
+    ['id' => 14, 'tenant_id' => 8, 'user_id' => 0, 'name' => '其他租户分类'],
+]);
+$definition = ['description' => '原说明', 'script_template' => '分镜内容', 'form_schema_json' => '{"fields":[]}',
+    'shots_json' => '[{"key":"first","name":"第一镜","duration_ms":4000}]', 'canvas_layout_json' => '{"zoom":1}',
+    'create_time' => 1, 'update_time' => 1];
+$db->name('minidrama_template')->insertAll([
+    ['id' => 1, 'tenant_id' => 0, 'user_id' => 0, 'category_id' => 10, 'name' => '平台模板', 'enabled' => 1, 'delete_time' => null] + $definition,
+    ['id' => 2, 'tenant_id' => 0, 'user_id' => 19, 'category_id' => 11, 'name' => '旧平台模板', 'enabled' => 1, 'delete_time' => null] + $definition,
+    ['id' => 3, 'tenant_id' => 7, 'user_id' => 0, 'category_id' => 12, 'name' => '租户模板', 'enabled' => 1, 'delete_time' => null] + $definition,
+    ['id' => 4, 'tenant_id' => 7, 'user_id' => 17, 'category_id' => 13, 'name' => '待审核私有模板', 'enabled' => 1, 'delete_time' => null] + $definition,
+    ['id' => 5, 'tenant_id' => 8, 'user_id' => 0, 'category_id' => 14, 'name' => '其他租户模板', 'enabled' => 0, 'delete_time' => null] + $definition,
+    ['id' => 6, 'tenant_id' => 7, 'user_id' => 0, 'category_id' => 12, 'name' => '已删除模板', 'enabled' => 0, 'delete_time' => 1] + $definition,
+]);
+$pending = ['id' => 1, 'tenant_id' => 7, 'user_id' => 17, 'template_id' => 4, 'target_scope' => 'platform',
+    'target_tenant_id' => 0, 'status' => 'pending', 'reason' => '', 'review_time' => 0, 'create_time' => 10,
+    'source_snapshot_json' => json_encode(['name' => '待审核私有模板'])];
+$db->name('minidrama_template_approval')->insert($pending);
+$db->name('minidrama_project')->insert(['id' => 1, 'tenant_id' => 7, 'user_id' => 17, 'template_id' => 3,
+    'name' => '已有草稿', 'script_text' => '草稿内容', 'form_values_json' => '{}', 'form_schema_json' => '{}', 'update_time' => 1]);
+$pending = $db->name('minidrama_template_approval')->where('id', 1)->find();
+$private = $db->name('minidrama_template')->where('id', 4)->find();
+
+check(array_column(Review::catalog(0, [])['lists'], 'id') === [2, 1], '平台含历史模板及启停状态');
+check(array_column(Review::catalog(7, [])['lists'], 'id') === [3], '租户目录排除私有和已删除模板');
+check(Review::catalog(8, ['enabled' => '0'])['count'] === 1, '后台可检索下架模板');
+check(Review::catalogDetail(0, 2)['category_id'] === 11, '历史平台分类有效');
+$changes = ['name' => '更新模板', 'description' => '用途', 'category_id' => null];
+rejected(fn() => Review::catalogSave(7, 4, $changes), '共享模板不存在');
+rejected(fn() => Review::catalogSave(7, 5, $changes), '共享模板不存在');
+rejected(fn() => Review::catalogStatus(0, 3, ['enabled' => 0]), '共享模板不存在');
+rejected(fn() => Review::catalogStatus(7, 6, ['enabled' => 1]), '共享模板不存在');
+rejected(fn() => Review::catalogStatus(0, 1, ['enabled' => 2]), '请选择有效的上下架状态');
+rejected(fn() => Review::catalog(0, ['enabled' => '01']), '请选择有效的上下架状态');
+rejected(fn() => Review::catalogSave(0, 1, array_replace($changes, ['name' => str_repeat('名', 121)])), '模板名称最多 120 字');
+rejected(fn() => Review::catalogSave(0, 1, array_replace($changes, ['description' => str_repeat('说', 501)])), '说明最多 500 字');
+rejected(fn() => Review::catalogCategorySave(0, ['name' => str_repeat('类', 61)]), '分类名称最多 60 字');
+rejected(fn() => Review::catalogSave(7, 3, array_replace($changes, ['category_id' => 13])), '该分类不属于当前共享范围');
+rejected(fn() => Review::catalogSave(7, 3, array_replace($changes, ['category_id' => 10])), '该分类不属于当前共享范围');
+rejected(fn() => Review::catalogSave(0, 1, array_replace($changes, ['category_id' => 12])), '该分类不属于当前共享范围');
+rejected(fn() => Review::catalogCategorySave(7, ['id' => 13, 'name' => '更名']), '该分类不属于当前共享范围');
+rejected(fn() => Review::catalogCategorySave(7, ['id' => 14, 'name' => '更名']), '该分类不属于当前共享范围');
+rejected(fn() => Review::catalogCategorySave(0, ['name' => '平台分类']), '当前共享范围已有同名分类');
+
+$category = Review::catalogCategorySave(0, ['name' => '新平台分类']);
+$categoryRow = $db->name('minidrama_template_category')->where('id', $category['id'])->find();
+check($categoryRow['tenant_id'] === 0 && $categoryRow['user_id'] === 0, '新平台分类采用平台归属');
+Review::catalogCategorySave(0, ['id' => 11, 'name' => '旧分类更名']);
+check(Review::catalogDetail(0, 2)['category'] === '旧分类更名', '历史分类更名保留关联');
+check(array_column(Review::catalogCategories(7)['lists'], 'id') === [12], '租户分类目录不含其他范围');
+$updated = Review::catalogSave(0, 2, array_replace($changes, ['category_id' => $category['id']]));
+check($updated['category_id'] === $category['id'] && $updated['name'] === '更新模板', '历史平台模板可关联新平台分类');
+$updatedRow = $db->name('minidrama_template')->where('id', 2)->find();
+check($updatedRow['user_id'] === 19 && $updatedRow['tenant_id'] === 0, '编辑不迁移模板归属');
+foreach (['script_template', 'form_schema_json', 'shots_json', 'canvas_layout_json'] as $field) {
+    check($updatedRow[$field] === $definition[$field], '编辑保留 ' . $field);
+}
+
+$request = new Request();
+$app->instance('request', $request);
+$request->adminInfo = ['admin_id' => 7, 'tenant_id' => 7];
+$request->setMethod('POST')->withPost(['id' => 3, 'enabled' => 0, 'tenant_id' => 8]);
+$tenant = new TenantController($app);
+$status = $tenant->catalogStatus()->getData();
+check($status['code'] === 1 && $status['data']['enabled'] === 0 && $status['data']['id'] === 3, '租户接口使用鉴权归属');
+$request->setMethod('GET')->withGet(['enabled' => '0']);
+$platform = new PlatformController($app);
+check($platform->catalog()->getData()['data']['count'] === 0, '平台接口不返回租户下架模板');
+check($tenant->catalog()->getData()['data']['count'] === 1, '租户接口返回本租户下架模板');
+check($tenant->catalogStatus()->getData()['code'] === 0, 'GET 不能修改上下架状态');
+
+$request->tenantId = 7;
+$request->source = '__saas__user__';
+$clientTemplates = array_column(Templates::list(17)['items'], null, 'id');
+check($clientTemplates[2]['category_id'] === $category['id'] && $clientTemplates[2]['category'] === '新平台分类',
+    '用户端展示旧平台模板的新分类');
+check(!isset($clientTemplates[3]) && !isset($clientTemplates[5]) && $clientTemplates[4]['approval']['status'] === 'pending',
+    '用户端隐藏下架并保留私有模板申请');
+$project = Scripts::save(17, ['id' => 1, 'name' => '继续编辑已有草稿', 'script_text' => '新草稿内容']);
+check($project['source_template_id'] === 3 && $project['script_text'] === '新草稿内容', '下架后源项目草稿仍可编辑');
+Review::catalogStatus(7, 3, ['enabled' => 1]);
+$clientTemplates = array_column(Templates::list(17)['items'], null, 'id');
+check(isset($clientTemplates[3]), '重新上架后在用户端可见');
+check($db->name('minidrama_template')->where('id', 4)->find() === $private, '私有模板内容不变');
+check($db->name('minidrama_template_approval')->where('id', 1)->find() === $pending, '审核记录不变');
+echo "PASS: 共享模板管理接口、分类归属、上下架和用户端可见性\n";
