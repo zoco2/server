@@ -233,17 +233,19 @@ final class MiniDramaShotVideos
     }
 
     /** 业务归属和结算都校验之后才通过网关读取已登记的产物。 */
-    public static function content(int $user, array $input): ?array
+    public static function content(int $user, array $input, ?string $videoHash = null): ?array
     {
         if (MiniDramaLibrary::id($input['job_id'] ?? null) === null) {
             throw new InvalidArgumentException('请选择生成任务');
         }
         $job = self::ownedJob($user, $input);
         $asset = self::output($job)->findOrEmpty();
-        if ($job['status'] !== 'completed' || $asset->isEmpty() || !ModelHubVideoClient::isVideoId($asset['gateway_resource_id'])) {
+        $videoId = $asset['gateway_resource_id'] ?? null;
+        if ($job['status'] !== 'completed' || !ModelHubVideoClient::isVideoId($videoId)
+            || ($videoHash !== null && !hash_equals($videoHash, hash('sha256', $videoId)))) {
             return null;
         }
-        return ModelHubVideoClient::configured()->content((string)$asset['gateway_resource_id']);
+        return ModelHubVideoClient::configured()->content($videoId);
     }
 
     public static function templateVideo(int $user, int $projectId, int $jobId): array

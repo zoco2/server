@@ -18,6 +18,7 @@ use app\common\service\minidrama\MiniDramaTemplateApprovals;
 use app\common\service\minidrama\MiniDramaTemplateMaterials;
 use app\common\service\minidrama\MiniDramaTemplates;
 use app\common\service\minidrama\MiniDramaVideoMerge;
+use app\common\service\minidrama\MiniDramaVideoPlayback;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubVideoClient;
 use InvalidArgumentException;
@@ -28,6 +29,8 @@ use WpOrg\Requests\Exception as RequestException;
 
 final class MinidramaController extends BaseApiController
 {
+    public array $notNeedLogin = ['shotVideoPlayback'];
+
     public function library(): Json
     {
         return $this->run(false, function (int $user): array {
@@ -266,6 +269,34 @@ final class MinidramaController extends BaseApiController
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'private, no-store',
         ]);
+    }
+
+    public function shotVideoPlayback(): Response
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求')->code(405);
+        }
+        $tenant = (int)($this->request->tenantId ?? 0);
+        $claims = MiniDramaVideoPlayback::verify($tenant, $this->request->get('ticket'));
+        $user = (int)($this->request->userId ?? 0);
+        $userTenant = (int)($this->request->userInfo['tenant_id'] ?? 0);
+        if ($claims === null || ($user > 0 && ($user !== $claims['user_id'] || $userTenant !== $tenant))) {
+            return $this->fail('播放链接无效或已过期')->code(403)->header(['Cache-Control' => 'private, no-store']);
+        }
+
+        try {
+            $media = MiniDramaShotVideos::content($claims['user_id'], $claims, $claims['video_hash']);
+        } catch (InvalidArgumentException) {
+            return $this->fail('视频不存在')->code(404);
+        } catch (RuntimeException | RequestException) {
+            return $this->fail('暂时无法读取视频')->code(502);
+        }
+        if ($media === null) {
+            return $this->fail('视频暂不可播放')->code(404);
+        }
+
+        $downloadJob = $this->request->get('download') === '1' ? $claims['job_id'] : null;
+        return MiniDramaVideoPlayback::response($media, (string)$this->request->header('range', ''), $downloadJob);
     }
 
     private function roleId(array $data): int

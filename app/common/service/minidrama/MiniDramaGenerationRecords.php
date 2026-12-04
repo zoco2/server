@@ -61,7 +61,7 @@ final class MiniDramaGenerationRecords
             }
         }
 
-        // 列表只读取已保存的任务、账单和产物。真正的预览链接在用户打开时刷新。
+        // 播放地址仅用已保存的任务、账单和产物签发，列表不读取视频文件。
         $roles = $roleIds === [] ? [] : MiniDramaRole::where('user_id', $user)->whereIn('id', $roleIds)->column('name', 'id');
         $products = $productIds === [] ? [] : MiniDramaProduct::where('user_id', $user)->whereIn('id', $productIds)->column('name', 'id');
         $projects = $projectIds === [] ? [] : MiniDramaProject::where('user_id', $user)->whereIn('id', $projectIds)
@@ -102,6 +102,11 @@ final class MiniDramaGenerationRecords
                         && self::matchingAsset($asset, $shotId, 'shot', 'video')
                         && ModelHubVideoClient::isVideoId($asset['gateway_resource_id'] ?? null),
                 ];
+                if ($item['has_media']) {
+                    $item['playback_url'] = MiniDramaVideoPlayback::url(
+                        (int)$job['tenant_id'], $user, $projectId, $shotId, $jobId, $asset['gateway_resource_id']
+                    );
+                }
             } else {
                 $isProduct = $job['action'] === MiniDramaProductImages::ACTION;
                 $target = $isProduct ? 'product' : 'role';

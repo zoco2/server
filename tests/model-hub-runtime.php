@@ -1966,6 +1966,7 @@ PROMPT;
             && !$completedRecord['shot_deleted'] && $completedRecord['create_time'] >= 1_000_000_000,
             '项目历史显示已有视频、分镜名称和实际扣费');
         $generationPath = $mini . 'generationRecords';
+        $beforeRecordsReads = $shotGatewayReads;
         $combined = $send([], $token, 'GET', path: $generationPath)['data'];
         $byJob = array_column($combined['items'], null, 'job_id');
         check($byJob[$photoDone['job_id']]['kind'] === 'role_image'
@@ -1984,6 +1985,35 @@ PROMPT;
             && !in_array($photoDone['job_id'], array_column($pastRecords, 'job_id'), true)
             && $send([], $sameTenantOtherToken, 'GET', path: $generationPath, query: $projectQuery)['code'] === 0,
             '独立列表支持项目及类型筛选、任务游标，拒绝读取其他用户的项目');
+        $playback = parse_url($projectRecords[0]['playback_url']);
+        parse_str($playback['query'], $playbackQuery);
+        $playbackPath = ltrim($playback['path'], '/');
+        check($playbackPath === $mini . 'shotVideoPlayback' && $playbackQuery['tenant_id'] === '2'
+            && $shotGatewayReads === $beforeRecordsReads && !isset($byJob[$photoDone['job_id']]['playback_url']),
+            '完成的分镜在首次记录响应中带播放地址，签发不读取网关文件');
+        $ticket = $playbackQuery['ticket'];
+        $claims = (time() - 1) . substr($ticket, strpos($ticket, '.'), -65);
+        $expired = $claims . '.' . hash_hmac('sha256', 'minidrama.video.playback.v1|2|' . $claims, 'fixture-hub-key');
+        $tampered = substr($ticket, 0, -1) . (str_ends_with($ticket, 'a') ? 'b' : 'a');
+        check($dispatch([], '', 'GET', path: $playbackPath)->getCode() === 403
+            && $dispatch([], '', 'GET', path: $playbackPath, query: ['ticket' => $expired])->getCode() === 403
+            && $dispatch([], '', 'GET', path: $playbackPath, query: ['ticket' => $tampered])->getCode() === 403
+            && $dispatch([], '', 'GET', 1, path: $playbackPath, query: $playbackQuery)->getCode() === 403
+            && $dispatch([], $sameTenantOtherToken, 'GET', path: $playbackPath, query: $playbackQuery)->getCode() === 403
+            && $shotGatewayReads === $beforeRecordsReads,
+            '缺失、过期、篡改、跨租户和登录用户不匹配的票据在读取媒体前被拒绝');
+        $assetTable = $db->name('minidrama_asset')->where('id', $shotDone['asset']['id']);
+        $assetTable->update(['gateway_resource_id' => 'vid_replaced']);
+        check($dispatch([], '', 'GET', path: $playbackPath, query: $playbackQuery)->getCode() === 404
+            && $shotGatewayReads === $beforeRecordsReads, '有效票据也不能读取任务重新关联的视频');
+        $assetTable->update(['gateway_resource_id' => 'vid_shot']);
+        $previewRange = $dispatch([], '', 'GET', path: $playbackPath, headers: ['range' => 'bytes=4-7'], query: $playbackQuery);
+        $previewDownload = $dispatch([], $token, 'GET', path: $playbackPath, query: $playbackQuery + ['download' => '1']);
+        check($previewRange->getCode() === 206 && $previewRange->getContent() === 'ftyp'
+            && $previewRange->getHeader('Content-Range') === 'bytes 4-7/' . strlen($shotMedia)
+            && $previewDownload->getCode() === 200 && $previewDownload->getContent() === $shotMedia
+            && $previewDownload->getHeader('Content-Disposition') === 'attachment; filename="video-' . $shotDone['job_id'] . '.mp4"',
+            '原生播放器可通过同一个票据读取视频字节和下载');
         $imageQuery = ['job_id' => $photoDone['job_id']];
         check($send([], $token, 'GET', path: $mini . 'generationImage', query: $imageQuery)['data']['url'] === $imageURL
             && $send([], $sameTenantOtherToken, 'GET', path: $mini . 'generationImage', query: $imageQuery)['code'] === 0,
@@ -2020,6 +2050,10 @@ PROMPT;
         check(array_column($deletedShotRecords, 'job_id') === [$pendingShot['job_id'], $shotJob['job_id']]
             && $deletedShotRecords[1]['shot_deleted'] && $deletedShotRecords[1]['asset'] === null
             && $deletedShotRecords[1]['charged_points'] === '2.00', '删除分镜保留任务和费用记录，关闭素材预览');
+        $afterShotDeletion = $send([], $token, 'GET', path: $generationPath, query: $projectQuery)['data']['items'];
+        check(array_column($afterShotDeletion, 'playback_url') === []
+            && $dispatch([], '', 'GET', path: $playbackPath, query: $playbackQuery)->getCode() === 404,
+            '删除分镜后不再签发播放地址，已签发的链接也失效');
         $olderJob = $db->name('minidrama_job')->where('id', $shotJob['job_id'])->find();
         $olderCall = $db->name('model_hub_call')->where('id', $shotCallId)->find();
         unset($olderJob['id'], $olderCall['id']);
