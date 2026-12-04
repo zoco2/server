@@ -78,6 +78,8 @@ namespace WpOrg\Requests {
     final class Requests
     {
         public static array $downloads = [];
+        public static array $textRequests = [];
+        public static array $textEdits = [];
 
         public static function get(string $url, array $headers, array $options): Response
         {
@@ -87,6 +89,20 @@ namespace WpOrg\Requests {
             $response->status_code = 200;
             $response->headers = new Response\Headers();
             $response->headers['Content-Type'] = 'video/mp4';
+            return $response;
+        }
+
+        public static function post(string $url, array $headers, string $payload, array $options): Response
+        {
+            self::$textRequests[] = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+            $response = new Response();
+            $response->status_code = 200;
+            $response->headers = new Response\Headers();
+            $response->headers['X-Model-Hub-Usage-Source'] = 'upstream';
+            $response->body = json_encode([
+                'choices' => [['message' => ['content' => json_encode(['edits' => self::$textEdits], JSON_THROW_ON_ERROR)]]],
+                'usage' => ['prompt_tokens' => 900, 'completion_tokens' => 100, 'total_tokens' => 1000],
+            ], JSON_THROW_ON_ERROR);
             return $response;
         }
     }
@@ -116,6 +132,12 @@ namespace {
     use app\common\job\SmartEditSubmitJob;
     use app\common\model\smart_edit\SmartEditTask;
     use app\common\service\ConfigService;
+    use app\common\service\minidrama\MiniDramaProductRewrite;
+    use app\common\service\minidrama\MiniDramaScriptGeneration;
+    use app\common\service\minidrama\MiniDramaScripts;
+    use app\common\service\minidrama\MiniDramaShots;
+    use app\common\service\minidrama\MiniDramaTemplateMaterials;
+    use app\common\service\minidrama\MiniDramaTemplates;
     use app\common\service\minidrama\MiniDramaVideoMerge;
     use app\common\service\mq\LightMqService;
     use app\common\service\point\PointService;
@@ -177,14 +199,20 @@ namespace {
     Db::execute('CREATE TABLE la_tenant (id INTEGER PRIMARY KEY, sn TEXT, tactics INTEGER, delete_time INTEGER)');
     Db::execute("INSERT INTO la_tenant VALUES (1, 'fixture', 0, NULL), (2, 'other', 0, NULL)");
     Db::execute('CREATE TABLE la_minidrama_project (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, name TEXT,
-        form_schema_json TEXT, form_values_json TEXT, delete_time INTEGER, update_time INTEGER)');
-    Db::execute("INSERT INTO la_minidrama_project VALUES (10, 1, 1, '故事', NULL, '{\"role_ids\":[5]}', NULL, 123)");
+        form_schema_json TEXT, form_values_json TEXT, delete_time INTEGER, update_time INTEGER, script_text TEXT,
+        template_id INTEGER, create_time INTEGER)');
+    Db::execute("INSERT INTO la_minidrama_project (id,tenant_id,user_id,name,form_values_json,update_time,script_text)
+        VALUES (10, 1, 1, '故事', '{\"role_ids\":[5]}', 123, '故事正文')");
     Db::execute('CREATE TABLE la_minidrama_shot (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, project_id INTEGER, sort_no INTEGER,
-        selected_video_asset_id INTEGER, delete_time INTEGER)');
-    Db::execute('INSERT INTO la_minidrama_shot VALUES (21, 1, 1, 10, 20, 41, NULL), (22, 1, 1, 10, 10, NULL, NULL), (23, 1, 1, 10, 0, NULL, 1)');
+        selected_video_asset_id INTEGER, delete_time INTEGER, name TEXT, prompt_template TEXT, dialogue TEXT, duration_ms INTEGER,
+        model TEXT, provider TEXT, model_options_json TEXT, bindings_json TEXT, create_time INTEGER, update_time INTEGER)');
+    Db::execute('INSERT INTO la_minidrama_shot (id,tenant_id,user_id,project_id,sort_no,selected_video_asset_id,delete_time)
+        VALUES (21, 1, 1, 10, 20, 41, NULL), (22, 1, 1, 10, 10, NULL, NULL), (23, 1, 1, 10, 0, NULL, 1)');
     Db::execute('CREATE TABLE la_minidrama_job (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, project_id INTEGER, shot_id INTEGER,
         action TEXT, model_hub_call_id INTEGER, size TEXT, status TEXT, input_json TEXT)');
-    Db::execute('CREATE TABLE la_model_hub_call (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, capability TEXT, status TEXT, result TEXT)');
+    Db::execute('CREATE TABLE la_model_hub_call (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, capability TEXT,
+        status TEXT, result TEXT, call_key TEXT UNIQUE, request_hash TEXT, model TEXT, unit_price REAL, estimated_units INTEGER,
+        reserved_points REAL, charged_points REAL, actual_units INTEGER, reason TEXT, create_time INTEGER, update_time INTEGER)');
     Db::execute('CREATE TABLE la_minidrama_asset (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, target_kind TEXT, media_kind TEXT,
         output_no INTEGER, target_id INTEGER, job_id INTEGER, gateway_resource_id TEXT, delete_time INTEGER)');
     Db::execute('CREATE TABLE la_tenant_file (id INTEGER PRIMARY KEY, tenant_id INTEGER, cid INTEGER, type INTEGER,
@@ -197,6 +225,14 @@ namespace {
     Db::execute('CREATE TABLE la_smart_edit_task_item (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, task_id INTEGER, item_type TEXT,
         sort INTEGER, source_uri TEXT, storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, in_sec REAL, out_sec REAL, duration REAL, raw_meta TEXT,
         create_time INTEGER, update_time INTEGER)');
+    Db::execute('CREATE TABLE la_minidrama_template (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, category_id INTEGER,
+        name TEXT, description TEXT, script_template TEXT, form_schema_json TEXT, shots_json TEXT, enabled INTEGER DEFAULT 1,
+        delete_time INTEGER, create_time INTEGER, update_time INTEGER)');
+    Db::execute('CREATE TABLE la_minidrama_template_category (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, name TEXT,
+        delete_time INTEGER, create_time INTEGER, update_time INTEGER)');
+    Db::execute('CREATE TABLE la_minidrama_role (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, delete_time INTEGER)');
+    Db::execute('CREATE TABLE la_minidrama_product (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, delete_time INTEGER,
+        cover_asset_id INTEGER, name TEXT, description TEXT, brand TEXT, specification TEXT, selling_points TEXT, demo_action TEXT)');
 
     function seed(int $job, int $shot, string $status, string $billing, string $size, ?string $videoId = null): void
     {
@@ -261,9 +297,42 @@ namespace {
         && PointService::$settled[0][5] === 7, 'Playable private output and Smart Edit settlement');
     check(MiniDramaVideoMerge::submit(1, 10, $ready['revision'])['job']['id'] === $id && count(PointService::$reserved) === 1, 'Same already merged footage is reused');
 
+    Db::name('minidrama_role')->insert(['id' => 5, 'tenant_id' => 1, 'user_id' => 0]);
+    Db::name('minidrama_product')->insert(['id' => 6, 'tenant_id' => 1, 'user_id' => 1]);
+    Db::name('tenant_file')->insert(['id' => 20, 'tenant_id' => 1, 'source' => 1, 'source_id' => 1, 'type' => 10,
+        'uri' => 'reference.png', 'name' => '参考图', 'storage_engine' => 'local']);
+    $project = Db::name('minidrama_project')->where('id', 10)->find();
+    $values = json_decode($project['form_values_json'], true) + ['product_id' => 6, 'reference_file_ids' => [20]];
+    Db::name('minidrama_project')->where('id', 10)->update(['form_values_json' => json_encode($values)]);
+    Db::name('minidrama_shot')->whereIn('id', [21, 22])->update(['name' => '分镜', 'duration_ms' => 4000]);
+    Db::name('minidrama_shot')->where('id', 22)->update(['model' => 'video-test', 'provider' => 'test',
+        'model_options_json' => '{"size":"1080x1920"}', 'bindings_json' => '{"role_ids":[5],"use_product":true,"reference_file_ids":[20]}']);
+    $templateInput = [
+        'name' => '可复用故事', 'source_project_id' => 10, 'source_revision' => MiniDramaShots::list(1, 10)['revision'],
+        'cover_file_id' => 20, 'example_video_merge_id' => $id,
+    ];
+    rejects(fn() => MiniDramaTemplates::save(1, array_replace($templateInput, ['example_video_merge_id' => $id + 1])));
+    rejects(fn() => MiniDramaTemplates::save(1, $templateInput + ['example_video_job_id' => 42]));
+    $template = MiniDramaTemplates::save(1, $templateInput);
+    check($template['example_video_url'] === $completed['job']['video_url'] && $template['ratio'] === '9:16'
+        && $template['cover_file_id'] === 20, 'Template resolves the owned completed merge with a Smart Edit signature');
+    $prepared = MiniDramaTemplateMaterials::prepare(1, $template['id']);
+    check($prepared['role_ids'] === [5] && $prepared['product_id'] === 6 && array_column($prepared['reference_materials'], 'id') === [20],
+        'Preparing a native template preserves project assets');
+    $restored = MiniDramaScripts::save(1, ['name' => '套用后的项目', 'template_id' => $template['id']]);
+    $shot = MiniDramaShots::list(1, $restored['id'])['items'][0];
+    check($restored['script_text'] === '故事正文' && $shot['role_ids'] === [5] && $shot['use_product']
+        && $shot['reference_file_ids'] === [20] && $shot['model_options']['size'] === '1080x1920',
+        'Directly applying the template inherits content, shot settings and bindings');
+
     seed(45, 21, 'completed', 'settled', '1920x1080', 'vid_replacement');
     $fresh = MiniDramaVideoMerge::status(1, 10);
     check($fresh['job'] === null && $fresh['revision'] !== $ready['revision'], 'New finished shot invalidates the previous output');
+    $editedTemplate = MiniDramaTemplates::save(1, ['id' => $template['id'], 'name' => '更新模板']);
+    check($editedTemplate['script_template'] === '故事正文' && $editedTemplate['cover_file_id'] === 20
+        && $editedTemplate['example_video_file_id'] === $template['example_video_file_id']
+        && $editedTemplate['example_video_url'] === $template['example_video_url'],
+        'Template media and script survive metadata edits and later changes to the source clips');
     $nextId = MiniDramaVideoMerge::submit(1, 10, $fresh['revision'])['job']['id'];
     drainQueue();
     ImsClient::$status = 'failed';
@@ -293,6 +362,55 @@ namespace {
     check(Requests::$downloads === $reads && array_column($regularClips, 'MediaURL') === [
         'https://oss.test/regular-one.mp4?signed', 'https://oss.test/regular-two.mp4?signed',
     ], 'Ordinary Smart Edit still uses its own material library');
+
+    check($restored['source_template_id'] === $template['id'] && MiniDramaScriptGeneration::options()['supports_template_product_rewrite'],
+        'Existing projects can recognize the source template and rewrite capability');
+    Db::name('minidrama_product')->where('id', 6)->update(['name' => '茶壶', 'description' => '陶瓷']);
+    Db::name('minidrama_product')->insertAll([
+        ['id' => 7, 'tenant_id' => 0, 'user_id' => 0, 'name' => '玻璃水杯', 'description' => '可观察水位'],
+        ['id' => 8, 'tenant_id' => 2, 'user_id' => 0, 'name' => '其他租户商品', 'description' => '不可读'],
+    ]);
+    $rewriteInput = [
+        'request_id' => 'swap-1', 'template_id' => $template['id'], 'project_id' => $restored['id'],
+        'old_product_id' => 6, 'new_product_id' => 7, 'script_text' => "她下班回家。\n茶壶放在桌上。",
+        'shots' => [['key' => 'a', 'use_product' => true,
+            'prompt_template' => '0-4秒【镜头 1】@角色「5·主角」拿起茶壶。@商品「6·茶壶」', 'dialogue' => '白天聊茶壶，晚上用茶壶。'],
+            ['key' => 'b', 'use_product' => false, 'prompt_template' => '她推开门。', 'dialogue' => '我回来了。']],
+    ];
+    $projectBefore = Db::name('minidrama_project')->where('id', $restored['id'])->find();
+    $billsBefore = Db::name('model_hub_call')->count();
+    $notFound = MiniDramaProductRewrite::run(1, $rewriteInput + ['lookup_only' => true]);
+    check($notFound['status'] === 'not_found' && Db::name('model_hub_call')->count() === $billsBefore && Requests::$textRequests === [],
+        'A lookup before confirmation creates no bill or model request');
+    rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['new_product_id' => 8])));
+    rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['project_id' => 10])));
+    Requests::$textEdits = [
+        ['shot_key' => null, 'field' => 'script_text', 'before' => '茶壶', 'after' => '玻璃水杯', 'occurrence' => 0],
+        ['shot_key' => 'a', 'field' => 'prompt_template', 'before' => '茶壶', 'after' => '玻璃水杯', 'occurrence' => 0],
+        ['shot_key' => 'a', 'field' => 'dialogue', 'before' => '用茶壶', 'after' => '用玻璃水杯', 'occurrence' => 0],
+    ];
+    $rewritten = MiniDramaProductRewrite::run(1, $rewriteInput);
+    check($rewritten['status'] === 'settled' && $rewritten['reserved_points'] === '10.00' && $rewritten['charged_points'] === '1.00'
+        && $rewritten['changes'] === ['shots' => [['key' => 'a',
+            'prompt_template' => '0-4秒【镜头 1】@角色「5·主角」拿起玻璃水杯。@商品「7·玻璃水杯」',
+            'dialogue' => '白天聊茶壶，晚上用玻璃水杯。']], 'script_text' => "她下班回家。\n玻璃水杯放在桌上。"],
+        'A rewrite previews only exact edits and replaces the old product mention');
+    $facts = json_decode(Requests::$textRequests[0]['messages'][1]['content'], true, flags: JSON_THROW_ON_ERROR);
+    check($facts['旧商品']['description'] === '陶瓷' && $facts['新品']['name'] === '玻璃水杯'
+        && Db::name('minidrama_project')->where('id', $restored['id'])->find() === $projectBefore,
+        'The model uses authorized product facts and leaves the project unchanged');
+    check(MiniDramaProductRewrite::run(1, $rewriteInput + ['lookup_only' => true]) === $rewritten && count(Requests::$textRequests) === 1,
+        'The same request replays the charged preview');
+    rejects(fn() => MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['script_text' => '已有新编辑'])));
+
+    Requests::$textEdits[] = ['shot_key' => 'a', 'field' => 'prompt_template', 'before' => '主角', 'after' => '另一个人', 'occurrence' => 0];
+    $invalid = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['request_id' => 'swap-2']));
+    check($invalid['changes'] === null && $invalid['reason'] === 'invalid_rewrite_result', 'The model cannot mutate a role reference');
+    Requests::$textEdits = [];
+    $firstProduct = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, [
+        'request_id' => 'swap-3', 'old_product_id' => null, 'project_id' => null, 'shots' => [],
+    ]));
+    check($firstProduct['changes'] === ['shots' => []], 'A template draft without an old product or shots may preview a new product');
 
     echo "MiniDrama video merge integration passed\n";
 }

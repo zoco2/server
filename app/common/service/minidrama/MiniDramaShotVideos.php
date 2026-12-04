@@ -19,6 +19,7 @@ use InvalidArgumentException;
 use RuntimeException;
 use think\db\Query;
 use think\facade\Db;
+use WpOrg\Requests\Exception as RequestException;
 
 final class MiniDramaShotVideos
 {
@@ -230,6 +231,28 @@ final class MiniDramaShotVideos
             return null;
         }
         return ModelHubVideoClient::configured()->content((string)$asset['gateway_resource_id']);
+    }
+
+    public static function templateVideo(int $user, int $projectId, int $jobId): array
+    {
+        $job = self::jobs($user)->where(['project_id' => $projectId, 'id' => $jobId])->findOrEmpty();
+        if ($job->isEmpty() || $job['status'] !== 'completed') {
+            throw new InvalidArgumentException('请选择来源项目中已完成的视频');
+        }
+
+        self::shot($user, $projectId, (int)$job['shot_id']);
+        $asset = self::output($job)->findOrEmpty();
+        if (self::call($job)['status'] !== 'settled' || $asset->isEmpty()
+            || !ModelHubVideoClient::isVideoId($asset['gateway_resource_id'])) {
+            throw new InvalidArgumentException('请选择已结算且可以播放的视频');
+        }
+
+        try {
+            return ModelHubVideoClient::configured()->content((string)$asset['gateway_resource_id'])
+                + ['size' => (string)$job['size']];
+        } catch (RequestException $error) {
+            throw new RuntimeException('暂时无法从 Model Hub 读取模板成片', previous: $error);
+        }
     }
 
     /** WEBHOOK 已验签，并依据调用单恢复租户。原镜头被删时仍结算该次调用。 */

@@ -37,7 +37,7 @@ final class MiniDramaTemplates
                     || (int)$category['user_id'] !== (int)$template['user_id'])) {
                 $category = null;
             }
-            $items[] = self::describe($template, $category);
+            $items[] = self::describe($user, $template, $category);
         }
         return ['items' => $items, 'categories' => $categories];
     }
@@ -62,23 +62,73 @@ final class MiniDramaTemplates
         $categoryId = MiniDramaLibrary::id($input['category_id'] ?? null);
         $categoryName = trim(self::text($input['category'] ?? '', 60, '模板分类'));
         $changeCategory = array_key_exists('category_id', $input) || array_key_exists('category', $input);
-        $script = self::text($input['script_template'] ?? '', 20000, '模板正文');
-        $shots = array_key_exists('shots', $input) ? self::normalizeShots($input['shots']) : null;
+        $sourceId = self::optionalId($input, 'source_project_id', '来源项目');
+        $sourceRevision = $input['source_revision'] ?? null;
+        $jobId = self::optionalId($input, 'example_video_job_id', '示例分镜任务');
+        $mergeId = self::optionalId($input, 'example_video_merge_id', '项目合并任务');
+        $imageId = self::optionalId($input, 'cover_file_id', '模板封面');
+        $videoId = self::optionalId($input, 'example_video_file_id', '示例成片');
+        $changeCover = array_key_exists('cover_file_id', $input);
+        $changeVideo = array_key_exists('example_video_file_id', $input) || $jobId !== null || $mergeId !== null;
+        $script = array_key_exists('script_template', $input)
+            ? self::text($input['script_template'], 20000, '模板正文') : null;
+        $rawShots = array_key_exists('shots', $input) ? $input['shots'] : null;
+        if (array_key_exists('shots', $input) && !is_array($rawShots)) {
+            throw new InvalidArgumentException('模板分镜列表无效');
+        }
+
+        if (count(array_filter([$videoId, $jobId, $mergeId])) > 1 || ($sourceId === null && ($jobId !== null || $mergeId !== null))) {
+            throw new InvalidArgumentException('请从来源项目选择生成的视频，或上传一条示例成片');
+        }
+        $owned = self::owned($user);
+        $preview = null;
+        if ($jobId !== null) {
+            if ($id !== null && !$owned->where('id', $id)->find()) {
+                throw new InvalidArgumentException('模板不存在');
+            }
+            MiniDramaProjectTemplates::source($user, $sourceId, $sourceRevision);
+            // 从网关读取成片可能较慢，在锁定项目和模板之前完成。
+            $preview = MiniDramaShotVideos::templateVideo($user, $sourceId, $jobId);
+        }
 
         return Db::transaction(static function () use (
-            $user, $id, $name, $description, $categoryId, $categoryName, $changeCategory, $script, $shots
+            $user, $id, $name, $description, $categoryId, $categoryName, $changeCategory, $script, $rawShots,
+            $sourceId, $sourceRevision, $imageId, $videoId, $mergeId, $changeCover, $changeVideo, $preview
         ): array {
-            $owned = self::owned($user);
+            $source = $sourceId === null ? null : MiniDramaProjectTemplates::source($user, $sourceId, $sourceRevision, true);
             if ($id === null) {
                 $template = new MiniDramaTemplate();
                 $template->user_id = $user;
                 $template->form_schema_json = '{"fields":[]}';
                 $template->shots_json = '[]';
             } else {
-                $template = $owned->where('id', $id)->lock(true)->findOrEmpty();
+                $template = self::owned($user)->where('id', $id)->lock(true)->findOrEmpty();
                 if ($template->isEmpty()) {
                     throw new InvalidArgumentException('模板不存在');
                 }
+            }
+
+            $metadata = $id === null ? [] : MiniDramaProjectTemplates::ownedMetadata($user, $template);
+            if ($source !== null) {
+                $bindings = MiniDramaProjectTemplates::bindings($source);
+                $metadata = $bindings + $metadata;
+                MiniDramaLibrary::requireScriptReferences($user, $bindings['role_ids'], $bindings['product_id']);
+                MiniDramaReferenceMaterials::requireOwned($user, $bindings['reference_file_ids']);
+            }
+            $native = isset($metadata['source_project_id']);
+            $previous = $source === null ? self::storedShots($template) : MiniDramaProjectTemplates::shots($source);
+            $shots = $rawShots === null ? ($source === null ? null : array_values($previous))
+                : self::normalizeShots($rawShots, $native ? $previous : null);
+
+            if ($shots !== null && $native) {
+                MiniDramaProjectTemplates::checkShotBindings($shots, $metadata);
+            }
+            if ($changeCover) {
+                $metadata['cover_file_id'] = self::checkedMediaId($user, FileEnum::IMAGE_TYPE, $imageId, '模板封面');
+            }
+            if ($changeVideo) {
+                $metadata['example_video_file_id'] = self::checkedMediaId($user, FileEnum::VIDEO_TYPE, $videoId, '示例成片');
+                unset($metadata['ratio'], $metadata['example_video_storage']);
             }
 
             $category = $changeCategory
@@ -87,7 +137,6 @@ final class MiniDramaTemplates
             $template->category_id = $category['id'] ?? null;
             if ($shots !== null) {
                 // 已有分镜按稳定 key 保留表单绑定、画布和模型默认值等未在这里编辑的属性。
-                $previous = self::storedShots($template);
                 $merged = array_map(static function (array $shot) use ($previous): array {
                     $prior = $previous[$shot['key']] ?? [];
                     if (array_key_exists('model_options', $shot)) {
@@ -99,9 +148,42 @@ final class MiniDramaTemplates
                 }, $shots);
                 $template->shots_json = json_encode($merged, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
             }
-            $template->save(['name' => $name, 'description' => $description, 'script_template' => $script]);
-            return self::describe($template, $category);
+
+            if ($preview !== null) {
+                $metadata['example_video_file_id'] = MiniDramaProjectTemplates::archiveVideo($user, $preview);
+                $metadata['ratio'] = MiniDramaProjectTemplates::videoRatio($preview['size']);
+            }
+            if ($mergeId !== null) {
+                $metadata = array_replace($metadata, MiniDramaVideoMerge::templateOutput($user, $sourceId, $mergeId));
+            }
+            if ($metadata !== []) {
+                $schema = json_decode((string)$template->getData('form_schema_json'), flags: JSON_THROW_ON_ERROR);
+                $schema = (object)$schema;
+                $schema->native_template = $metadata;
+                $template->form_schema_json = json_encode($schema, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+            }
+            $template->save([
+                'name' => $name,
+                'description' => $description,
+                'script_template' => $script ?? $source['project']['script_text'] ?? (string)($template['script_template'] ?? ''),
+            ]);
+            return self::describe($user, $template, $category);
         });
+    }
+
+    private static function optionalId(array $input, string $field, string $label): ?int
+    {
+        return isset($input[$field])
+            ? (MiniDramaLibrary::id($input[$field]) ?? throw new InvalidArgumentException($label . '无效'))
+            : null;
+    }
+
+    private static function checkedMediaId(int $user, int $type, ?int $id, string $label): ?int
+    {
+        if ($id !== null && MiniDramaProjectTemplates::mediaFile($user, $type, $id) === null) {
+            throw new InvalidArgumentException($label . '不可用，请选择自己的文件');
+        }
+        return $id;
     }
 
     private static function readableTemplates(int $user): Query
@@ -185,10 +267,19 @@ final class MiniDramaTemplates
         return $category;
     }
 
-    private static function describe(MiniDramaTemplate $template, ?MiniDramaTemplateCategory $category): array
+    private static function describe(int $user, MiniDramaTemplate $template, ?MiniDramaTemplateCategory $category): array
     {
         $metadata = $template->legacyTemplate();
         $preview = $metadata ? new MiniDramaLegacyTemplateMedia((int)$template['tenant_id'], (int)($metadata['source_owner'] ?? 0)) : null;
+        $native = MiniDramaProjectTemplates::ownedMetadata($user, $template);
+        $projectBacked = isset($native['source_project_id']);
+        $cover = array_key_exists('cover_file_id', $native)
+            ? MiniDramaProjectTemplates::mediaUrl($user, FileEnum::IMAGE_TYPE, $native['cover_file_id'])
+            : ($preview?->url($metadata['cover'] ?? null, FileEnum::IMAGE_TYPE) ?? '');
+        $video = array_key_exists('example_video_file_id', $native)
+            ? MiniDramaProjectTemplates::mediaUrl($user, FileEnum::VIDEO_TYPE, $native['example_video_file_id'],
+                ($native['example_video_storage'] ?? '') === 'smart_edit')
+            : ($preview?->url($metadata['example_video'] ?? null, FileEnum::VIDEO_TYPE) ?? '');
         return [
             'id' => (int)$template['id'],
             'name' => (string)$template['name'],
@@ -197,16 +288,23 @@ final class MiniDramaTemplates
             'category_id' => $category === null ? null : (int)$category['id'],
             'category' => $category['name'] ?? '未分类',
             'script_template' => (string)$template['script_template'],
-            'shots' => self::shotDefaults($template),
-            'ratio' => $metadata['ratio'] ?? '',
-            'cover_url' => $preview?->url($metadata['cover'] ?? null, FileEnum::IMAGE_TYPE) ?? '',
-            'example_video_url' => $preview?->url($metadata['example_video'] ?? null, FileEnum::VIDEO_TYPE) ?? '',
-            'has_imported_materials' => MiniDramaTemplateMaterials::supported($template),
+            'shots' => self::shotDefaults($template, $projectBacked),
+            'ratio' => $native['ratio'] ?? $metadata['ratio'] ?? '',
+            'cover_url' => $cover,
+            'example_video_url' => $video,
+            'has_imported_materials' => $projectBacked || MiniDramaTemplateMaterials::supported($template),
             'update_time' => (int)$template->getData('update_time'),
-        ];
+        ] + ($native === [] ? [] : [
+            'source_project_id' => $native['source_project_id'] ?? null,
+            'role_ids' => $native['role_ids'] ?? [],
+            'product_id' => $native['product_id'] ?? null,
+            'reference_materials' => MiniDramaReferenceMaterials::describe($user, $native['reference_file_ids'] ?? []),
+            'cover_file_id' => $native['cover_file_id'] ?? null,
+            'example_video_file_id' => $native['example_video_file_id'] ?? null,
+        ]);
     }
 
-    public static function shotDefaults(MiniDramaTemplate $template): array
+    public static function shotDefaults(MiniDramaTemplate $template, bool $includeBindings = false): array
     {
         return array_values(array_map(static fn(array $shot): array => [
             'key' => $shot['key'],
@@ -215,7 +313,10 @@ final class MiniDramaTemplates
             'dialogue' => (string)($shot['dialogue'] ?? ''),
             'duration_ms' => (int)($shot['duration_ms'] ?? 3000),
             'use_product' => ($shot['use_product'] ?? false) === true,
-        ] + MiniDramaShots::modelSettings($shot['model'] ?? null, $shot['model_options']['provider'] ?? null,
+        ] + ($includeBindings ? [
+            'role_ids' => $shot['role_ids'] ?? [],
+            'reference_file_ids' => $shot['reference_file_ids'] ?? [],
+        ] : []) + MiniDramaShots::modelSettings($shot['model'] ?? null, $shot['model_options']['provider'] ?? null,
             $shot['model_options']['size'] ?? null), self::storedShots($template)));
     }
 
@@ -232,7 +333,7 @@ final class MiniDramaTemplates
         return $shots;
     }
 
-    private static function normalizeShots(mixed $input): array
+    private static function normalizeShots(mixed $input, ?array $previous = null): array
     {
         if (!is_array($input) || !array_is_list($input)) {
             throw new InvalidArgumentException('模板分镜列表无效');
@@ -248,11 +349,23 @@ final class MiniDramaTemplates
                 throw new InvalidArgumentException('模板分镜标识无效或重复');
             }
             $keys[$key] = true;
-            unset($shot['reference_file_ids']);
-            $items[] = ['role_ids' => [], 'id' => null] + $shot;
+            if ($previous === null) {
+                unset($shot['reference_file_ids']);
+                $shot['role_ids'] = [];
+            } else {
+                $prior = $previous[$key] ?? [];
+                $shot += [
+                    'role_ids' => $prior['role_ids'] ?? [],
+                    'reference_file_ids' => $prior['reference_file_ids'] ?? [],
+                ];
+            }
+            $items[] = ['id' => null] + $shot + ['role_ids' => []];
         }
-        return array_map(static function (array $shot, string $key): array {
-            unset($shot['id'], $shot['role_ids']);
+        return array_map(static function (array $shot, string $key) use ($previous): array {
+            unset($shot['id']);
+            if ($previous === null) {
+                unset($shot['role_ids']);
+            }
             return ['key' => $key] + $shot;
         }, MiniDramaShots::normalizeList($items), array_keys($keys));
     }

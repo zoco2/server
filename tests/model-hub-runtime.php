@@ -1614,8 +1614,9 @@ PROMPT;
         [$firstSaved, $secondSaved] = $savedShots['items'];
         $legacyItems = array_map(static fn(array $item): array => array_diff_key($item,
             ['model' => true, 'model_options' => true, 'reference_file_ids' => true]), $savedShots['items']);
-        $legacyProject = array_diff_key($savedShots['project'], ['reference_materials' => true]);
-        check($firstSaved['reference_file_ids'] === [] && $savedShots['revision'] === hash('sha256',
+        $legacyProject = array_diff_key($savedShots['project'], ['reference_materials' => true, 'source_template_id' => true]);
+        check($savedShots['project']['source_template_id'] === 42 && $firstSaved['reference_file_ids'] === []
+            && $savedShots['revision'] === hash('sha256',
             json_encode([$legacyProject, $legacyItems], JSON_THROW_ON_ERROR)),
             '没有模型配置或参考素材的分镜继续使用原快照摘要');
         check($loadShots() === $savedShots && array_intersect_key($firstSaved, $firstShot) === $firstShot,
@@ -1878,9 +1879,18 @@ PROMPT;
         $beforeDraftBalance = $imageBalance();
         $draftOptions = $send([], $token, 'GET', path: $mini . 'scriptGenerationOptions')['data'];
         check($draftOptions['model'] === 'qwen3.8-flash' && $draftOptions['reserved_points'] === '10.00'
+            && $draftOptions['supports_template_product_rewrite'] === true
             && $send($draftRequest, $sameTenantOtherToken, path: $draftPath)['code'] === 0
             && count($httpCalls) === $beforeDraftPosts && $imageBalance() === $beforeDraftBalance,
             '估价不预占，其他用户不能使用所选人物与商品');
+        $rewritePath = $mini . 'rewriteTemplateProduct';
+        $rewriteLookup = ['lookup_only' => true, 'request_id' => 'unsubmitted-rewrite', 'template_id' => $inlineTemplate['id'],
+            'project_id' => $inlineScript['id'], 'old_product_id' => null, 'new_product_id' => $product['id'],
+            'script_text' => $inlineScript['script_text'], 'shots' => []];
+        check($send($rewriteLookup, path: $rewritePath)['code'] === 0
+            && $send($rewriteLookup, $token, path: $rewritePath)['data']['status'] === 'not_found'
+            && count($httpCalls) === $beforeDraftPosts && $imageBalance() === $beforeDraftBalance,
+            '模板换品路由需要登录，只查询未提交的改写不派单也不预占');
         $scriptBody = "场景一：茶铺柜前。\n店主用水壶倒水。";
         $scriptCompletion = $completion;
         $scriptCompletion['choices'][0]['message']['content'] = "剧本名称：茶铺故事\n" . $scriptBody;

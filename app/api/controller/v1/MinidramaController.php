@@ -8,6 +8,7 @@ use app\api\controller\BaseApiController;
 use app\common\service\minidrama\MiniDramaGenerationRecords;
 use app\common\service\minidrama\MiniDramaLibrary;
 use app\common\service\minidrama\MiniDramaProductImages;
+use app\common\service\minidrama\MiniDramaProductRewrite;
 use app\common\service\minidrama\MiniDramaRoleImages;
 use app\common\service\minidrama\MiniDramaScriptGeneration;
 use app\common\service\minidrama\MiniDramaScripts;
@@ -65,10 +66,15 @@ final class MinidramaController extends BaseApiController
         return $this->run(true, fn(int $user): array => MiniDramaScriptGeneration::generate($user, $this->request->post(false)));
     }
 
+    public function rewriteTemplateProduct(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaProductRewrite::run($user, $this->request->post(false)));
+    }
+
     public function templates(): Json
     {
         return $this->run(false, static fn(int $user): array =>
-            MiniDramaTemplates::list($user) + ['supports_inline_shots' => true]);
+            MiniDramaTemplates::list($user) + ['supports_inline_shots' => true, 'supports_template_projects' => true]);
     }
 
     public function saveTemplate(): Json
