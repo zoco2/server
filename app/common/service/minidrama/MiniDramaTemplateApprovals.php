@@ -67,18 +67,28 @@ final class MiniDramaTemplateApprovals
                 return self::present($pending);
             }
 
-            $snapshot = self::snapshot($template->getData());
+            $source = $template->getData();
+            $snapshot = self::snapshot($source);
+            $planRevision = MiniDramaPublishedTemplates::planRevision(MiniDramaPublishedTemplates::plan($source, $scope === 'tenant' ? $tenant : 0));
+            $submitted = json_decode($snapshot, flags: JSON_THROW_ON_ERROR);
+            $submitted->material_revision = $planRevision;
             $now = time();
             $row = [
                 'template_id' => $templateId, 'tenant_id' => $tenant, 'user_id' => $user,
                 'target_scope' => $scope, 'target_tenant_id' => $scope === 'tenant' ? $tenant : 0,
                 'status' => 'pending', 'reason' => '', 'review_time' => 0,
-                'source_revision' => hash('sha256', $snapshot), 'source_snapshot_json' => $snapshot,
+                'source_revision' => hash('sha256', $snapshot),
+                'source_snapshot_json' => json_encode($submitted, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
                 'create_time' => $now, 'update_time' => $now,
             ];
             $row['id'] = Db::name(self::TABLE)->insertGetId($row);
             return self::present($row);
         });
+    }
+
+    public static function sourceRevision(array $template): string
+    {
+        return hash('sha256', self::snapshot($template));
     }
 
     /** @return array<int, array> 每个私有模板的最近一次申请 */
