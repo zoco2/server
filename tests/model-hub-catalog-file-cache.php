@@ -1,0 +1,112 @@
+<?php
+
+declare(strict_types=1);
+
+use app\common\service\model_hub\ModelHubBillingClient;
+use app\common\service\model_hub\ModelHubCatalogService;
+use think\App;
+use think\app\MultiApp;
+use think\facade\Cache;
+
+$vendor = $argv[1] ?? dirname(__DIR__) . '/vendor';
+$loader = require $vendor . '/autoload.php';
+$loader->setPsr4('app\\', dirname(__DIR__) . '/app');
+require_once $vendor . '/topthink/framework/src/helper.php';
+
+function check(bool $condition, string $label): void
+{
+    if (!$condition) {
+        throw new RuntimeException($label);
+    }
+}
+
+function startApp(string $root, string $name, string $cachePath = ''): void
+{
+    $app = new App($root);
+    $app->config->set(['default' => 'file', 'stores' => ['file' => [
+        'type' => 'File', 'path' => $cachePath, 'prefix' => 'test', 'cache_subdir' => false,
+    ]]], 'cache');
+    (new ReflectionMethod(MultiApp::class, 'setApp'))->invoke(new MultiApp($app), $name);
+}
+
+$root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'model-hub-shared-catalog-' . bin2hex(random_bytes(8));
+mkdir($root . '/app/platformapi', 0755, true);
+mkdir($root . '/app/api', 0755, true);
+
+try {
+    $key = 'model_hub:platform_catalog:v1';
+    $model = 'doubao-seedance-2-0-260128';
+    $catalog = [
+        'models' => [['id' => $model, 'providers' => [[
+            'id' => 'ark', 'capabilities' => ['video'],
+            'model_metadata' => ['video' => ['features' => ['text' => true, 'reference_image' => true],
+                'limits' => ['min_seconds' => 4, 'max_seconds' => 15, 'max_reference_images' => 9, 'sizes' => ['864x480']]]],
+        ]]]],
+        'skus' => [['id' => 'test-video-sku', 'model' => $model, 'capability' => 'video', 'enabled' => true, 'version' => 2,
+            'variant' => '480p', 'rates' => [['metric' => 'video_seconds', 'price_nano' => '1000000']]]],
+    ];
+    $old = ['synced_at' => 1] + $catalog;
+    unset($old['models'][0]['providers'][0]['model_metadata']['video']['features']['reference_image']);
+    $client = new class('https://model-hub.fixture.invalid', 'test') extends ModelHubBillingClient {
+        public ?array $fixture = null;
+        public int $reads = 0;
+
+        public function catalog(): array
+        {
+            ++$this->reads;
+            return $this->fixture ?? throw new RuntimeException('网关暂不可用');
+        }
+    };
+
+    startApp($root, 'api');
+    Cache::set($key, $old, 0);
+    Cache::set('unrelated', 'api-only', 0);
+
+    startApp($root, 'platformapi');
+    check(Cache::get($key) === null && Cache::get('unrelated') === null, 'ordinary File caches remain app-scoped');
+    check(ModelHubCatalogService::cached()['synced_at'] === null, 'obsolete app-local catalog is ignored');
+    $client->fixture = $catalog;
+    $fresh = ModelHubCatalogService::sync($client);
+    check($client->reads === 1 && ModelHubCatalogService::cached() === $fresh, 'platform sync persists catalog');
+
+    startApp($root, 'api');
+    check(Cache::get($key) === $old && Cache::get('unrelated') === 'api-only', 'sync leaves app-local cache untouched');
+    check(ModelHubCatalogService::cached() === $fresh, 'API sees the platform-synced catalog despite its stale app-local cache');
+    $client->fixture = null;
+    $quote = ModelHubCatalogService::quote('ark', [
+        'capability' => 'video', 'model' => $model, 'size' => '864x480', 'seconds' => 4, 'reference_image_count' => 3,
+    ], $client);
+    check($quote['price_version'] === 2 && $quote['estimated_amount_nano'] === 4_000_000 && $client->reads === 1,
+        'reference-image quote uses updated capability and SKU without reading Model Hub');
+
+    startApp($root, 'platformapi');
+    try {
+        ModelHubCatalogService::sync($client);
+        throw new LogicException('sync should fail with the simulated gateway outage');
+    } catch (RuntimeException $error) {
+        check($error->getMessage() === '网关暂不可用', 'gateway outage reported');
+    }
+    startApp($root, 'api');
+    check(ModelHubCatalogService::cached() === $fresh, 'failed sync preserves the shared catalog');
+
+    $customPath = $root . '/configured-cache';
+    startApp($root, 'platformapi', $customPath);
+    Cache::set($key, $old, 0);
+    check(ModelHubCatalogService::cached() === $old, 'explicitly configured File path is honored');
+    $client->fixture = $catalog;
+    $configured = ModelHubCatalogService::sync($client);
+    startApp($root, 'api', $customPath);
+    check(Cache::get($key) === $configured && ModelHubCatalogService::cached() === $configured,
+        'configured File store continues to share its original key');
+
+    echo "PASS: Model Hub 目录跨应用同步、报价与缓存隔离\n";
+} finally {
+    $entries = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($entries as $entry) {
+        $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+    }
+    rmdir($root);
+}
