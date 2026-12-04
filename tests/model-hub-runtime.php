@@ -847,6 +847,38 @@ PROMPT;
                 "$capability 网关返回未确认派单阶段的 503 时，保留租户和用户的预占");
         }
 
+        $balanceBeforeAuth = $imageBalance();
+        $postsBeforeAuth = count($httpCalls);
+        $chargesBeforeAuth = count($chargeCalls);
+        $tenantLogsBeforeAuth = $db->name('tenant_point_log')->count();
+        $userLogsBeforeAuth = $db->name('user_account_log')->count();
+        $getsBeforeAuth = count($videoGets);
+        $authError = ['error' => ['code' => 'upstream_auth_error']];
+        $replies[] = [502, 'req_video_auth_error', '', $authError, '/v1/videos/vid_auth_error'];
+        $authRejected = $nextVideo('video-auth-error');
+        check($authRejected['status'] === 'refunded' && $authRejected['video_status'] === 'failed'
+            && $authRejected['reason'] === 'upstream_auth_error' && $authRejected['charged_points'] === '0.00'
+            && $authRejected['reserved_points'] === '10.00' && $authRejected['gateway_video_id'] === 'vid_auth_error'
+            && $authRejected['model_hub_request_id'] === 'req_video_auth_error' && $imageBalance() === $balanceBeforeAuth,
+            '提交收到明确的上游鉴权拒绝时保留任务号并全额退款');
+        check($nextVideo('video-auth-error') === $authRejected
+            && $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $authRejected['call_id']])['data'] === $authRejected
+            && count($httpCalls) === $postsBeforeAuth + 1 && count($videoGets) === $getsBeforeAuth
+            && count($chargeCalls) === $chargesBeforeAuth
+            && $db->name('tenant_point_log')->count() === $tenantLogsBeforeAuth + 2
+            && $db->name('user_account_log')->count() === $userLogsBeforeAuth + 2
+            && $imageBalance() === $balanceBeforeAuth, '拒绝后重复提交、查询均不重复派单或退款');
+
+        $replies[] = [502, 'req_video_gateway_error', '', ['error' => ['code' => 'upstream_error']], '/v1/videos/vid_gateway_error'];
+        $uncertainVideo = $nextVideo('video-gateway-error');
+        $videoResponses[] = [502, 'application/json', json_encode($authError, JSON_THROW_ON_ERROR)];
+        check($uncertainVideo['status'] === 'needs_review' && $uncertainVideo['video_status'] === 'submission_unknown'
+            && $uncertainVideo['gateway_video_id'] === 'vid_gateway_error'
+            && $send([], $token, 'GET', path: $statusPath, query: ['call_id' => $uncertainVideo['call_id']])['data'] === $uncertainVideo
+            && count($chargeCalls) === $chargesBeforeAuth && count($videoGets) === $getsBeforeAuth + 1
+            && $imageBalance() === [$balanceBeforeAuth[0] - 10.0, $balanceBeforeAuth[1] - 10.0],
+            '普通 502 提交失败或查询返回鉴权失败时不把任务判定为已拒绝，保留预占');
+
         $db->name('tenant')->where('id', 2)->update(['point_balance' => 100]);
         $db->name('user')->where('id', 2)->update(['user_money' => 100]);
         $initialMediaPosts = count($httpCalls);
