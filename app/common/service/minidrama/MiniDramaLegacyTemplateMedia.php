@@ -7,6 +7,7 @@ namespace app\common\service\minidrama;
 use app\common\enum\FileEnum;
 use app\common\service\FileService;
 use app\common\service\app\aigc_micro_video\MicroVideoMedia;
+use app\common\service\storage\StorageSignedUrlService;
 use InvalidArgumentException;
 use RuntimeException;
 use think\db\Query;
@@ -38,7 +39,7 @@ final class MiniDramaLegacyTemplateMedia
         return ['file_id' => (int)$id];
     }
 
-    public function url(?array $locator, int $type): string
+    public function url(?array $locator, int $type, ?int $signedUrlTtlSeconds = null): string
     {
         if ($locator === null) {
             return '';
@@ -54,10 +55,14 @@ final class MiniDramaLegacyTemplateMedia
         }
         try {
             if ($this->tenant === 0 && (string)$row['storage_engine'] !== 'local') {
-                return MicroVideoMedia::cloudReadUrl((string)$row['uri'], $row, 0);
+                $signed = $signedUrlTtlSeconds === null ? null : StorageSignedUrlService::resolve(
+                    (string)$row['uri'], (string)$row['storage_scope'], (string)$row['storage_engine'],
+                    (string)$row['storage_domain'], 0, $signedUrlTtlSeconds
+                );
+                return $signed ?? MicroVideoMedia::cloudReadUrl((string)$row['uri'], $row, 0);
             }
             return FileService::getFileUrlByStorage((string)$row['uri'], (string)$row['storage_scope'],
-                (string)$row['storage_engine'], (string)$row['storage_domain']);
+                (string)$row['storage_engine'], (string)$row['storage_domain'], $signedUrlTtlSeconds);
         } catch (RuntimeException $error) {
             if (!in_array($error->getMessage(), ['PRIVATE_MEDIA_URL_INVALID', 'PRIVATE_MEDIA_URL_UNAVAILABLE',
                 '素材存储缺少访问域名，请联系管理员'], true)) {

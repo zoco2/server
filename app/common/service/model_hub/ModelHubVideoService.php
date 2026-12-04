@@ -14,10 +14,12 @@ final class ModelHubVideoService
     private const SUBMISSION_STALE_AFTER = 60;
 
     /** 预占和业务任务提交后才调用网关。断连时保留原调用号和预占。 */
-    public static function dispatch(ModelHubCall $call, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId): ModelHubCall
+    public static function dispatch(ModelHubCall $call, string $provider, string $model, string $prompt, string $size, int $seconds,
+        string $webhookId, array $referenceImages = []): ModelHubCall
     {
         try {
-            $receipt = ModelHubVideoClient::configured()->submit((string)$call['call_key'], $provider, $model, $prompt, $size, $seconds, $webhookId);
+            $receipt = ModelHubVideoClient::configured()->submit((string)$call['call_key'], $provider, $model, $prompt, $size,
+                $seconds, $webhookId, $referenceImages);
         } catch (Throwable) {
             $receipt = ['video_status' => 'submission_unknown'];
         }

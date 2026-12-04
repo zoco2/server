@@ -33,6 +33,25 @@ final class MiniDramaReferenceMaterials
         }
     }
 
+    /** @return list<TenantFile> */
+    public static function imageFiles(int $user, array $ids): array
+    {
+        $files = self::files($user, $ids);
+        $images = [];
+        foreach ($ids as $id) {
+            if (!isset($files[$id])) {
+                throw new InvalidArgumentException('分镜参考素材不存在或无权使用');
+            }
+            if ((int)$files[$id]['type'] === FileEnum::IMAGE_TYPE) {
+                if (trim((string)$files[$id]['uri']) === '') {
+                    throw new InvalidArgumentException('分镜参考图片不可用，请重新选择素材');
+                }
+                $images[] = $files[$id];
+            }
+        }
+        return $images;
+    }
+
     /** @return list<array{id:int,name:string,kind:string,url:string}> */
     public static function describe(int $user, array $ids): array
     {

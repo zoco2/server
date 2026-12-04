@@ -233,6 +233,7 @@ namespace {
     $quoteNano = 100_000_000;
     $quoteStatus = 200;
     $quoteVersion = 7;
+    $acknowledgeVideoImages = true;
     $jsonResponse = static function (int $status, array $body): Response {
         $response = new Response();
         $response->status_code = $status;
@@ -241,14 +242,15 @@ namespace {
         return $response;
     };
     $GLOBALS['modelHubQuote'] = static function (array $headers, string $body, array $options)
-        use (&$quoteCalls, &$quoteNano, &$quoteStatus, &$quoteVersion, $jsonResponse): Response {
+        use (&$quoteCalls, &$quoteNano, &$quoteStatus, &$quoteVersion, &$acknowledgeVideoImages, $jsonResponse): Response {
         $headers = array_change_key_case($headers);
         $spec = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         $quoteCalls[] = [$headers, $spec, $options];
         return $jsonResponse($quoteStatus, [
             'estimated_amount_nano' => (string)$quoteNano, 'sku_id' => 'sku_' . $spec['capability'],
             'price_version' => $quoteVersion, 'provider' => $headers['x-model-hub-provider'] ?? '',
-        ]);
+        ] + ($acknowledgeVideoImages && isset($spec['reference_images'])
+            ? ['reference_image_count' => count($spec['reference_images'])] : []));
     };
     $bill = static function (string $id, string $requestId, string $status, ?int $nano = null): array {
         $data = ['id' => $id, 'request_id' => $requestId, 'status' => $status];
@@ -1041,7 +1043,7 @@ PROMPT;
         // 新短剧人物与商品走独立资料库。HTTP、租户归属、计费和回调沿用真实运行时。
         $install = file_get_contents(dirname(__DIR__) . '/public/install/db/like.sql');
         preg_match_all('/^CREATE TABLE IF NOT EXISTS `la_minidrama_[a-z_]+` \([\s\S]*?^\) ENGINE=InnoDB[^;]*;/m', $install, $schema);
-        check(count($schema[0]) === 8, '短剧 V1 的安装快照包含模板分类表');
+        check(count($schema[0]) === 9, '短剧 V1 的安装快照包含模板分类和共享申请表');
         foreach ($schema[0] as $statement) {
             // 在无需 MySQL 服务的本地测试中使用相同列、唯一约束和检查约束。
             $sqlite = preg_replace([
@@ -1475,6 +1477,49 @@ PROMPT;
                 $foreignPersonalCategoryId], true),
             '普通用户提交共享层级和所有者字段时仍只创建本人模板及分类');
 
+        $approvalPath = $mini . 'submitTemplateApproval';
+        $approvalInput = ['template_id' => $personalTemplateId, 'target_scope' => 'tenant', 'target_tenant_id' => 1];
+        check($send($approvalInput, path: $approvalPath)['code'] === 0
+            && $send($approvalInput, $sameTenantOtherToken, path: $approvalPath)['code'] === 0
+            && $send($approvalInput, $token, tenantId: 1, path: $approvalPath)['code'] === 0
+            && $send(array_replace($approvalInput, ['target_scope' => 'public']), $token, path: $approvalPath)['code'] === 0
+            && $db->name('minidrama_template_approval')->count() === 0, '共享申请仅允许登录用户对本租户自己的模板提交有效范围');
+        foreach ([$platformTemplateId, $tenantTemplateId, $foreignPersonalTemplateId, $deletedTemplateId] as $badTemplate) {
+            check($send(array_replace($approvalInput, ['template_id' => $badTemplate]), $token, path: $approvalPath)['code'] === 0,
+                '不能为共享、外部或已删除模板重复申请共享');
+        }
+        $approval = $send($approvalInput, $token, path: $approvalPath)['data']['approval'];
+        $pending = $db->name('minidrama_template_approval')->where('id', $approval['id'])->find();
+        $snapshot = json_decode($pending['source_snapshot_json'], true, flags: JSON_THROW_ON_ERROR);
+        $ownerTemplates = $send([], $token, 'GET', path: $mini . 'templates')['data'];
+        $ownerApproval = array_column($ownerTemplates['items'], 'approval', 'id')[$personalTemplateId];
+        check($ownerTemplates['supports_template_approval'] === true && $ownerApproval === $approval
+            && $approval['target_scope'] === 'tenant' && $approval['status'] === 'pending' && $approval['review_time'] === 0
+            && $pending['tenant_id'] === 2 && $pending['user_id'] === 2 && $pending['target_tenant_id'] === 2
+            && $snapshot['script_template'] === '个人模板正文。'
+            && preg_match('/\A[a-f0-9]{64}\z/', $pending['source_revision']) === 1
+            && $db->name('minidrama_template')->where('id', $personalTemplateId)->find() === $storedPersonal,
+            '申请只写独立审核记录，目标租户取登录上下文，保留原模板和提交版本');
+        $editedWhilePending = $send(['id' => $personalTemplateId, 'name' => '个人模板修改稿', 'script_template' => '修改后的正文。'],
+            $token, path: $mini . 'saveTemplate')['data'];
+        check($editedWhilePending['name'] === '个人模板修改稿' && $editedWhilePending['approval'] === $approval
+            && $send($approvalInput, $token, path: $approvalPath)['data']['approval'] === $approval
+            && $send(array_replace($approvalInput, ['target_scope' => 'platform']), $token, path: $approvalPath)['code'] === 0
+            && $db->name('minidrama_template_approval')->where('id', $approval['id'])->find() === $pending
+            && $db->name('minidrama_template_approval')->count() === 1,
+            '待审时允许编辑，重复提交复用旧快照，不能另提交其他范围');
+        $db->name('minidrama_template_approval')->where('id', $approval['id'])->update([
+            'status' => 'rejected', 'reason' => '请补充资质', 'review_time' => time(),
+        ]);
+        $rejected = array_column($send([], $token, 'GET', path: $mini . 'templates')['data']['items'], 'approval', 'id')[$personalTemplateId];
+        $platformApproval = $send(array_replace($approvalInput, ['target_scope' => 'platform']), $token,
+            path: $approvalPath)['data']['approval'];
+        $reapplied = $db->name('minidrama_template_approval')->where('id', $platformApproval['id'])->find();
+        check($rejected['status'] === 'rejected' && $rejected['reason'] === '请补充资质'
+            && $platformApproval['id'] > $approval['id'] && $reapplied['target_tenant_id'] === 0
+            && json_decode($reapplied['source_snapshot_json'], true)['script_template'] === '修改后的正文。'
+            && $reapplied['source_revision'] !== $pending['source_revision'], '拒绝后可按最新版本重新申请平台范围');
+
         $scopedList = $send([], $token, 'GET', path: $mini . 'templates')['data'];
         $scopedItems = array_column($scopedList['items'], null, 'id');
         $scopedCategories = array_column($scopedList['categories'], null, 'id');
@@ -1607,7 +1652,7 @@ PROMPT;
             '其他用户无法读取该剧本的分镜');
         $firstShot = ['name' => '店主提壶', 'prompt_template' => '画面缓慢推进', 'dialogue' => '来喝茶。',
             'duration_ms' => 2500, 'role_ids' => [$role['id']], 'use_product' => true];
-        $secondShot = array_replace($firstShot, ['name' => '茶杯特写', 'dialogue' => '', 'role_ids' => []]);
+        $secondShot = array_replace($firstShot, ['name' => '茶杯特写', 'dialogue' => '', 'role_ids' => [], 'use_product' => false]);
         $saveReply = $saveShots($beforeShots, [$firstShot, $secondShot]);
         check($saveReply['code'] === 1, '保存分镜失败：' . $saveReply['msg']);
         $savedShots = $saveReply['data'];
@@ -1708,6 +1753,10 @@ PROMPT;
             && $readReferences()['project']['reference_materials'] === [], '可明确清空已保存的全部参考素材');
 
         // 用已保存分镜走真实 Server HTTP 路由，网关报价、生成和账单由本地 fixture 返回。
+        $forVideo = $loadShots();
+        $forVideo['items'][1]['prompt_template'] .= '，@角色「' . $role['id'] . '·店主」拿起@商品「' . $product['id'] . '·水壶」，参考 @图片「101·场景」。';
+        check($send($scriptEdit + ['reference_file_ids' => [101], 'shots' => $forVideo['items'], 'revision' => $forVideo['revision']],
+            $token, path: $mini . 'saveScript')['code'] === 1, '保存项目关联和旧版没有结构化绑定的分镜 @ 引用');
         $shotGatewayState = 'in_progress';
         $shotMedia = "\x00\x00\x00\x18ftypmp42";
         $shotGatewayReads = 0;
@@ -1733,6 +1782,7 @@ PROMPT;
         $initialShotBalance = $imageBalance();
         $shotPosts = count($httpCalls);
         $shotCallCount = $db->name('model_hub_call')->count();
+        $videoCatalogIndex = count($imageCatalog['models']);
         $imageCatalog['models'] = array_merge($imageCatalog['models'], $catalog);
         $imageCatalog['skus'] = array_merge($imageCatalog['skus'], $videoSKUs);
         ModelHubCatalogService::sync();
@@ -1741,12 +1791,48 @@ PROMPT;
             '可在已保存的分镜上加载网关目录和空任务');
         $quoteNano = 30_000_000;
         $beforeShotQuotes = count($quoteCalls);
+        $beforeShotCatalogGets = $imageCatalogGets;
+        $oldCatalog = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        $imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video']['features']['reference_image'] = true;
+        $imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video']['limits']['max_reference_images'] = 2;
+        check($oldCatalog['code'] === 0 && str_contains($oldCatalog['msg'], '同步 Model Hub 目录')
+            && $send($shotOptions, $token, path: $mini . 'quoteShotVideo') === $oldCatalog
+            && count($quoteCalls) === $beforeShotQuotes && $imageCatalogGets === $beforeShotCatalogGets,
+            '目录没有已同步的参考图能力时拒绝，本地预估不会请求在线报价或自动覆盖已有目录');
+        ModelHubCatalogService::sync();
+        $tooManyImages = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        check($tooManyImages['code'] === 0 && str_contains($tooManyImages['msg'], '最多支持 2 张参考图')
+            && count($quoteCalls) === $beforeShotQuotes, '参考图数量上限取当前供应商已同步的模型配置');
+        $imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video']['limits']['max_reference_images'] = 3;
+        ModelHubCatalogService::sync();
+        $beforeShotCatalogGets = $imageCatalogGets;
+        $db->name('model_hub_call')->where('id', $roleCall)->update(['update_time' => time() - 600]);
+        $beforeShotImageReads = count($imageTaskGets);
+        $db->name('tenant_file')->where('id', 102)->update(['delete_time' => time()]);
+        $missingCover = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
+        $db->name('tenant_file')->where('id', 102)->update(['delete_time' => null]);
+        check($missingCover['code'] === 0 && str_contains($missingCover['msg'], '商品缺少参考图片')
+            && count($quoteCalls) === $beforeShotQuotes, '本地预估拒绝已删除的商品封面');
         $shotQuote = $send($shotOptions, $token, path: $mini . 'quoteShotVideo');
         check($shotQuote['code'] === 1, '分镜报价失败：' . $shotQuote['msg']);
         $quoteKey = $shotQuote['data']['quote_key'];
         $shotSubmit = $shotOptions + ['request_id' => 'shot-video-1', 'quote_key' => $quoteKey];
-        check($shotQuote['data']['reserved_points'] === '3.00' && count($quoteCalls) === $beforeShotQuotes
-            && $imageBalance() === $initialShotBalance, '分镜报价读取缓存，不访问网关或扣款');
+        check($shotQuote['data']['reserved_points'] === '3.00' && $shotQuote['data']['reference_image_count'] === 3
+            && count($quoteCalls) === $beforeShotQuotes && count($imageTaskGets) === $beforeShotImageReads
+            && $imageCatalogGets === $beforeShotCatalogGets && $imageBalance() === $initialShotBalance,
+            '缓存已同步后本地报参考图价格和数量，不请求网关、也不提前刷新图片签名');
+        $otherProvider = $send(array_replace($shotOptions, ['provider' => 'bailian', 'size' => '720x1280']),
+            $token, path: $mini . 'quoteShotVideo');
+        check($otherProvider['code'] === 0 && str_contains($otherProvider['msg'], '同步 Model Hub 目录')
+            && count($quoteCalls) === $beforeShotQuotes && $imageCatalogGets === $beforeShotCatalogGets,
+            '同名模型的参考图能力不跨供应商复用');
+        $acknowledgeVideoImages = false;
+        $oldGateway = $send($shotSubmit, $token, path: $mini . 'generateShotVideo');
+        check($oldGateway['code'] === 0 && str_contains($oldGateway['msg'], 'Model Hub 未确认参考图片')
+            && count($httpCalls) === $shotPosts && count($quoteCalls) === $beforeShotQuotes + 1
+            && $db->name('model_hub_call')->count() === $shotCallCount && $imageBalance() === $initialShotBalance,
+            '提交前仍须由网关确认实际参考图，旧网关不确认时不预占和派单');
+        $acknowledgeVideoImages = true;
         $quoteNano = 40_000_000;
         check($send($shotSubmit, $token, path: $mini . 'generateShotVideo')['code'] === 0
             && count($httpCalls) === $shotPosts && $db->name('model_hub_call')->count() === $shotCallCount,
@@ -1758,6 +1844,7 @@ PROMPT;
             '视频报价金额相同但 SKU 版本变化时也要重新确认');
         $quoteVersion = 7;
         $replies[] = [202, 'req_shot_video', '', ['id' => 'vid_shot', 'status' => 'queued']];
+        $beforeLiveShotQuote = count($quoteCalls);
         $shotReply = $send($shotSubmit, $token, path: $mini . 'generateShotVideo');
         check($shotReply['code'] === 1, '分镜生成提交失败：' . $shotReply['msg']);
         $shotJob = $shotReply['data']['job'];
@@ -1766,6 +1853,9 @@ PROMPT;
             && $shotEndpoint === 'https://hub.test/v1/videos' && $shotHeaders['x-model-hub-provider'] === 'ark'
             && str_contains($shotPayload['prompt'], $firstShot['prompt_template'])
             && str_contains($shotPayload['prompt'], $firstShot['dialogue'])
+            && str_contains($shotPayload['prompt'], '图片1拿起图片2') && str_contains($shotPayload['prompt'], '参考 图片3')
+            && count($quoteCalls) === $beforeLiveShotQuote + 1 && count($shotPayload['reference_images']) === 3
+            && $shotPayload['reference_images'] === end($quoteCalls)[1]['reference_images']
             && $shotPayload['seconds'] === 4 && $imageBalance() === [round($initialShotBalance[0] - 3, 2), round($initialShotBalance[1] - 3, 2)],
             '提交真实网关协议前入库预占，提示词来自已保存分镜');
         $shotJobQuery = $shotQuery + ['job_id' => $shotJob['job_id']];
@@ -1831,12 +1921,16 @@ PROMPT;
             '生成记录按租户和项目所有者隔离');
 
         $nextShot = array_replace($shotOptions, ['shot_id' => $secondSaved['id']]);
+        $beforeTextOnlyQuote = count($quoteCalls);
         $nextQuote = $send($nextShot, $token, path: $mini . 'quoteShotVideo')['data'];
+        check($nextQuote['reference_image_count'] === 0 && $nextQuote['reserved_points'] === $shotQuote['data']['reserved_points']
+            && count($quoteCalls) === $beforeTextOnlyQuote, '同一模型和规格在无图与三张参考图时使用相同的本地报价');
         $beforeFailedShot = $imageBalance();
         $replies[] = [202, 'req_shot_failed', '', ['id' => 'vid_shot_failed', 'status' => 'queued']];
         $pendingShot = $send($nextShot + ['request_id' => 'shot-video-2', 'quote_key' => $nextQuote['quote_key']],
             $token, path: $mini . 'generateShotVideo')['data']['job'];
         $pendingShotKey = end($httpCalls)[1]['idempotency-key'];
+        check(!isset(end($httpCalls)[2]['reference_images']), '纯文生视频沿用原有网关请求格式');
         check($saveShots($loadShots(), [])['data']['items'] === [] && $loadShots()['items'] === [],
             '允许删除全部分镜并重新读到空列表');
         $charges['vid_shot_failed'] = $bill('vid_shot_failed', 'req_shot_failed', 'released', 0);

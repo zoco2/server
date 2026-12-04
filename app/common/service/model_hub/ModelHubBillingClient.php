@@ -93,7 +93,7 @@ class ModelHubBillingClient
             throw new RuntimeException('Model Hub 未返回有效报价');
         }
         $body['estimated_amount_nano'] = $amount;
-        return array_intersect_key($body, array_flip(['estimated_amount_nano', 'sku_id', 'price_version', 'provider']));
+        return array_intersect_key($body, array_flip(['estimated_amount_nano', 'sku_id', 'price_version', 'provider', 'reference_image_count']));
     }
 
     /** 只接受本网关账号对应调用的终态账单；暂缺、非终态或数据不一致均保留预占。 */

@@ -30,11 +30,18 @@ final class MiniDramaShotVideos
     public static function quote(int $user, array $input): array
     {
         $options = self::options($input);
-        $prompt = self::prompt(self::shot($user, $options['project_id'], $options['shot_id']));
-        $quote = self::findQuote($options, localEstimate: true);
+        [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id']);
+        $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
+        $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
+        $manifest = MiniDramaVideoReferences::manifest($sources);
+        $referenceImageCount = count($sources);
+        $quote = ModelHubCatalogService::quote($options['provider'], self::quoteSpec($options) + [
+            'reference_image_count' => $referenceImageCount,
+        ]);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
-            'quote_key' => self::quoteKey($user, $options, $prompt, $quote),
+            'quote_key' => self::quoteKey($user, $options, $prompt, $quote, $manifest),
+            'reference_image_count' => $referenceImageCount,
         ];
     }
 
@@ -50,7 +57,7 @@ final class MiniDramaShotVideos
             throw new InvalidArgumentException('请先获取报价');
         }
 
-        $shot = self::shot($user, $options['project_id'], $options['shot_id']);
+        [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id']);
         $key = 'minidrama-shot-video:' . $requestId;
         $callKey = hash('sha256', (int)request()->tenantId . ':' . $user . ':' . $key);
         $prior = self::jobs($user)->where('request_key', $callKey)->findOrEmpty();
@@ -59,31 +66,37 @@ final class MiniDramaShotVideos
             return self::refresh($prior);
         }
 
-        $prompt = self::prompt($shot);
+        $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
+        $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
+        $manifest = MiniDramaVideoReferences::manifest($sources);
+        $referenceImages = MiniDramaVideoReferences::urls($sources);
         [$webhookId] = ModelHubMediaWebhook::config();
-        $quote = self::findQuote($options);
-        if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote), $quoteKey)) {
-            throw new InvalidArgumentException('镜头或报价已更新，请重新获取报价');
+        $quote = self::liveQuote($options, $referenceImages);
+        if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote, $manifest), $quoteKey)) {
+            throw new InvalidArgumentException('镜头、参考图片或报价已更新，请重新获取报价');
         }
 
         // 报价在事务外获取。持有剧本和镜头锁时再核对文本，并一起提交任务和预占。
-        [$job, $call, $fresh] = Db::transaction(static function () use ($user, $options, $key, $callKey, $prompt, $quote, $quoteKey): array {
-            $shot = self::shot($user, $options['project_id'], $options['shot_id'], true);
+        [$job, $call, $fresh] = Db::transaction(static function () use ($user, $options, $key, $callKey, $prompt, $quote, $quoteKey, $manifest): array {
+            [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id'], true);
             $prior = self::jobs($user)->where('request_key', $callKey)->findOrEmpty();
             if (!$prior->isEmpty()) {
                 self::checkReplay($prior, $options, $quoteKey);
                 return [$prior, self::call($prior), false];
             }
-            if (self::prompt($shot) !== $prompt) {
-                throw new InvalidArgumentException('镜头已更新，请重新获取报价');
+            $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
+            if (MiniDramaVideoReferences::prompt(self::prompt($shot), $sources) !== $prompt
+                || MiniDramaVideoReferences::manifest($sources) !== $manifest) {
+                throw new InvalidArgumentException('镜头或参考图片已更新，请重新获取报价');
             }
             if (self::jobs($user)->where('shot_id', $options['shot_id'])->whereIn('status', self::ACTIVE_STATES)->find()) {
                 throw new InvalidArgumentException('此镜头已有生成中或待核对的任务');
             }
 
+            $referenceParams = $manifest === [] ? [] : ['reference_assets' => $manifest];
             [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, $key, [
                 'capability' => 'video', 'model' => $options['model'], 'estimated_units' => 1,
-                'parameters' => $options + ['prompt' => $prompt],
+                'parameters' => $options + ['prompt' => $prompt] + $referenceParams,
             ], ['minidrama_shot_video' => true, 'video_status' => 'queued'], static fn() => $quote);
             if (!$fresh) {
                 // 并发重放只能对应原任务。任务和调用单由同一事务创建。
@@ -96,7 +109,7 @@ final class MiniDramaShotVideos
                 'project_id' => $options['project_id'], 'shot_id' => $options['shot_id'],
                 'provider' => $options['provider'], 'model' => $options['model'], 'size' => $options['size'],
                 'request_key' => $callKey, 'model_hub_call_id' => (int)$call['id'],
-                'input_json' => ['prompt' => $prompt, 'seconds' => $options['seconds'], 'quote_key' => $quoteKey],
+                'input_json' => ['prompt' => $prompt, 'seconds' => $options['seconds'], 'quote_key' => $quoteKey] + $referenceParams,
             ]);
             return [$job, $call, true];
         });
@@ -105,7 +118,7 @@ final class MiniDramaShotVideos
             return self::refresh($job);
         }
         $call = ModelHubVideoService::dispatch($call, $options['provider'], $options['model'], $prompt,
-            $options['size'], $options['seconds'], $webhookId);
+            $options['size'], $options['seconds'], $webhookId, $referenceImages);
         return self::finish($job, $call);
     }
 
@@ -293,15 +306,15 @@ final class MiniDramaShotVideos
         ];
     }
 
-    private static function shot(int $user, int $projectId, int $shotId, bool $lock = false): MiniDramaShot
+    private static function shot(int $user, int $projectId, int $shotId, bool $lock = false): array
     {
-        MiniDramaScripts::project($user, $projectId, $lock);
+        $project = MiniDramaScripts::project($user, $projectId, $lock);
         $query = MiniDramaShot::where(['id' => $shotId, 'project_id' => $projectId, 'user_id' => $user])->whereNull('delete_time');
         $shot = ($lock ? $query->lock(true) : $query)->findOrEmpty();
         if ($shot->isEmpty()) {
             throw new InvalidArgumentException('镜头不存在');
         }
-        return $shot;
+        return [$project, $shot];
     }
 
     private static function prompt(MiniDramaShot $shot): string
@@ -318,21 +331,35 @@ final class MiniDramaShotVideos
         return $prompt;
     }
 
-    private static function findQuote(array $options, bool $localEstimate = false): array
+    private static function quoteSpec(array $options): array
     {
-        $client = ModelHubVideoClient::configured();
-        $spec = [
+        return [
             'capability' => 'video', 'model' => $options['model'], 'size' => $options['size'], 'seconds' => $options['seconds'],
         ];
-        return $localEstimate ? ModelHubCatalogService::quote($options['provider'], $spec, $client)
-            : $client->quote($options['provider'], $spec);
     }
 
-    private static function quoteKey(int $user, array $options, string $prompt, array $quote): string
+    private static function liveQuote(array $options, array $referenceImages): array
     {
-        return hash('sha256', json_encode([
+        $spec = self::quoteSpec($options);
+        if ($referenceImages !== []) {
+            $spec['reference_images'] = $referenceImages;
+        }
+        $quote = ModelHubVideoClient::configured()->quote($options['provider'], $spec);
+        if ($referenceImages !== [] && ($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
+            throw new RuntimeException('Model Hub 未确认参考图片，请更新网关后重试');
+        }
+        return $quote;
+    }
+
+    private static function quoteKey(int $user, array $options, string $prompt, array $quote, array $manifest): string
+    {
+        $parts = [
             (int)request()->tenantId, $user, $options, $prompt, $quote['estimated_amount_nano'], $quote['sku_id'], $quote['price_version'],
-        ], JSON_THROW_ON_ERROR));
+        ];
+        if ($manifest !== []) {
+            $parts[] = $manifest;
+        }
+        return hash('sha256', json_encode($parts, JSON_THROW_ON_ERROR));
     }
 
     private static function checkReplay(MiniDramaJob $job, array $options, string $quoteKey): void

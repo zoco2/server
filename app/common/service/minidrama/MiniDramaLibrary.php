@@ -83,6 +83,69 @@ final class MiniDramaLibrary
         }
     }
 
+    /** 视频读取人物当前图和商品封面，权限与剧本关联一致。 */
+    public static function videoCovers(int $user, array $roleIds, ?int $productId): array
+    {
+        $roles = [];
+        if ($roleIds !== []) {
+            foreach (self::records('role', $user, true)->whereIn('id', $roleIds)->select() as $role) {
+                $roles[(int)$role['id']] = $role;
+            }
+        }
+        $sources = [];
+        foreach ($roleIds as $roleId) {
+            if (!isset($roles[$roleId])) {
+                throw new InvalidArgumentException('分镜关联的人物不存在或无权使用');
+            }
+            $role = $roles[$roleId];
+            $cover = self::currentRoleAsset($role);
+            if ($cover->isEmpty() || !self::hasVideoCoverSource($cover)) {
+                throw new InvalidArgumentException('分镜关联的人物缺少参考图片');
+            }
+            $sources['role:' . $roleId] = ['name' => (string)$role['name'], 'asset' => $cover];
+        }
+        if ($productId !== null) {
+            $product = self::records('product', $user, true)->where('id', $productId)->findOrEmpty();
+            if ($product->isEmpty()) {
+                throw new InvalidArgumentException('分镜关联的商品不存在或无权使用');
+            }
+            $assets = self::itemAssets('product', $product);
+            if ((int)$product['user_id'] === 0) {
+                $assets->where('file_id', '>', 0);
+            }
+            $cover = (clone $assets)->where('id', (int)$product['cover_asset_id'])->findOrEmpty();
+            if ($cover->isEmpty()) {
+                $cover = $assets->order('id')->findOrEmpty();
+            }
+            if ($cover->isEmpty() || !self::hasVideoCoverSource($cover)) {
+                throw new InvalidArgumentException('分镜关联的商品缺少参考图片');
+            }
+            $sources['product:' . $productId] = ['name' => (string)$product['name'], 'asset' => $cover];
+        }
+        return $sources;
+    }
+
+    /** 预估只检查有权读取的素材记录，实际提交时再签发 URL。 */
+    private static function hasVideoCoverSource(MiniDramaAsset $asset): bool
+    {
+        $fileId = (int)$asset['file_id'];
+        $owner = (int)$asset['user_id'];
+        $tenant = (int)$asset['tenant_id'];
+        if ($fileId <= 0) {
+            return $owner > 0 && MiniDramaRoleImages::hasArchivedImageSource($asset);
+        }
+        if ($owner === 0 && $tenant === 0) {
+            try {
+                MiniDramaLegacyTemplateMedia::platformImageSource(['platform_file_id' => $fileId]);
+                return true;
+            } catch (InvalidArgumentException) {
+                return false;
+            }
+        }
+        $file = $owner > 0 ? self::file($owner, $fileId, false) : self::sharedTenantImage($tenant, $fileId);
+        return !$file->isEmpty() && (string)$file['uri'] !== '';
+    }
+
     /** 所选资料提供文字背景，只有明确引用的角色和商品才附带形象图。 */
     public static function scriptReferenceDetails(int $user, array $roleIds, ?int $productId, array $mentions = []): array
     {
@@ -234,7 +297,7 @@ final class MiniDramaLibrary
         $owner = (int)$asset['user_id'];
         if ($owner === 0) {
             return ['id' => (int)$asset['id'], 'file_id' => $fileId,
-                'url' => $fileId > 0 ? self::sharedImageUrl((int)$asset['tenant_id'], $fileId) : ''];
+                'url' => $fileId > 0 ? self::sharedImageUrl((int)$asset['tenant_id'], $fileId, $signedUrlTtlSeconds) : ''];
         }
         if ($fileId > 0) {
             // 文件归属取上传回执，预览地址由存储配置生成。
@@ -245,7 +308,9 @@ final class MiniDramaLibrary
             );
             return ['id' => (int)$asset['id'], 'file_id' => $fileId, 'url' => $url];
         }
-        return ['id' => (int)$asset['id'], 'url' => $currentUrl ?? MiniDramaRoleImages::imageUrl($asset)];
+        return ['id' => (int)$asset['id'], 'url' => $currentUrl ?? MiniDramaRoleImages::imageUrl(
+            $asset, $signedUrlTtlSeconds === null ? null : min(300, $signedUrlTtlSeconds)
+        )];
     }
 
     /** 回调只替换任务提交时看到的图片，后续上传的图片优先。 */
@@ -372,19 +437,24 @@ final class MiniDramaLibrary
         return $result;
     }
 
-    private static function sharedImageUrl(int $tenantId, int $fileId): string
+    private static function sharedImageUrl(int $tenantId, int $fileId, ?int $signedUrlTtlSeconds): string
     {
         if ($tenantId === 0) {
-            return (new MiniDramaLegacyTemplateMedia(0, 0))->url(['platform_file_id' => $fileId], FileEnum::IMAGE_TYPE);
+            return (new MiniDramaLegacyTemplateMedia(0, 0))->url(['platform_file_id' => $fileId], FileEnum::IMAGE_TYPE, $signedUrlTtlSeconds);
         }
         if ($tenantId !== (int)(request()->tenantId ?? 0)) {
             return '';
         }
-        $file = TenantFile::where(['id' => $fileId, 'tenant_id' => $tenantId, 'source' => FileEnum::SOURCE_ADMIN,
-            'type' => FileEnum::IMAGE_TYPE])->findOrEmpty();
+        $file = self::sharedTenantImage($tenantId, $fileId);
         return $file->isEmpty() ? '' : FileService::getFileUrlByStorage(
-            $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? ''
+            $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? '', $signedUrlTtlSeconds
         );
+    }
+
+    private static function sharedTenantImage(int $tenantId, int $fileId): TenantFile
+    {
+        return TenantFile::where(['id' => $fileId, 'tenant_id' => $tenantId, 'source' => FileEnum::SOURCE_ADMIN,
+            'type' => FileEnum::IMAGE_TYPE])->findOrEmpty();
     }
 
     private static function file(int $user, int $id, bool $required = true): TenantFile
