@@ -136,6 +136,8 @@ namespace {
     $note = StoreDesignLogic::storefrontReviewMessages(40, 'notes_xiaohongshu');
     check(str_contains($note[0]['content'], '小红书笔记') && !str_contains($note[1]['content'], '店铺文案'),
         '另一平台使用独立指令，并忽略其他卡片的资料');
+    check(str_contains($note[0]['content'], '2至4个贴合内容的 Emoji')
+        && !str_contains($review[0]['content'], 'Emoji'), '小红书笔记单独要求按门店内容搭配表情');
     MerchantBrand::$owner = 8;
     check(!str_contains(StoreDesignLogic::storefrontReviewMessages(40, 'review_dianping')[1]['content'], '验收品牌'),
         '不同所有者的品牌不能用于门店文案');
