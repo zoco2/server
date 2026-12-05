@@ -7,6 +7,7 @@ use app\api\logic\merchant\StoreDesignLogic;
 use app\api\validate\merchant\StoreDesignValidate;
 use app\common\model\merchant\MerchantStore;
 use app\common\service\douyin\DouyinH5ShareService;
+use app\common\service\kuaishou\KuaishouStorefrontPublishService;
 use app\common\service\publish_task\PublishTaskMaterialService;
 use app\common\service\share\ShareServiceException;
 use app\common\service\xiaohongshu\XiaohongshuH5ShareService;
@@ -16,7 +17,53 @@ use app\common\service\xiaohongshu\XiaohongshuH5ShareService;
  */
 class StoreDesignController extends BaseApiController
 {
-    public array $notNeedLogin = ['storefront', 'videoShare'];
+    public array $notNeedLogin = ['storefront', 'videoShare', 'kuaishouPrepare', 'kuaishouAuthorize', 'kuaishouAccount', 'kuaishouPublish'];
+
+    public function kuaishouPrepare()
+    {
+        return $this->kuaishouResponse([KuaishouStorefrontPublishService::class, 'prepare']);
+    }
+
+    public function kuaishouAuthorize()
+    {
+        return $this->kuaishouResponse([KuaishouStorefrontPublishService::class, 'authorize']);
+    }
+
+    public function kuaishouAccount()
+    {
+        return $this->kuaishouResponse([KuaishouStorefrontPublishService::class, 'account']);
+    }
+
+    public function kuaishouPublish()
+    {
+        return $this->kuaishouResponse([KuaishouStorefrontPublishService::class, 'publish']);
+    }
+
+    private function kuaishouResponse(callable $action)
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+        $input = $this->request->get('store_id');
+        $storeId = is_int($input) || is_string($input)
+            ? filter_var($input, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false;
+        if ($storeId === false) {
+            return $this->fail('门店不存在');
+        }
+        try {
+            $context = StoreDesignLogic::storefrontVideoContext($storeId, 'kuaishou');
+            $response = $this->data($action($context, $this->request->post(false)));
+        } catch (\InvalidArgumentException | ShareServiceException $e) {
+            $response = $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            \think\facade\Log::error(sprintf(
+                '[storefront] kuaishou tenant=%d store=%d exception=%s at %s:%d',
+                (int)($this->request->tenantId ?? 0), $storeId, get_class($e), basename($e->getFile()), $e->getLine()
+            ));
+            $response = $this->fail('暂时无法处理快手发布，请稍后检查快手作品状态');
+        }
+        return $response->header(['Cache-Control' => 'private, no-store']);
+    }
 
     public function videoShare()
     {

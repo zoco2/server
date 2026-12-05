@@ -85,7 +85,7 @@ namespace {
     }
     $shop = 'https://example.test/shops/123?a=1&b=2';
     $input = [
-        'storefront' => ['tagline' => '一站式养蜂设备服务'],
+        'storefront' => ['tagline' => '一站式养蜂设备服务', 'video_group_ids' => ['video_kuaishou' => 18]],
         'features' => ['video_kuaishou' => true, 'review_dianping' => true, 'service_wifi' => false],
         'link' => [
             'title' => '旧版通用链接',
@@ -105,6 +105,9 @@ namespace {
     check($saved['link']['title'] === '旧版通用链接', '原有通用链接字段应保留');
     check($saved['link']['service_wifi']['password'] === ' guest ', 'Wi-Fi 密码需保留空格');
     MerchantStoreDesign::$record = ['config' => json_encode($saved), 'files' => '[]', 'tenant_id' => 1, 'user_id' => 7, 'store_id' => 40, 'revision' => 1];
+    check(StoreDesignLogic::storefrontVideoContext(40, 'kuaishou') === [
+        'tenant_id' => 1, 'store_id' => 40, 'user_id' => 7, 'group_id' => 18,
+    ], '公开门店快手会话使用后台已保存的成片组');
     $links = (array)StoreDesignLogic::storefront(40)['feature_links'];
     check($links['service_drive']['phone'] === '010-55550123', '代驾电话应能往返');
     check($links['follow_channels']['qrImageUrl'] === '/sample.png', '微信入口应能读取二维码');

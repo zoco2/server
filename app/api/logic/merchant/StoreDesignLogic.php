@@ -267,6 +267,25 @@ class StoreDesignLogic extends BaseLogic
         ];
     }
 
+    /** @return array{tenant_id:int,store_id:int,user_id:int,group_id:int} */
+    public static function storefrontVideoContext(int $id, string $platform): array
+    {
+        $feature = self::VIDEO_FEATURES[$platform] ?? '';
+        if ($feature === '') {
+            throw new Invalid('不支持的投稿平台');
+        }
+        [$store, $config] = self::publishedStorefront($id, 'id');
+        if (empty($config['features'][$feature])) {
+            throw new Invalid('门店暂未开放此投稿入口');
+        }
+        return [
+            'tenant_id' => (int)request()->tenantId,
+            'store_id' => $id,
+            'user_id' => (int)$store['user_id'],
+            'group_id' => (int)($config['storefront']['video_group_ids'][$feature] ?? 0),
+        ];
+    }
+
     private static function publishedStorefront(int $id, string $fields): array
     {
         if ((int)(request()->tenantId ?? 0) <= 0) {
