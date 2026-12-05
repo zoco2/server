@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\common\service\minidrama;
 
 use app\common\model\minidrama\MiniDramaTemplate;
+use app\common\model\minidrama\MiniDramaTemplateCategory;
 use InvalidArgumentException;
 use think\db\exception\PDOException;
 use think\db\Query;
@@ -92,7 +93,7 @@ final class MiniDramaTemplateReview
 
     public static function catalogCategories(int $tenant): array
     {
-        $categories = self::sharedCategoryRows($tenant)->field('id,name')->order('name')->order('id')->select()->all();
+        $categories = MiniDramaTemplateCategory::ordered(self::sharedCategoryRows($tenant)->field('id,name'))->select()->all();
         $lists = array_map(static fn(array $category): array => [
             'id' => (int)$category['id'], 'name' => $category['name'],
         ], $categories);
@@ -136,6 +137,12 @@ final class MiniDramaTemplateReview
 
     public static function catalogCategorySave(int $tenant, array $input): array
     {
+        if (array_key_exists('category_ids', $input)) {
+            if ($tenant !== 0) {
+                throw new InvalidArgumentException('仅平台可调整平台模板分类顺序');
+            }
+            return self::sortPlatformCategories($input['category_ids']);
+        }
         $id = array_key_exists('id', $input) ? (MiniDramaLibrary::id($input['id'])
             ?? throw new InvalidArgumentException('请选择有效的共享分类')) : null;
         $name = self::text($input['name'] ?? '', 60, '分类名称');
@@ -172,6 +179,36 @@ final class MiniDramaTemplateReview
             }
             throw new InvalidArgumentException('当前共享范围已有同名分类', previous: $error);
         }
+    }
+
+    private static function sortPlatformCategories(mixed $categoryIds): array
+    {
+        if (!is_array($categoryIds) || !array_is_list($categoryIds) || $categoryIds === []) {
+            throw new InvalidArgumentException('请提交完整的平台模板分类顺序');
+        }
+        $positions = [];
+        $categoryCount = count($categoryIds);
+        foreach ($categoryIds as $index => $value) {
+            $id = MiniDramaLibrary::id($value);
+            if ($id === null || isset($positions[$id])) {
+                throw new InvalidArgumentException('平台模板分类顺序包含无效或重复的分类');
+            }
+            $positions[$id] = $categoryCount - $index;
+        }
+
+        return Db::transaction(static function () use ($positions): array {
+            $categories = self::sharedCategoryRows(0)->field('id,sort')->order('id')->lock(true)->select()->all();
+            if (count($categories) !== count($positions) || array_diff(array_column($categories, 'id'), array_keys($positions)) !== []) {
+                throw new InvalidArgumentException('平台模板分类已变更，请刷新后重新排序');
+            }
+            foreach ($categories as $category) {
+                $id = (int)$category['id'];
+                if ((int)$category['sort'] !== $positions[$id]) {
+                    self::sharedCategoryRows(0)->where('id', $id)->update(['sort' => $positions[$id]]);
+                }
+            }
+            return self::catalogCategories(0);
+        });
     }
 
     public static function review(int $tenant, int $admin, array $input): array

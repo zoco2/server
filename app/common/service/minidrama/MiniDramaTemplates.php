@@ -32,7 +32,7 @@ final class MiniDramaTemplates
         $categories = [];
         $categoriesById = [];
         $categoryQuery = MiniDramaTemplateCategory::withoutGlobalScope(['tenantId']);
-        foreach (self::readable($categoryQuery, $user)->order('name')->select() as $category) {
+        foreach (MiniDramaTemplateCategory::ordered(self::readable($categoryQuery, $user))->select() as $category) {
             $id = (int)$category['id'];
             $categoriesById[$id] = $category;
             $categories[] = [

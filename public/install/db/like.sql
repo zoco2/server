@@ -15095,6 +15095,7 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_template_category` (
   `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',
   `user_id` int unsigned NOT NULL COMMENT '分类所有者用户 ID',
   `name` varchar(60) NOT NULL COMMENT '分类名称',
+  `sort` int NOT NULL DEFAULT 0 COMMENT '排序',
   `create_time` int unsigned NOT NULL COMMENT '创建时间，Unix 秒',
   `update_time` int unsigned NOT NULL COMMENT '更新时间，Unix 秒',
   PRIMARY KEY (`id`),
