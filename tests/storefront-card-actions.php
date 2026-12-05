@@ -142,6 +142,11 @@ namespace {
         && !str_contains($withExperience[0]['content'], '我等了十分钟'),
         '顾客经历作为数据传入，第一人称只使用顾客确认的事实');
     $note = StoreDesignLogic::storefrontReviewMessages(40, 'notes_xiaohongshu');
+    $moments = StoreDesignLogic::storefrontReviewMessages(40, 'notes_moments');
+    $momentsContext = json_decode($moments[1]['content'], true, flags: JSON_THROW_ON_ERROR);
+    check(str_contains($moments[0]['content'], '微信朋友圈种草文案')
+        && ($momentsContext['门店资料']['当前卡片的门店资料'] ?? '') === '演示分享文案',
+        '朋友圈由专用提示词生成，后台文案作为参考');
     check(str_contains($note[0]['content'], '小红书笔记') && !str_contains($note[1]['content'], '店铺文案'),
         '另一平台使用独立指令，并忽略其他卡片的资料');
     check(str_contains($note[0]['content'], '2至4个贴合内容的 Emoji')
