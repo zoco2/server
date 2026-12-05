@@ -7,6 +7,7 @@ namespace app\common\service\kuaishou;
 use app\common\model\tenant\Tenant;
 use app\common\service\publish_task\KuaishouTaskPublishService;
 use app\common\service\publish_task\PublishTaskMaterialService;
+use app\common\service\publish_task\PublishTaskShareContent;
 use app\common\service\share\PlatformShareConfigService;
 use app\common\service\share\ShareServiceException;
 use app\common\service\tenant\TenantUrlService;
@@ -23,23 +24,29 @@ final class KuaishouStorefrontPublishService
 
     public static function prepare(array $context): array
     {
-        $video = PublishTaskMaterialService::pickStorefrontVideo(
-            $context['tenant_id'], $context['user_id'], $context['group_id']
+        $groups = $context['groups'];
+        $materials = PublishTaskMaterialService::pickStorefrontMaterials(
+            $context['tenant_id'], $context['user_id'], 'kuaishou', $groups
         );
-        if ($video === null) {
-            throw new ShareServiceException('该入口的成片组暂无可投稿的视频');
+        if ($materials === []) {
+            throw new ShareServiceException(isset($groups['video']) ? '该入口的成片组暂无可投稿的视频' : '该入口的成片组暂无可投稿的图片');
         }
+        if (!isset($materials['video'])) {
+            return ['materials' => $materials];
+        }
+        $video = $materials['video'];
+        $caption = PublishTaskShareContent::kuaishouCaption($materials, '门店视频');
         $now = time();
         $session = bin2hex(random_bytes(24));
         Db::name(self::TABLE)->where('tenant_id', $context['tenant_id'])->where('expires_at', '<', $now)->limit(50)->delete();
-        Db::name(self::TABLE)->insert($context + [
+        Db::name(self::TABLE)->insert(self::scope($context) + [
             'session_hash' => hash('sha256', $session),
             'video_ref' => $video['ref'],
-            'caption' => mb_substr(trim($video['title']) ?: '门店视频', 0, 500),
+            'caption' => $caption,
             'expires_at' => $now + self::SESSION_TTL,
         ]);
 
-        return ['video' => $video, 'publish_session' => $session];
+        return ['video' => $video, 'publish_session' => $session, 'materials' => $materials, 'caption' => $caption];
     }
 
     public static function authorize(array $context, array $input): array
@@ -193,7 +200,7 @@ final class KuaishouStorefrontPublishService
     private static function video(array $context, string $ref): array
     {
         $video = Db::transaction(static fn() => PublishTaskMaterialService::resolveStorefrontVideo(
-            $context['tenant_id'], $context['user_id'], $context['group_id'], $ref
+            $context['tenant_id'], $context['user_id'], $context['groups']['video'], $ref
         ));
         if ($video === null) {
             throw new ShareServiceException('该视频已移出成片组或不可用，请重新选择');
@@ -203,7 +210,7 @@ final class KuaishouStorefrontPublishService
 
     private static function session(array $context, array $input): array
     {
-        $row = Db::name(self::TABLE)->master()->where($context + [
+        $row = Db::name(self::TABLE)->master()->where(self::scope($context) + [
             'session_hash' => self::secretHash($input['publish_session'] ?? null),
         ])->where('expires_at', '>', time())->find();
         if (!$row) {
@@ -214,7 +221,18 @@ final class KuaishouStorefrontPublishService
 
     private static function query(array $context, array $row)
     {
-        return Db::name(self::TABLE)->where($context + ['id' => $row['id']])->where('expires_at', '>', time());
+        return Db::name(self::TABLE)->where(self::scope($context) + ['id' => $row['id']])->where('expires_at', '>', time());
+    }
+
+    private static function scope(array $context): array
+    {
+        if (!isset($context['groups']['video'])) {
+            throw new ShareServiceException('该门店入口当前配置为图片投稿，请重新打开投稿');
+        }
+        return [
+            'tenant_id' => $context['tenant_id'], 'store_id' => $context['store_id'],
+            'user_id' => $context['user_id'], 'group_id' => $context['groups']['video'],
+        ];
     }
 
     private static function secretHash(mixed $value): string

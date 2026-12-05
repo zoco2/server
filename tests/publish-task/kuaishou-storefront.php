@@ -118,19 +118,31 @@ namespace app\common\service\publish_task {
     final class PublishTaskMaterialService
     {
         public const VIDEO = ['ref' => 'upload:result:4', 'title' => '门店视频', 'url' => 'https://cdn.example/video.mp4'];
+        public const IMAGE = ['ref' => 'upload:result:5', 'title' => '门店照片', 'url' => 'https://cdn.example/store.jpg'];
+        public const COPY = ['ref' => 'merchant_copy:1', 'title' => '文案库标题', 'text' => '  门店投稿文案  '];
+        public const TOPIC = ['ref' => 'merchant_topic:1', 'title' => '#门店标签', 'text' => '门店标签'];
         public static bool $available = true;
 
-        public static function pickStorefrontVideo(int $tenant, int $owner, int $group): array
+        public static function pickStorefrontMaterials(int $tenant, int $owner, string $platform, array $groups): array
         {
-            if ([$tenant, $owner, $group] !== [1, 2, 7]) {
-                throw new \LogicException('Picker received an unbound video group');
+            if ([$tenant, $owner, $platform] !== [1, 2, 'kuaishou']) {
+                throw new \LogicException('Picker received an unbound storefront');
             }
-            return self::VIDEO;
+            if ($groups === ['finished_image' => 0]) {
+                return ['finished_image' => self::IMAGE];
+            }
+            if ($groups !== ['video' => 7, 'copy' => 8, 'topic' => 9]) {
+                throw new \LogicException('Picker received the wrong storefront groups');
+            }
+            return ['video' => self::VIDEO, 'copy' => self::COPY, 'topic' => self::TOPIC];
         }
 
         public static function resolveStorefrontVideo(int $tenant, int $owner, int $group, string $ref): ?array
         {
-            return self::$available && $ref === self::VIDEO['ref'] ? self::pickStorefrontVideo($tenant, $owner, $group) : null;
+            if ([$tenant, $owner, $group] !== [1, 2, 7]) {
+                throw new \LogicException('Video lookup received an unbound storefront group');
+            }
+            return self::$available && $ref === self::VIDEO['ref'] ? self::VIDEO : null;
         }
     }
 }
@@ -195,6 +207,7 @@ namespace {
     foreach ([
         'share/ShareServiceException.php',
         'kuaishou/KuaishouPublishUncertain.php',
+        'publish_task/PublishTaskShareContent.php',
         'publish_task/KuaishouTaskPublishService.php',
         'kuaishou/KuaishouStorefrontPublishService.php',
     ] as $file) {
@@ -235,6 +248,9 @@ namespace {
     {
         $prepared = Storefront::prepare($context);
         same(Materials::VIDEO, $prepared['video'], 'prepared video comes from the configured group');
+        same(['video' => Materials::VIDEO, 'copy' => Materials::COPY, 'topic' => Materials::TOPIC],
+            $prepared['materials'], 'configured copy and topic are shown with the prepared video');
+        same('门店投稿文案 #门店标签', $prepared['caption'], 'video caption combines the server-selected copy and topic');
         $session = ['publish_session' => $prepared['publish_session']];
         $authorization = Storefront::authorize($context, $session);
         parse_str(parse_url($authorization['authorize_url'], PHP_URL_QUERY), $query);
@@ -242,8 +258,16 @@ namespace {
         return $session + ['state' => $query['state'], 'code' => 'fixture-code'];
     }
 
-    $context = ['tenant_id' => 1, 'store_id' => 42, 'user_id' => 2, 'group_id' => 7];
+    $context = ['tenant_id' => 1, 'store_id' => 42, 'user_id' => 2, 'groups' => ['video' => 7, 'copy' => 8, 'topic' => 9]];
     $callback = start($context);
+    same(7, Db::$rows[0]['group_id'], 'the OAuth session is bound to the current video group');
+    same(false, array_key_exists('groups', Db::$rows[0]), 'group configuration is not written as a session column');
+    $photoContext = ['groups' => ['finished_image' => 0]] + $context;
+    same(['materials' => ['finished_image' => Materials::IMAGE]], Storefront::prepare($photoContext),
+        'an image can be prepared without obtaining a video publishing session');
+    same(1, count(Db::$rows), 'preparing an image does not create a server-side session');
+    fails(static fn() => Storefront::authorize($photoContext, $callback), '当前配置为图片投稿');
+    fails(static fn() => Storefront::account($photoContext, $callback), '当前配置为图片投稿');
     $boundStore = ['store_id' => 99] + $context;
     fails(static fn() => Storefront::authorize($boundStore, $callback), '发布会话已失效');
     same(
@@ -256,19 +280,22 @@ namespace {
 
     $account = Storefront::account($context, $callback);
     same('验收快手账号', $account['account_name'], 'authorized account is shown before publishing');
+    same('门店投稿文案 #门店标签', $account['caption'], 'authorization restores the prepared caption');
     fails(static fn() => Storefront::account($context, $callback), '快手授权已失效');
     same(1, Client::$accountCalls, 'authorization code redeemed only once');
 
     $publish = ['publish_session' => $callback['publish_session'], 'publish_ticket' => $account['publish_ticket']];
     fails(static fn() => Storefront::publish($context, $publish), '请先确认');
     $publish['confirm'] = true;
+    fails(static fn() => Storefront::publish($photoContext, $publish), '当前配置为图片投稿');
     Materials::$available = false;
     fails(static fn() => Storefront::publish($context, $publish), '视频已移出成片组');
     same([], Client::$publishCalls, 'unavailable video never publishes');
     Materials::$available = true;
     same(['photo_id' => 'fixture-photo'], Storefront::publish($context, $publish), 'confirmed publish result');
     same(['photo_id' => 'fixture-photo'], Storefront::publish($context, $publish), 'accepted retry is idempotent');
-    same([['fixture-token', Materials::VIDEO['url'], Materials::VIDEO['title']]], Client::$publishCalls, 'provider sees the authorized account and server-selected video once');
+    same([['fixture-token', Materials::VIDEO['url'], '门店投稿文案 #门店标签']], Client::$publishCalls,
+        'provider receives the authorized account, server-selected video and matching caption once');
     same('', Db::$rows[0]['credential'], 'accepted publication erases the credential');
 
     $callback = start($context);

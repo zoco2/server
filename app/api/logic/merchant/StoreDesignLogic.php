@@ -6,6 +6,7 @@ use app\common\logic\BaseLogic;
 use app\common\model\merchant\MerchantBrand;
 use app\common\model\merchant\MerchantStore;
 use app\common\model\merchant\MerchantStoreDesign;
+use app\common\service\publish_task\PublishTaskMaterialService;
 use InvalidArgumentException as Invalid;
 use Throwable;
 
@@ -266,8 +267,8 @@ class StoreDesignLogic extends BaseLogic
         ];
     }
 
-    /** @return array{tenant_id:int,store_id:int,user_id:int,group_id:int} */
-    public static function storefrontVideoContext(int $id, string $platform): array
+    /** @return array{tenant_id:int,store_id:int,user_id:int,groups:array<string,int>} */
+    public static function storefrontPublishContext(int $id, string $platform): array
     {
         $feature = self::VIDEO_FEATURES[$platform] ?? '';
         if ($feature === '') {
@@ -277,11 +278,15 @@ class StoreDesignLogic extends BaseLogic
         if (empty($config['features'][$feature])) {
             throw new Invalid('门店暂未开放此投稿入口');
         }
+        if ((int)$store['user_id'] <= 0) {
+            throw new Invalid('门店页面暂不可用');
+        }
         return [
             'tenant_id' => (int)request()->tenantId,
             'store_id' => $id,
             'user_id' => (int)$store['user_id'],
-            'group_id' => (int)($config['storefront']['video_group_ids'][$feature] ?? 0),
+            'groups' => $config['storefront']['publish_group_ids'][$feature]
+                ?? ['video' => $config['storefront']['video_group_ids'][$feature] ?? 0],
         ];
     }
 
@@ -307,6 +312,34 @@ class StoreDesignLogic extends BaseLogic
         return [$store, $config, $files];
     }
 
+    /** @return array<string,array<string,int>> */
+    private static function normalizePublishGroups(mixed $input, bool $strict): array
+    {
+        if (!is_array($input)) {
+            if ($strict) {
+                throw new Invalid('投稿成片组配置格式不正确');
+            }
+            return [];
+        }
+
+        $result = [];
+        foreach ($input as $feature => $groups) {
+            try {
+                if (!in_array($feature, self::VIDEO_FEATURES, true) || !is_array($groups)
+                    || array_diff(array_keys($groups), ['video', 'finished_image', 'copy', 'topic'])
+                    || array_key_exists('video', $groups) === array_key_exists('finished_image', $groups)) {
+                    throw new Invalid('每个投稿入口请选择一个视频或图片成片组');
+                }
+                $result[$feature] = array_map(static fn(mixed $id): int => self::num($id, 0, PHP_INT_MAX), $groups);
+            } catch (Invalid $e) {
+                if ($strict) {
+                    throw $e;
+                }
+            }
+        }
+        return $result;
+    }
+
     /**
      * 保存装修草稿。后写覆盖先写，不校验版本。
      *
@@ -320,10 +353,12 @@ class StoreDesignLogic extends BaseLogic
             $config = self::normalize($params['config'] ?? null, $files, true);
             $id = self::num($params['store_id'] ?? 0, 1, PHP_INT_MAX);
             $store = self::store($id);
-            foreach ($config['storefront']['video_group_ids'] ?? [] as $groupId) {
-                \app\common\service\publish_task\PublishTaskMaterialService::normalizeGroups(
-                    (int)$store['tenant_id'], (int)$store['user_id'], ['video' => $groupId]
-                );
+            $groupsByFeature = $config['storefront']['publish_group_ids'] ?? [];
+            foreach ($config['storefront']['video_group_ids'] ?? [] as $feature => $groupId) {
+                $groupsByFeature[$feature] ??= ['video' => $groupId];
+            }
+            foreach ($groupsByFeature as $groups) {
+                PublishTaskMaterialService::normalizeGroups((int)$store['tenant_id'], (int)$store['user_id'], $groups);
             }
             $old = MerchantScope::query(MerchantStoreDesign::class)->where('store_id', $id)->findOrEmpty();
             $now = time();
@@ -484,6 +519,12 @@ class StoreDesignLogic extends BaseLogic
             }
             foreach (array_intersect_key($front['video_group_ids'], array_flip(self::VIDEO_FEATURES)) as $code => $groupId) {
                 $out['storefront']['video_group_ids'][$code] = self::num($groupId, 0, PHP_INT_MAX);
+            }
+        }
+        if (array_key_exists('publish_group_ids', $front)) {
+            $groups = self::normalizePublishGroups($front['publish_group_ids'], $strict);
+            if ($groups !== []) {
+                $out['storefront']['publish_group_ids'] = $groups;
             }
         }
         if ($out['storefront']['primary_feature'] !== '' && !$out['features'][$out['storefront']['primary_feature']]) {

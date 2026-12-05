@@ -242,20 +242,9 @@ final class PublishTaskService
         $tenantId = (int)request()->tenantId;
         $userId = (int)$task->user_id;
         $materials = PublishTaskMaterialService::readExisting($tenantId, $userId, $runId, $staffId, 'douyin');
-        if (isset($materials['video']['url'])) {
-            $content = ['video_path' => $materials['video']['url']];
-        } elseif (isset($materials['finished_image']['url'])) {
-            $content = ['image_path' => $materials['finished_image']['url']];
-        } else {
+        $content = PublishTaskShareContent::douyin($materials ?? []);
+        if ($content === null) {
             throw new InvalidArgumentException('请先点击发布领取抖音素材');
-        }
-        $caption = trim($materials['copy']['text'] ?? '');
-        if ($caption !== '') {
-            $content['title'] = $caption;
-        }
-        $topic = trim($materials['topic']['text'] ?? '', "# \t\n\r\0\x0B");
-        if ($topic !== '') {
-            $content['hashtag_list'] = [$topic];
         }
         $share = (new DouyinH5ShareService())->createShare($content);
         return ['schema' => $share['schema']];
@@ -275,11 +264,8 @@ final class PublishTaskService
         $materials = PublishTaskMaterialService::readExisting(
             $tenantId, (int)$task->user_id, $runId, $staffId, 'xiaohongshu'
         );
-        if (!empty($materials['video']['url'])) {
-            $content = ['type' => 'video', 'video' => $materials['video']['url']];
-        } elseif (!empty($materials['finished_image']['url'])) {
-            $content = ['type' => 'normal', 'images' => [$materials['finished_image']['url']]];
-        } else {
+        $content = PublishTaskShareContent::xiaohongshu($materials ?? []);
+        if ($content === null) {
             throw new InvalidArgumentException('请先领取小红书图片或视频素材');
         }
         return (new \app\common\service\xiaohongshu\XiaohongshuH5ShareService())
@@ -305,18 +291,9 @@ final class PublishTaskService
             throw new InvalidArgumentException('快手网页发布需要已领取的视频素材');
         }
 
-        $caption = trim((string)($materials['copy']['text'] ?? ''));
-        if ($caption === '') {
-            $caption = trim((string)($materials['video']['title'] ?? '')) ?: '任务视频';
-        }
-        $topic = trim((string)($materials['topic']['text'] ?? ''), "# \t\n\r\0\x0B");
-        if ($topic !== '') {
-            $caption .= ' #' . $topic;
-        }
-
         return [
             'tenant_id' => $tenantId, 'user_id' => $userId, 'run_id' => $runId, 'staff_id' => $staffId,
-            'materials' => $materials, 'caption' => mb_substr($caption, 0, 500),
+            'materials' => $materials, 'caption' => PublishTaskShareContent::kuaishouCaption($materials, '任务视频'),
         ];
     }
 

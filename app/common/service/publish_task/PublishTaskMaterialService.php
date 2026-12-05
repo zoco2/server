@@ -176,21 +176,9 @@ final class PublishTaskMaterialService
             }
 
             $groups = self::lockGroups($owner, $groupIds);
-            $media = new PublishTaskMediaPool($owner['tenant_id'], $owner['user_id']);
-            $requiredGroup = $groups[$mediaType];
-            $requiredMaterial = self::pick($owner, $mediaType, $requiredGroup, $media);
-            if ($requiredMaterial === null) {
-                throw new PublishTaskMaterialShortage([['type' => $mediaType, 'name' => $requiredGroup['name']]]);
-            }
-
-            $materials = [$mediaType => $requiredMaterial];
-            foreach (['copy', 'topic'] as $type) {
-                if (isset($groups[$type])) {
-                    $item = self::pick($owner, $type, $groups[$type], $media);
-                    if ($item !== null) {
-                        $materials[$type] = $item;
-                    }
-                }
+            $materials = self::pickConfiguredMaterials($owner, $mediaType, $groups);
+            if ($materials === []) {
+                throw new PublishTaskMaterialShortage([['type' => $mediaType, 'name' => $groups[$mediaType]['name']]]);
             }
 
             $snapshot = $materials;
@@ -264,30 +252,55 @@ final class PublishTaskMaterialService
         return $groups;
     }
 
-    public static function pickStorefrontVideo(int $tenantId, int $userId, int $groupId): ?array
+    /** @return array<string,array{ref:string,title:string,url?:string,text?:string}> */
+    public static function pickStorefrontMaterials(int $tenantId, int $userId, string $platform, array $groupIds): array
     {
         $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
-        return Db::transaction(static function () use ($owner, $tenantId, $userId, $groupId): ?array {
-            $group = self::lockGroups($owner, ['video' => $groupId])['video'];
-            return self::pick($owner, 'video', $group, new PublishTaskMediaPool($tenantId, $userId));
-        });
+        $mediaType = self::configuredMediaType($platform, $groupIds);
+        return Db::transaction(static fn(): array => self::pickConfiguredMaterials(
+            $owner, $mediaType, self::lockGroups($owner, $groupIds)
+        ));
+    }
+
+    private static function pickConfiguredMaterials(array $owner, string $mediaType, array $groups): array
+    {
+        $media = new PublishTaskMediaPool($owner['tenant_id'], $owner['user_id']);
+        $primary = self::pick($owner, $mediaType, $groups[$mediaType], $media);
+        if ($primary === null) {
+            return [];
+        }
+        $materials = [$mediaType => $primary];
+        foreach (['copy', 'topic'] as $type) {
+            if (isset($groups[$type])) {
+                $item = self::pick($owner, $type, $groups[$type], $media);
+                if ($item !== null) {
+                    $materials[$type] = $item;
+                }
+            }
+        }
+        return $materials;
     }
 
     public static function resolveStorefrontVideo(int $tenantId, int $userId, int $groupId, string $ref): ?array
     {
+        return self::resolveStorefrontMedia($tenantId, $userId, 'video', $groupId, $ref);
+    }
+
+    public static function resolveStorefrontMedia(int $tenantId, int $userId, string $type, int $groupId, string $ref): ?array
+    {
         $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
-        $group = self::lockGroups($owner, ['video' => $groupId])['video'];
-        if (!$group['active'] || ($group['max_uses'] > 0 && self::atLimit($owner, 'video', $ref, $group['max_uses']))) {
+        $group = self::lockGroups($owner, [$type => $groupId])[$type];
+        if (!$group['active'] || ($group['max_uses'] > 0 && self::atLimit($owner, $type, $ref, $group['max_uses']))) {
             return null;
         }
-        $membership = Db::name('work_item')->where($owner + ['type' => 'video', 'source_ref' => $ref])
+        $membership = Db::name('work_item')->where($owner + ['type' => $type, 'source_ref' => $ref])
             ->field('group_id,delete_time')->lock(true)->find();
         if ($membership
             ? (int)$membership['group_id'] !== $groupId || $membership['delete_time'] !== null
             : $groupId !== 0) {
             return null;
         }
-        return (new PublishTaskMediaPool($tenantId, $userId))->resolve('video', $ref);
+        return (new PublishTaskMediaPool($tenantId, $userId))->resolve($type, $ref);
     }
 
     private static function pick(array $owner, string $type, array $group, PublishTaskMediaPool $media): ?array

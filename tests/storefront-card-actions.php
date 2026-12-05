@@ -69,12 +69,26 @@ namespace app\common\model\merchant {
     }
 }
 
+namespace app\common\service\publish_task {
+    final class PublishTaskMaterialService
+    {
+        public static array $groupChecks = [];
+
+        public static function normalizeGroups(int $tenantId, int $userId, array $groups): array
+        {
+            self::$groupChecks[] = [$tenantId, $userId, $groups];
+            return $groups;
+        }
+    }
+}
+
 namespace {
     use app\api\logic\merchant\StoreDesignLogic;
     use app\common\model\merchant\MerchantBrand;
     use app\common\model\merchant\MerchantStore;
     use app\common\model\merchant\MerchantStoreDesign;
     use app\common\service\merchant\StorefrontCopyVariation;
+    use app\common\service\publish_task\PublishTaskMaterialService;
     require dirname(__DIR__) . '/app/api/logic/merchant/StoreDesignLogic.php';
     require dirname(__DIR__) . '/app/api/logic/merchant/MerchantScope.php';
     require dirname(__DIR__) . '/app/common/service/merchant/StorefrontCopyVariation.php';
@@ -107,9 +121,27 @@ namespace {
     check($saved['link']['title'] === '旧版通用链接', '原有通用链接字段应保留');
     check($saved['link']['service_wifi']['password'] === ' guest ', 'Wi-Fi 密码需保留空格');
     MerchantStoreDesign::$record = ['config' => json_encode($saved), 'files' => '[]', 'tenant_id' => 1, 'user_id' => 7, 'store_id' => 40, 'revision' => 1];
-    check(StoreDesignLogic::storefrontVideoContext(40, 'kuaishou') === [
-        'tenant_id' => 1, 'store_id' => 40, 'user_id' => 7, 'group_id' => 18,
-    ], '公开门店快手会话使用后台已保存的成片组');
+    $scope = ['tenant_id' => 1, 'store_id' => 40, 'user_id' => 7];
+    check(StoreDesignLogic::storefrontPublishContext(40, 'kuaishou') === $scope + ['groups' => ['video' => 18]],
+        '未设置新投稿素材组的门店沿用旧视频组');
+    $legacyRecord = MerchantStoreDesign::$record;
+    $groups = ['finished_image' => 0, 'copy' => 0, 'topic' => 0];
+    $config = $input;
+    $config['storefront']['publish_group_ids'] = ['video_kuaishou' => $groups];
+    $result = StoreDesignLogic::save(['store_id' => 40, 'config' => $config]);
+    check($result['revision'] === 2 && PublishTaskMaterialService::$groupChecks === [[1, 7, $groups]],
+        '保存按门店所属租户和商家校验新配置');
+    $front = StoreDesignLogic::detail(['store_id' => 40])['config']['storefront'];
+    check($front['publish_group_ids']['video_kuaishou'] === $groups && $front['video_group_ids']['video_kuaishou'] === 18,
+        '装修详情保留显式配置的默认组和旧视频组');
+    check(StoreDesignLogic::storefrontPublishContext(40, 'kuaishou') === $scope + ['groups' => $groups],
+        '公开投稿选择新配置中的图片、文案和话题组');
+    $config['storefront']['publish_group_ids']['video_kuaishou']['video'] = 18;
+    try {
+        $normalize->invoke(null, $config);
+        throw new RuntimeException('同一投稿入口同时保存了视频组和图片组');
+    } catch (InvalidArgumentException $expected) {}
+    MerchantStoreDesign::$record = $legacyRecord;
     $links = (array)StoreDesignLogic::storefront(40)['feature_links'];
     check($links['service_drive']['phone'] === '010-55550123', '代驾电话应能往返');
     check($links['follow_channels']['qrImageUrl'] === '/sample.png', '微信入口应能读取二维码');
