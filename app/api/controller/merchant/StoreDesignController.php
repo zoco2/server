@@ -5,13 +5,61 @@ namespace app\api\controller\merchant;
 use app\api\controller\BaseApiController;
 use app\api\logic\merchant\StoreDesignLogic;
 use app\api\validate\merchant\StoreDesignValidate;
+use app\common\model\merchant\MerchantStore;
+use app\common\service\douyin\DouyinH5ShareService;
+use app\common\service\publish_task\PublishTaskMaterialService;
+use app\common\service\share\ShareServiceException;
+use app\common\service\xiaohongshu\XiaohongshuH5ShareService;
 
 /**
  * 门店装修草稿。
  */
 class StoreDesignController extends BaseApiController
 {
-    public array $notNeedLogin = ['storefront'];
+    public array $notNeedLogin = ['storefront', 'videoShare'];
+
+    public function videoShare()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+        $platform = $this->request->post('platform');
+        $features = ['douyin' => 'video_douyin', 'xiaohongshu' => 'video_xiaohongshu'];
+        if (!is_string($platform) || !isset($features[$platform])) {
+            return $this->fail('不支持的投稿平台');
+        }
+
+        $storeId = (int)$this->request->get('store_id', 0);
+        $tenantId = (int)$this->request->tenantId;
+        $storefront = StoreDesignLogic::storefront($storeId);
+        if (!in_array($features[$platform], array_column($storefront['visible_features'] ?? [], 'code'), true)) {
+            return $this->fail('门店暂未开放此投稿入口');
+        }
+        $ownerId = (int)MerchantStore::where('tenant_id', $tenantId)->where('id', $storeId)
+            ->where('status', 1)->value('user_id');
+        if ($ownerId <= 0) {
+            return $this->fail('门店页面暂不可用');
+        }
+
+        try {
+            $video = PublishTaskMaterialService::pickDefaultVideo($tenantId, $ownerId);
+            if (empty($video['url'])) {
+                return $this->fail('默认成片组暂无可投稿的视频');
+            }
+            if ($platform === 'douyin') {
+                $result = DouyinH5ShareService::forTenant($tenantId)->createShare(['video_path' => $video['url']]);
+                $result = ['schema' => $result['schema']];
+            } else {
+                $result = XiaohongshuH5ShareService::forTenant($tenantId)->createShare(['type' => 'video', 'video' => $video['url']]);
+            }
+            return $this->data($result)->header(['Cache-Control' => 'private, no-store']);
+        } catch (ShareServiceException $e) {
+            return $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            \think\facade\Log::error('门店视频投稿准备失败', ['store_id' => $storeId, 'platform' => $platform, 'exception' => get_class($e)]);
+            return $this->fail('暂时无法准备投稿，请重试');
+        }
+    }
 
     /** @return \think\response\Json */
     public function storefront()
@@ -21,7 +69,7 @@ class StoreDesignController extends BaseApiController
         if ($result === []) {
             return $this->fail(StoreDesignLogic::getError());
         }
-        return $this->data($result);
+        return $this->data($result + ['tenant_id' => (int)$this->request->tenantId]);
     }
 
     /**
