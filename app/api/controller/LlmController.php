@@ -11,6 +11,8 @@ use think\response\Json;
 
 class LlmController extends BaseApiController
 {
+    private const MODEL = 'qwen3.8-flash';
+
     public array $notNeedLogin = ['generate'];
 
     public function generate(): Json
@@ -37,14 +39,13 @@ class LlmController extends BaseApiController
             return json(['error' => 'ModelHub 直连渠道未配置'], 503);
         }
 
-        $model = trim((string) env('model_hub.model', '')) ?: 'qwen3.8-flash';
         $messages = [['role' => 'user', 'content' => trim($prompt)]];
         if ($this->request->header('accept') === 'application/x-ndjson') {
-            $this->streamText($client, $model, $messages);
+            $this->streamText($client, $messages);
         }
 
         try {
-            $result = $client->completeMessages($model, $messages, 1024, false, ['timeout_seconds' => 60]);
+            $result = $client->completeMessages(self::MODEL, $messages, 1024, false, ['timeout_seconds' => 60]);
             if ($result['status'] !== 'success') {
                 return json(['error' => 'ModelHub 文本生成失败'], 502);
             }
@@ -60,7 +61,7 @@ class LlmController extends BaseApiController
         return json(['text' => $text]);
     }
 
-    private function streamText(ModelHubChatClient $client, string $model, array $messages): void
+    private function streamText(ModelHubChatClient $client, array $messages): void
     {
         @ini_set('zlib.output_compression', '0');
         while (ob_get_level() > 0 && @ob_end_flush()) {}
@@ -73,7 +74,7 @@ class LlmController extends BaseApiController
         };
         $send(['started' => true]);
         try {
-            $text = $client->streamMessages($model, $messages, 1024, static fn (string $delta) => $send(['delta' => $delta]));
+            $text = $client->streamMessages(self::MODEL, $messages, 1024, static fn (string $delta) => $send(['delta' => $delta]));
             $send(trim($text) === '' ? ['error' => '未收到生成文本'] : ['text' => $text]);
         } catch (\Throwable $exception) {
             $send(['error' => '文案生成失败，请重试。']);
