@@ -296,7 +296,7 @@ final class MiniDramaTemplates
             ? MiniDramaProjectTemplates::mediaUrl($user, FileEnum::VIDEO_TYPE, $native['example_video_file_id'],
                 ($native['example_video_storage'] ?? '') === 'smart_edit')
             : ($preview?->url($metadata['example_video'] ?? null, FileEnum::VIDEO_TYPE) ?? '');
-        return [
+        return MiniDramaPublishedTemplates::previewCatalogMedia($template) + [
             'id' => (int)$template['id'],
             'name' => (string)$template['name'],
             'description' => (string)$template['description'],
