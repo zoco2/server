@@ -15,6 +15,12 @@ use Throwable;
  */
 class StoreDesignLogic extends BaseLogic
 {
+    public const VIDEO_FEATURES = [
+        'douyin' => 'video_douyin',
+        'xiaohongshu' => 'video_xiaohongshu',
+        'kuaishou' => 'video_kuaishou',
+    ];
+
     private const TYPES = ['notice', 'store', 'title', 'navigation', 'product', 'cube', 'community', 'floating'];
     private const DEFAULT_STOREFRONT_TAGLINE = '欢迎光临，感谢您的到来';
 
@@ -294,6 +300,11 @@ class StoreDesignLogic extends BaseLogic
             $config = self::normalize($params['config'] ?? null, $files, true);
             $id = self::num($params['store_id'] ?? 0, 1, PHP_INT_MAX);
             $store = self::store($id);
+            foreach ($config['storefront']['video_group_ids'] ?? [] as $groupId) {
+                \app\common\service\publish_task\PublishTaskMaterialService::normalizeGroups(
+                    (int)$store['tenant_id'], (int)$store['user_id'], ['video' => $groupId]
+                );
+            }
             $old = MerchantScope::query(MerchantStoreDesign::class)->where('store_id', $id)->findOrEmpty();
             $now = time();
             $revision = ($old->isEmpty() ? 0 : (int)$old['revision']) + 1;
@@ -447,6 +458,14 @@ class StoreDesignLogic extends BaseLogic
         $order = self::featureCodes($front['order'] ?? []);
         $out['storefront']['order'] = array_merge($order, array_values(array_diff(self::codes(), $order)));
         $out['storefront']['full_width'] = self::featureCodes($front['full_width'] ?? []);
+        if (isset($front['video_group_ids'])) {
+            if (!is_array($front['video_group_ids'])) {
+                throw new Invalid('视频成片组配置不合法');
+            }
+            foreach (array_intersect_key($front['video_group_ids'], array_flip(self::VIDEO_FEATURES)) as $code => $groupId) {
+                $out['storefront']['video_group_ids'][$code] = self::num($groupId, 0, PHP_INT_MAX);
+            }
+        }
         if ($out['storefront']['primary_feature'] !== '' && !$out['features'][$out['storefront']['primary_feature']]) {
             $out['storefront']['primary_feature'] = '';
         }
