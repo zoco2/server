@@ -40,7 +40,7 @@ $db->setConfig(['default' => 'test', 'connections' => ['test' => [
     'type' => 'sqlite', 'database' => ':memory:', 'prefix' => 'la_', 'fields_strict' => true,
 ]]]);
 $db->execute('CREATE TABLE la_minidrama_template_category (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
-    name TEXT, create_time INTEGER, update_time INTEGER, UNIQUE(tenant_id,user_id,name))');
+    name TEXT, sort INTEGER NOT NULL DEFAULT 0, create_time INTEGER, update_time INTEGER, UNIQUE(tenant_id,user_id,name))');
 $db->execute('CREATE TABLE la_minidrama_template (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
     category_id INTEGER, name TEXT, description TEXT, script_template TEXT, form_schema_json TEXT, shots_json TEXT,
     canvas_layout_json TEXT, enabled INTEGER, create_time INTEGER, update_time INTEGER, delete_time INTEGER)');
@@ -201,3 +201,32 @@ rejected(fn() => Review::catalogCategoryDelete(['id' => $empty['id']]), '平台�
 rejected(fn() => Review::catalogSave(0, 1, array_replace($changes, ['category_id' => $empty['id']])),
     '该分类不属于当前共享范围');
 echo "PASS: 平台分类引用统计、空分类删除与独立权限\n";
+
+$before = Review::catalogCategories(0)['lists'];
+$order = array_reverse(array_column($before, 'id'));
+$request->setAction('catalogCategorySave')->withPost(['category_ids' => $order]);
+$sorted = $auth->handle($request, fn() => $platform->catalogCategorySave())->getData();
+check($sorted['code'] === 1 && array_column($sorted['data']['lists'], 'id') === $order, '平台分类编辑权限可以批量排序');
+foreach ($order as $index => $categoryId) {
+    $weight = (int)$db->name('minidrama_template_category')->where('id', $categoryId)->value('sort');
+    check($weight === count($order) - $index, '拖拽置顶的分类写入更大的 sort 值');
+}
+check(Review::catalogCategories(0)['lists'] === array_reverse($before), '读取持久化顺序并保留分类引用计数');
+check(array_slice(array_column(Templates::list(17)['categories'], 'id'), 0, count($order)) === $order,
+    '用户端平台分类遵循保存的顺序');
+check($tenant->catalogCategorySave()->getData()['code'] === 0, '租户不能更改平台分类顺序');
+rejected(fn() => Review::catalogCategorySave(0, ['category_ids' => [$order[0], $order[0]]]),
+    '平台模板分类顺序包含无效或重复的分类');
+rejected(fn() => Review::catalogCategorySave(0, ['category_ids' => array_slice($order, 1)]),
+    '平台模板分类已变更，请刷新后重新排序');
+rejected(fn() => Review::catalogCategorySave(0, ['category_ids' => array_replace($order, [0 => 12])]),
+    '平台模板分类已变更，请刷新后重新排序');
+check(Review::catalogCategories(0) === $sorted['data'], '无效排序未更改任何分类位置');
+check(Review::catalogCategories(7)['lists'] === [['id' => 12, 'name' => '租户分类']], '租户分类保持原状');
+
+$new = Review::catalogCategorySave(0, ['name' => 'A 新分类']);
+check((int)$db->name('minidrama_template_category')->where('id', $new['id'])->value('sort') === 0, '新分类 sort 默认为 0');
+Review::catalogCategorySave(0, ['id' => $order[0], 'name' => 'Z 改名不改位置']);
+check(array_column(Review::catalogCategories(0)['lists'], 'id') === [...$order, $new['id']],
+    '新分类排在已排序分类之后，改名保留位置');
+echo "PASS: 平台分类批量排序、作用域、持久化和用户端顺序\n";
