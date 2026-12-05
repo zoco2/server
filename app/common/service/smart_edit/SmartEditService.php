@@ -119,7 +119,12 @@ class SmartEditService
             'stickers' => $validated[6],
             'audios' => $validated[7],
         ];
-        // 单条任务只产出一条成片，素材数量不参与计费。
+        return self::submitSingleTask($tenantId, $userId, $shared, $clips, $params);
+    }
+
+    /** 现有智能剪辑和独立剪辑入口共用单条成片的预占和投递。 */
+    public static function submitSingleTask(int $tenantId, int $userId, array $shared, array $clips, array $params): array
+    {
         $shared['unit_points'] = SmartEditBillingService::quote($params);
         $task = Db::transaction(static function () use ($tenantId, $userId, $shared, $clips, $params) {
             $workGroupId = self::lockOutputGroup($tenantId, $userId, $params);
@@ -162,7 +167,7 @@ class SmartEditService
      * @param int    $tenantId   租户 ID
      * @param int    $userId     用户 ID
      * @param array  $shared     共用配置（edit_type/title/cover_uri/aspect_ratio/title_overlay/stickers/audios）
-     * @param array  $clips      片段列表（uri/in/out/mute）
+     * @param array  $clips      片段列表（uri/in/out/mute，独立剪辑可以使用已校验的 url）
      * @param string $batchNo    所属组号，空串表示单任务
      * @param int    $comboIndex 组内组合序号，从 1 起
      * @param int    $workGroupId 当前事务已校验的视频作品分组
@@ -198,11 +203,11 @@ class SmartEditService
             ], $modelHubVideoIds);
         }
         foreach ($clips as $clip) {
-            $uri = (string)$clip['uri'];
+            $uri = (string)($clip['uri'] ?? '');
             $items[] = [
-                'media_url' => $modelHubVideoIds === []
+                'media_url' => $clip['url'] ?? ($modelHubVideoIds === []
                     ? SmartEditMaterialService::mediaUrl($config, $tenantId, $uri)
-                    : SmartEditImsConfigService::joinUrl($config['domain'], $uri),
+                    : SmartEditImsConfigService::joinUrl($config['domain'], $uri)),
                 'in' => (float)($clip['in'] ?? 0),
                 'out' => (float)($clip['out'] ?? 0),
                 // 消除原声：交给 Timeline 构建给该片段加 Volume=0 效果
@@ -281,7 +286,8 @@ class SmartEditService
             $audios,
             $subtitles,
             $dubbingClips,
-            $transitionPlan
+            $transitionPlan,
+            ($shared['subtitle_mode'] ?? '') === 'AI_ASR'
         );
 
         $task = SmartEditTask::create([
@@ -310,7 +316,7 @@ class SmartEditService
                 'audios' => $audioInputs,
                 'batch_no' => $batchNo,
                 'combo_index' => $comboIndex,
-            ] + ($modelHubVideoIds === [] ? [] : [
+            ] + array_intersect_key($shared, ['subtitle_mode' => true, 'reference_id' => true]) + ($modelHubVideoIds === [] ? [] : [
                 'model_hub_video_ids' => $modelHubVideoIds, 'model_hub_clip_bucket' => $config['bucket'],
             ]),
             'timeline_json' => $timeline,
@@ -357,16 +363,18 @@ class SmartEditService
         }
         $sortBase = $rows === [] ? 0 : 1;
         foreach ($clips as $index => $clip) {
+            $external = isset($clip['url']);
             $rows[] = [
                 'tenant_id' => $tenantId,
                 'user_id' => $userId,
                 'task_id' => (int)$task['id'],
                 'item_type' => SmartEditTaskItem::TYPE_VIDEO,
                 'sort' => $sortBase + $index,
-                'source_uri' => (string)$clip['uri'],
-                'storage_scope' => 'tenant',
-                'storage_engine' => 'aliyun',
-                'storage_domain' => $config['domain'],
+                // 外部签名 URL 完整保存在 raw_meta，source_uri 的列长度留给存储对象键。
+                'source_uri' => (string)($clip['uri'] ?? ''),
+                'storage_scope' => $external ? 'external' : 'tenant',
+                'storage_engine' => $external ? '' : 'aliyun',
+                'storage_domain' => $external ? '' : $config['domain'],
                 'in_sec' => (float)($clip['in'] ?? 0),
                 'out_sec' => (float)($clip['out'] ?? 0),
                 'duration' => max(0, (float)($clip['out'] ?? 0) - (float)($clip['in'] ?? 0)),
@@ -677,9 +685,13 @@ class SmartEditService
             $items = SmartEditTaskItem::whereIn('task_id', $taskIds)->order(['task_id' => 'asc', 'sort' => 'asc'])->select();
             foreach ($items as $item) {
                 $data = $item->toArray();
-                // 素材地址同样只用任务落库的域名拼，不依赖其他存储配置
-                $domain = (string)($data['storage_domain'] ?? '');
-                $data['source_url'] = $domain === '' ? '' : SmartEditImsConfigService::joinUrl($domain, (string)$data['source_uri']);
+                if ($data['storage_scope'] === 'external') {
+                    $metadata = json_decode((string)$data['raw_meta'], true);
+                    $data['source_url'] = (string)($metadata['media_url'] ?? '');
+                } else {
+                    $domain = (string)($data['storage_domain'] ?? '');
+                    $data['source_url'] = $domain === '' ? '' : SmartEditImsConfigService::joinUrl($domain, (string)$data['source_uri']);
+                }
                 $itemMap[(int)$data['task_id']][] = $data;
             }
         }
@@ -1628,7 +1640,8 @@ class SmartEditService
         array $audios = [],
         array $subtitles = [],
         array $dubbingClips = [],
-        array $transitionPlan = []
+        array $transitionPlan = [],
+        bool $autoSubtitles = false
     ): array {
         return match ($editType) {
             SmartEditTask::TYPE_MERGE => SmartEditTimelineBuilder::buildMerge(
@@ -1640,7 +1653,8 @@ class SmartEditService
                 $audios,
                 $subtitles,
                 $dubbingClips,
-                $transitionPlan
+                $transitionPlan,
+                $autoSubtitles
             ),
             default => throw new Exception('暂不支持的剪辑类型：' . $editType),
         };
