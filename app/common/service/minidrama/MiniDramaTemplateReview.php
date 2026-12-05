@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\enum\FileEnum;
 use app\common\model\minidrama\MiniDramaTemplate;
 use app\common\model\minidrama\MiniDramaTemplateCategory;
 use InvalidArgumentException;
@@ -68,16 +69,49 @@ final class MiniDramaTemplateReview
         $categoryId = $input['category_id'] === null ? null : (MiniDramaLibrary::id($input['category_id'])
             ?? throw new InvalidArgumentException('请选择有效的共享分类'));
 
-        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId): array {
+        $media = self::catalogMediaChanges($tenant, $id, $input);
+        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId, $media): array {
             if ($categoryId !== null && self::sharedCategoryRows($tenant)->where('id', $categoryId)->lock(true)->find() === null) {
                 throw new InvalidArgumentException('该分类不属于当前共享范围');
             }
             $template = self::catalogRow($tenant, $id, true);
-            return self::updateCatalogRow($tenant, $template, [
+            $changes = [
                 'name' => $name, 'description' => $description, 'category_id' => $categoryId,
-            ]);
+            ];
+            if ($media !== []) {
+                // Apply to the locked row so simultaneous edits to different media do not overwrite each other.
+                $schema = (object)json_decode($template['form_schema_json'], flags: JSON_THROW_ON_ERROR);
+                $schema->catalog_media = (object)array_replace((array)($schema->catalog_media ?? []), $media);
+                $changes['form_schema_json'] = json_encode($schema, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            }
+            return self::updateCatalogRow($tenant, $template, $changes);
         });
         return self::describeCatalog($row, true);
+    }
+
+    private static function catalogMediaChanges(int $tenant, int $id, array $input): array
+    {
+        $fields = ['cover' => FileEnum::IMAGE_TYPE, 'example_video' => FileEnum::VIDEO_TYPE];
+        if (!array_key_exists('cover_file_id', $input) && !array_key_exists('example_video_file_id', $input)) {
+            return [];
+        }
+        self::catalogRow($tenant, $id);
+        $sources = [];
+        foreach ($fields as $key => $type) {
+            $field = $key . '_file_id';
+            if (!array_key_exists($field, $input)) {
+                continue;
+            }
+            if ($input[$field] === null) {
+                $sources[$key] = null;
+                continue;
+            }
+            $fileId = MiniDramaLibrary::id($input[$field])
+                ?? throw new InvalidArgumentException('请选择有效的模板素材');
+            $sources[$key] = MiniDramaTemplatePublishedMedia::catalogSource($tenant, $fileId, $type);
+        }
+        return array_map(static fn (?array $source): ?array => $source === null ? null
+            : MiniDramaTemplatePublishedMedia::copyToScope($source, $tenant), $sources);
     }
 
     public static function catalogStatus(int $tenant, int $id, array $input): array

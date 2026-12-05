@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\common\service\minidrama;
 
 use app\common\enum\FileEnum;
+use app\common\model\file\File;
 use app\common\model\file\TenantFile;
 use app\common\model\tenant\Tenant;
 use app\common\service\app\aigc_micro_video\MicroVideoMedia;
@@ -62,6 +63,30 @@ final class MiniDramaTemplatePublishedMedia
         if ($file->isEmpty()) {
             throw new InvalidArgumentException('申请中的素材已删除或不属于申请人，请重新提交');
         }
+        return self::describeFile($file, $tenant, $type);
+    }
+
+    /** A catalog administrator may only use files from their own admin library. */
+    public static function catalogSource(int $tenant, int $fileId, int $type): array
+    {
+        $criteria = ['id' => $fileId, 'type' => $type, 'source' => FileEnum::SOURCE_ADMIN];
+        if ($tenant === 0) {
+            $query = File::where($criteria + ['storage_scope' => 'platform']);
+        } else {
+            if ((int)(request()->tenantId ?? 0) !== $tenant) {
+                throw new InvalidArgumentException('模板素材不属于当前共享范围');
+            }
+            $query = TenantFile::where($criteria);
+        }
+        $file = $query->findOrEmpty();
+        if ($file->isEmpty()) {
+            throw new InvalidArgumentException('模板素材不存在、类型不符或不属于当前共享范围');
+        }
+        return self::describeFile($file, $tenant, $type);
+    }
+
+    private static function describeFile(File|TenantFile $file, int $tenant, int $type): array
+    {
         $source = ['tenant_id' => $tenant, 'type' => $type, 'name' => (string)$file['name'],
             'uri' => ltrim((string)$file['uri'], '/'), 'storage_scope' => (string)$file['storage_scope'],
             'storage_engine' => (string)$file['storage_engine'], 'storage_domain' => (string)$file['storage_domain']];

@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use app\common\service\minidrama\MiniDramaTemplateReview as Review;
+use app\common\enum\AdminTerminalEnum;
+use app\common\enum\FileEnum;
 use app\common\service\minidrama\MiniDramaTemplates as Templates;
 use app\common\service\minidrama\MiniDramaScripts as Scripts;
 use app\platformapi\controller\minidrama\TemplateApprovalController as PlatformController;
@@ -10,6 +12,8 @@ use app\tenantapi\controller\minidrama\TemplateApprovalController as TenantContr
 use think\App;
 use think\DbManager;
 use think\Request;
+use think\facade\Cache;
+use think\facade\Config;
 
 $vendor = $argv[1] ?? dirname(__DIR__) . '/vendor';
 $loader = require $vendor . '/autoload.php';
@@ -230,3 +234,73 @@ Review::catalogCategorySave(0, ['id' => $order[0], 'name' => 'Z 改名不改位�
 check(array_column(Review::catalogCategories(0)['lists'], 'id') === [...$order, $new['id']],
     '新分类排在已排序分类之后，改名保留位置');
 echo "PASS: 平台分类批量排序、作用域、持久化和用户端顺序\n";
+
+Config::set(['default' => 'file', 'stores' => ['file' => ['type' => 'File',
+    'path' => sys_get_temp_dir() . '/minidrama-catalog-test-' . bin2hex(random_bytes(8))]]], 'cache');
+Cache::set('STORAGE_ENGINE_PLATFORM', ['scope' => 'platform', 'default' => 'local', 'engine' => ['local' => []]]);
+$db->execute('CREATE TABLE la_tenant (id INTEGER PRIMARY KEY, sn TEXT, tactics INTEGER, delete_time INTEGER)');
+$db->name('tenant')->insert(['id' => 7, 'sn' => 'fixture', 'tactics' => 0]);
+$columns = 'id INTEGER PRIMARY KEY, type INTEGER, source INTEGER, uri TEXT, name TEXT,
+    storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, delete_time INTEGER';
+$db->execute('CREATE TABLE la_file (' . $columns . ')');
+$db->execute('CREATE TABLE la_tenant_file (' . $columns . ', tenant_id INTEGER)');
+$prefix = 'uploads/minidrama-catalog-fixture-' . bin2hex(random_bytes(8));
+$files = [
+    'cover.png' => base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=') . random_bytes(16),
+    'video.mp4' => pack('N', 24) . 'ftypisom' . pack('N', 512) . 'isommp41' . random_bytes(16),
+];
+mkdir(public_path() . $prefix);
+try {
+    $media = ['source' => FileEnum::SOURCE_ADMIN, 'storage_scope' => 'platform', 'storage_engine' => 'local', 'storage_domain' => ''];
+    foreach ($files as $name => $bytes) {
+        file_put_contents(public_path() . $prefix . '/' . $name, $bytes);
+        $row = $media + ['name' => $name, 'uri' => $prefix . '/' . $name,
+            'type' => $name === 'cover.png' ? FileEnum::IMAGE_TYPE : FileEnum::VIDEO_TYPE];
+        $db->name('file')->insert($row + ['id' => $name === 'cover.png' ? 21 : 22]);
+        $db->name('tenant_file')->insert($row + ['id' => $name === 'cover.png' ? 31 : 32, 'tenant_id' => 7]);
+        $db->name('tenant_file')->insert($row + ['id' => $name === 'cover.png' ? 41 : 42, 'tenant_id' => 8]);
+    }
+    $request->source = AdminTerminalEnum::PLATFORM;
+    unset($request->tenantId);
+    $request->setMethod('POST')->withPost($changes + ['id' => 1, 'cover_file_id' => 21, 'example_video_file_id' => 22]);
+    $save = $platform->catalogSave()->getData();
+    check($save['code'] === 1, '平台接口保存两类模板素材：' . ($save['msg'] ?? ''));
+    $platformMedia = $save['data'];
+    check(str_contains($platformMedia['cover_url'], '/uploads/minidrama/published/0/')
+        && str_contains($platformMedia['example_video_url'], '/uploads/minidrama/published/0/'), '平台素材归档至平台范围');
+    check(Review::catalogSave(0, 1, $changes)['example_video_url'] === $platformMedia['example_video_url'],
+        '省略素材字段保留平台示例视频');
+    rejected(fn() => Review::catalogSave(0, 1, $changes + ['cover_file_id' => 22]),
+        '模板素材不存在、类型不符或不属于当前共享范围');
+    $request->source = AdminTerminalEnum::TENANT;
+    $request->tenantId = 7;
+    $request->adminInfo = ['admin_id' => 7, 'tenant_id' => 7];
+    rejected(fn() => Review::catalogSave(7, 3, $changes + ['cover_file_id' => 41]),
+        '模板素材不存在、类型不符或不属于当前共享范围');
+    $request->withPost($changes + ['id' => 3, 'cover_file_id' => 31, 'example_video_file_id' => 32]);
+    $save = $tenant->catalogSave()->getData();
+    check($save['code'] === 1, '租户接口保存两类模板素材：' . ($save['msg'] ?? ''));
+    $tenantMedia = $save['data'];
+    $request->source = AdminTerminalEnum::USER;
+    $client = array_column(Templates::list(17)['items'], null, 'id');
+    check($client[3]['cover_url'] === $tenantMedia['cover_url'] && $client[3]['example_video_url'] === $tenantMedia['example_video_url'],
+        'PC 列表返回租户更新后的图片及示例视频');
+    check($client[1]['cover_url'] === $platformMedia['cover_url'] && $client[1]['example_video_url'] === $platformMedia['example_video_url'],
+        'PC 列表返回平台更新后的图片及示例视频');
+    $request->source = AdminTerminalEnum::TENANT;
+    $request->withPost($changes + ['id' => 3, 'cover_file_id' => null]);
+    $cleared = $tenant->catalogSave()->getData()['data'];
+    check($cleared['cover_url'] === '' && $cleared['example_video_url'] === $tenantMedia['example_video_url'],
+        '显式清除图片时保留示例视频');
+} finally {
+    Cache::store()->clear();
+    foreach ($files as $name => $bytes) {
+        @unlink(public_path() . $prefix . '/' . $name);
+        $extension = pathinfo($name, PATHINFO_EXTENSION);
+        foreach ([0, 7] as $tenantId) {
+            @unlink(public_path() . 'uploads/minidrama/published/' . $tenantId . '/' . hash('sha256', $bytes) . '.' . $extension);
+        }
+    }
+    @rmdir(public_path() . $prefix);
+}
+echo "PASS: 平台和租户模板封面、示例视频替换和归属校验\n";

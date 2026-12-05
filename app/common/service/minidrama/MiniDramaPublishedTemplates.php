@@ -207,13 +207,14 @@ final class MiniDramaPublishedTemplates
     public static function previewCatalog(array $row, bool $detail): array
     {
         $template = new MiniDramaTemplate($row);
+        $overrides = self::previewCatalogMedia($template, $detail);
         $published = self::metadata($template);
         if ($published !== null) {
-            return self::preview($published, $detail);
+            return $overrides + self::preview($published, $detail);
         }
         $legacy = $template->legacyTemplate();
         $preview = new MiniDramaLegacyTemplateMedia((int)$row['tenant_id'], (int)($legacy['source_owner'] ?? 0));
-        $result = ['cover_url' => $preview->url($legacy['cover'] ?? null, FileEnum::IMAGE_TYPE),
+        $result = $overrides + ['cover_url' => $preview->url($legacy['cover'] ?? null, FileEnum::IMAGE_TYPE),
             'example_video_url' => $detail ? $preview->url($legacy['example_video'] ?? null, FileEnum::VIDEO_TYPE) : ''];
         if (!$detail) {
             return $result;
@@ -249,6 +250,19 @@ final class MiniDramaPublishedTemplates
             $result['reference_materials'][] = ['id' => $index + 1, 'kind' => 'image',
                 'name' => $legacy['source_image_names'][$index] ?? ('参考图 ' . ($index + 1)),
                 'url' => $preview->url($locator, FileEnum::IMAGE_TYPE)];
+        }
+        return $result;
+    }
+
+    public static function previewCatalogMedia(MiniDramaTemplate $template, bool $video = true): array
+    {
+        $media = $template->catalogMedia();
+        $result = [];
+        foreach (['cover', 'example_video'] as $field) {
+            if (array_key_exists($field, $media)) {
+                $result[$field . '_url'] = ($field === 'cover' || $video) && is_array($media[$field])
+                    ? self::url($media[$field]) : '';
+            }
         }
         return $result;
     }
