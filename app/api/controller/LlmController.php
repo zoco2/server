@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 namespace app\api\controller;
 
-use app\common\service\app\aigc_llm\AigcLlmGenerateRequest;
-use app\common\service\app\aigc_llm\OpenAiCompatibleLlmProvider;
+use app\common\service\model_hub\ModelHubChatClient;
 use Exception;
+use InvalidArgumentException;
 use think\response\Json;
 
 class LlmController extends BaseApiController
 {
+    private const MODEL = 'qwen3.8-flash';
+
     public array $notNeedLogin = ['generate'];
 
     public function generate(): Json
@@ -28,42 +30,26 @@ class LlmController extends BaseApiController
             return json(['error' => 'prompt 必须使用有效的 UTF-8 编码'], 400);
         }
 
-        $baseUrl = rtrim(trim((string) env('model_hub.base_url', '')), '/');
-        $apiKey = trim((string) env('model_hub.api_key', ''));
-        $model = trim((string) env('model_hub.model', ''));
-        $url = parse_url($baseUrl);
-        if (!$url || !in_array($url['scheme'] ?? '', ['http', 'https'], true)
-            || empty($url['host']) || isset($url['pass'])
-            || isset($url['user']) || isset($url['query']) || isset($url['fragment'])
-            || !empty($url['path']) || $apiKey === '' || preg_match('/[\r\n]/', $apiKey) || $model === '') {
+        try {
+            $client = new ModelHubChatClient(
+                (string) env('model_hub.base_url', 'http://127.0.0.1:8080'),
+                (string) env('model_hub.api_key', '')
+            );
+        } catch (InvalidArgumentException $exception) {
             return json(['error' => 'ModelHub 直连渠道未配置'], 503);
         }
 
-        $stream = $this->request->header('accept') === 'application/x-ndjson';
-        $request = new AigcLlmGenerateRequest(
-            tenantId: (int) ($this->request->tenantId ?? 0),
-            userId: 0,
-            sessionId: 0,
-            channelCode: 'model_hub',
-            modelCode: $model,
-            messages: [['role' => 'user', 'content' => trim($prompt)]],
-            modelConfig: ['config_json' => ['max_tokens' => 1024]],
-            channelConfig: [
-                'base_url' => $baseUrl,
-                'api_key' => $apiKey,
-                'stream_path' => '/v1/chat/completions',
-                'include_channel' => 0,
-                'ssl_verify' => 1,
-                'timeout' => 60,
-            ],
-            stream: $stream
-        );
-        if ($stream) {
-            $this->streamText($request);
+        $messages = [['role' => 'user', 'content' => trim($prompt)]];
+        if ($this->request->header('accept') === 'application/x-ndjson') {
+            $this->streamText($client, $messages);
         }
 
         try {
-            $text = $this->generateText($request);
+            $result = $client->completeMessages(self::MODEL, $messages, 1024, false, ['timeout_seconds' => 60]);
+            if ($result['status'] !== 'success') {
+                return json(['error' => 'ModelHub 文本生成失败'], 502);
+            }
+            $text = $result['result']['reply'];
         } catch (Exception $exception) {
             return json(['error' => 'ModelHub 文本生成失败'], 502);
         }
@@ -75,20 +61,7 @@ class LlmController extends BaseApiController
         return json(['text' => $text]);
     }
 
-    private function generateText(AigcLlmGenerateRequest $request, ?callable $onDelta = null): string
-    {
-        $text = '';
-        foreach ((new OpenAiCompatibleLlmProvider())->stream($request) as $event) {
-            if (($event['type'] ?? '') === 'delta' && ($delta = $event['content'] ?? '') !== '') {
-                $text .= $delta;
-                $onDelta?->__invoke($delta);
-            }
-        }
-
-        return $text;
-    }
-
-    private function streamText(AigcLlmGenerateRequest $request): void
+    private function streamText(ModelHubChatClient $client, array $messages): void
     {
         @ini_set('zlib.output_compression', '0');
         while (ob_get_level() > 0 && @ob_end_flush()) {}
@@ -101,7 +74,7 @@ class LlmController extends BaseApiController
         };
         $send(['started' => true]);
         try {
-            $text = $this->generateText($request, static fn (string $delta) => $send(['delta' => $delta]));
+            $text = $client->streamMessages(self::MODEL, $messages, 1024, static fn (string $delta) => $send(['delta' => $delta]));
             $send(trim($text) === '' ? ['error' => '未收到生成文本'] : ['text' => $text]);
         } catch (\Throwable $exception) {
             $send(['error' => '文案生成失败，请重试。']);

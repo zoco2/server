@@ -121,4 +121,73 @@ final class ModelHubChatClient
 
         return $receipt;
     }
+
+    public function streamMessages(string $model, array $messages, int $maxOutputTokens, callable $onDelta): string
+    {
+        $payload = [
+            'model' => $model,
+            'messages' => $messages,
+            'max_tokens' => $maxOutputTokens,
+            'stream' => true,
+            'enable_thinking' => false,
+        ];
+        $curl = curl_init($this->endpoint);
+        $text = '';
+        $pending = '';
+        $done = false;
+        $failed = false;
+        try {
+            curl_setopt_array($curl, [
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => json_encode($payload, JSON_THROW_ON_ERROR),
+                CURLOPT_HTTPHEADER => [
+                    'Content-Type: application/json',
+                    'Authorization: Bearer ' . $this->apiKey,
+                    'Accept: text/event-stream',
+                    'X-Model-Hub-Provider: bailian',
+                ],
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_CONNECTTIMEOUT => 5,
+                CURLOPT_TIMEOUT => 60,
+                CURLOPT_RETURNTRANSFER => true,
+            ]);
+            curl_setopt($curl, CURLOPT_WRITEFUNCTION, static function ($handle, string $chunk) use (&$pending, &$text, &$done, &$failed, $onDelta): int {
+                if (curl_getinfo($handle, CURLINFO_HTTP_CODE) !== 200) {
+                    return strlen($chunk);
+                }
+
+                $pending .= $chunk;
+                while (($newline = strpos($pending, "\n")) !== false) {
+                    $line = substr($pending, 0, $newline);
+                    $pending = substr($pending, $newline + 1);
+                    if (!str_starts_with($line, 'data:')) {
+                        continue;
+                    }
+
+                    $data = trim(substr($line, 5));
+                    if ($data === '[DONE]') {
+                        $done = true;
+                        continue;
+                    }
+                    $event = json_decode($data, true);
+                    $failed = $failed || isset($event['error']);
+                    $delta = $event['choices'][0]['delta']['content'] ?? null;
+                    if (!$failed && !$done && is_string($delta) && $delta !== '') {
+                        $text .= $delta;
+                        $onDelta($delta);
+                    }
+                }
+
+                return strlen($chunk);
+            });
+
+            if (curl_exec($curl) === false || curl_getinfo($curl, CURLINFO_HTTP_CODE) !== 200 || !$done || $failed) {
+                throw new \RuntimeException('ModelHub 文本生成失败');
+            }
+
+            return $text;
+        } finally {
+            curl_close($curl);
+        }
+    }
 }
