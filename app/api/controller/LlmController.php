@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\api\controller;
 
 use app\api\logic\merchant\StoreDesignLogic;
+use app\common\service\merchant\StorefrontCopyVariation;
 use app\common\service\model_hub\ModelHubChatClient;
 use Exception;
 use InvalidArgumentException;
@@ -14,6 +15,7 @@ use Throwable;
 class LlmController extends BaseApiController
 {
     private const MODEL = 'qwen3.8-flash';
+    private const STOREFRONT_TEMPERATURE = 0.85;
 
     public array $notNeedLogin = ['generate'];
 
@@ -25,6 +27,7 @@ class LlmController extends BaseApiController
 
         $payload = $this->request->post();
         $storefrontReview = (bool)array_intersect_key($payload, array_flip(['store_id', 'feature', 'previous_draft', 'experience']));
+        $previousDraft = '';
         if ($storefrontReview) {
             $storeId = $payload['store_id'] ?? null;
             $feature = $payload['feature'] ?? null;
@@ -38,9 +41,9 @@ class LlmController extends BaseApiController
                 || array_key_exists('prompt', $payload)) {
                 return json(['error' => '门店文案请求参数无效'], 400);
             }
-            $experience = trim($experience);
+            $previousDraft = trim($previous);
             try {
-                $messages = StoreDesignLogic::storefrontReviewMessages((int)$storeId, $feature, trim($previous), $experience);
+                $messages = StoreDesignLogic::storefrontReviewMessages((int)$storeId, $feature, $previousDraft, trim($experience));
             } catch (InvalidArgumentException $exception) {
                 return json(['error' => '此门店的文案入口暂不可用'], 404);
             } catch (Throwable $exception) {
@@ -66,28 +69,62 @@ class LlmController extends BaseApiController
             return json(['error' => 'ModelHub 直连渠道未配置'], 503);
         }
 
+        $directions = $storefrontReview ? StorefrontCopyVariation::directions() : [''];
         if ($this->request->header('accept') === 'application/x-ndjson') {
-            $this->streamText($client, $messages, $storefrontReview);
+            $this->streamText($client, $messages, $directions, $storefrontReview, $previousDraft);
         }
 
         try {
-            $result = $client->completeMessages(self::MODEL, $messages, 1024, false, ['timeout_seconds' => 60]);
-            if ($result['status'] !== 'success') {
-                return json(['error' => 'ModelHub 文本生成失败'], 502);
-            }
-            $text = $result['result']['reply'];
+            $result = $this->completeText($client, $messages, $directions, $storefrontReview, $previousDraft);
         } catch (Exception $exception) {
             return json(['error' => 'ModelHub 文本生成失败'], 502);
         }
 
-        if (!is_string($text) || trim($text) === '') {
-            return json(['error' => 'ModelHub 未返回生成文本'], 502);
+        return json($result, isset($result['error']) ? 502 : 200);
+    }
+
+    /** @return array{text: string}|array{error: string} */
+    private function completeText(
+        ModelHubChatClient $client,
+        array $messages,
+        array $directions,
+        bool $storefrontReview,
+        string $previousDraft
+    ): array {
+        $options = ['timeout_seconds' => $previousDraft === '' ? 60 : 35];
+        if ($storefrontReview) {
+            $options['temperature'] = self::STOREFRONT_TEMPERATURE;
         }
-        if ($storefrontReview && self::hasDraftPlaceholder($text)) {
-            return json(['error' => '文案包含未填写的内容，请重新生成'], 502);
+        $attempts = $previousDraft === '' ? [$directions[0]] : $directions;
+        foreach ($attempts as $direction) {
+            $result = $client->completeMessages(
+                self::MODEL, self::withDirection($messages, $direction), 1024, false, $options
+            );
+            if ($result['status'] !== 'success') {
+                return ['error' => 'ModelHub 文本生成失败'];
+            }
+            $text = $result['result']['reply'] ?? null;
+            if (!is_string($text) || trim($text) === '') {
+                return ['error' => 'ModelHub 未返回生成文本'];
+            }
+            if ($storefrontReview && self::hasDraftPlaceholder($text)) {
+                return ['error' => '文案包含未填写的内容，请重新生成'];
+            }
+            if ($previousDraft === '' || !StorefrontCopyVariation::isTooSimilar($text, $previousDraft)) {
+                return ['text' => $text];
+            }
         }
 
-        return json(['text' => $text]);
+        return ['error' => '新文案和上一篇过于相似，请再换一篇'];
+    }
+
+    private static function withDirection(array $messages, string $direction): array
+    {
+        if ($direction !== '') {
+            $messages[0]['content'] .= '本次优先采用以下写法。' . $direction . '写法与平台格式冲突时，以平台格式为准。';
+        }
+
+        return $messages;
     }
 
     private static function hasDraftPlaceholder(string $text): bool
@@ -95,7 +132,13 @@ class LlmController extends BaseApiController
         return preg_match('/\[(?:[^\]\r\n]{1,40})\]|【(?:具体|填写|待补充|此处|满意\/一般)[^】\r\n]{0,40}】|\{\{[^{}\r\n]{1,40}\}\}/u', $text) === 1;
     }
 
-    private function streamText(ModelHubChatClient $client, array $messages, bool $storefrontReview): void
+    private function streamText(
+        ModelHubChatClient $client,
+        array $messages,
+        array $directions,
+        bool $storefrontReview,
+        string $previousDraft
+    ): void
     {
         @ini_set('zlib.output_compression', '0');
         while (ob_get_level() > 0 && @ob_end_flush()) {}
@@ -108,7 +151,18 @@ class LlmController extends BaseApiController
         };
         $send(['started' => true]);
         try {
-            $text = $client->streamMessages(self::MODEL, $messages, 1024, static fn (string $delta) => $send(['delta' => $delta]));
+            // Only send a replacement after it passes the similarity check.
+            if ($previousDraft !== '') {
+                $send($this->completeText($client, $messages, $directions, $storefrontReview, $previousDraft));
+                exit;
+            }
+            $text = $client->streamMessages(
+                self::MODEL,
+                self::withDirection($messages, $directions[0]),
+                1024,
+                static fn (string $delta) => $send(['delta' => $delta]),
+                $storefrontReview ? self::STOREFRONT_TEMPERATURE : null
+            );
             if ($storefrontReview && self::hasDraftPlaceholder($text)) {
                 $send(['error' => '文案包含未填写的内容，请重新生成']);
                 exit;

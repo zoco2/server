@@ -74,8 +74,10 @@ namespace {
     use app\common\model\merchant\MerchantBrand;
     use app\common\model\merchant\MerchantStore;
     use app\common\model\merchant\MerchantStoreDesign;
+    use app\common\service\merchant\StorefrontCopyVariation;
     require dirname(__DIR__) . '/app/api/logic/merchant/StoreDesignLogic.php';
     require dirname(__DIR__) . '/app/api/logic/merchant/MerchantScope.php';
+    require dirname(__DIR__) . '/app/common/service/merchant/StorefrontCopyVariation.php';
 
     $fixtureTenant = 1;
     function request(): object { return (object)['tenantId' => $GLOBALS['fixtureTenant'], 'userId' => 7]; }
@@ -129,6 +131,30 @@ namespace {
         && str_contains($review[0]['content'], '需要现场确认的内容直接省略')
         && str_contains($review[0]['content'], '不要提问、请求补充、输出占位符'),
         '直接生成完整点评，资料不足时按已有事实写短文案');
+    check(str_contains($review[0]['content'], '如果有上一稿，换一个切入点、开头和句式')
+        && !str_contains($review[0]['content'], '喜欢这类口味的人可以关注什么')
+        && !str_contains($review[0]['content'], '喜欢喝热汤的可以留意一下')
+        && !str_contains($review[0]['content'], '正文直接写菜品、口味'),
+        '换一篇明确更换写作方式，提示词不提供固定开头或菜品示例');
+    $directions = StorefrontCopyVariation::directions();
+    check(count($directions) === 2 && count(array_unique($directions)) === 2
+        && !in_array('', array_map('trim', $directions), true),
+        '初次生成和重试可以使用两个独立的写作方向');
+    $previousDraft = '想找养蜂设备或维修服务的话，可以看看杭州西湖这家店。这里两种服务都提供。';
+    check(StorefrontCopyVariation::isTooSimilar(
+        '想找养蜂设备或维修服务的话可以看看杭州西湖这家店！ 这里两种服务都提供。',
+        $previousDraft
+    ), '换掉标点和空格不能当成新稿');
+    check(StorefrontCopyVariation::isTooSimilar(
+        '想找养蜂设备或维修服务的话，可以记下验收门店，地点在杭州西湖。',
+        $previousDraft
+    ), '保留相同的长开头仍然算重复');
+    check(!StorefrontCopyVariation::isTooSimilar(
+        '杭州西湖的验收门店可以维修养蜂设备，也提供养蜂用的设备。有这两类需求时可以把店名存一下。',
+        $previousDraft
+    ), '保留同一家门店和同一组事实的独立写法可以通过');
+    check(!StorefrontCopyVariation::isTooSimilar($previousDraft, '   '),
+        '没有上一稿时不判为重复');
     check($context === [
         '门店资料' => [
             '门店名称' => '验收门店', '门店介绍' => '提供养蜂设备与维修',
