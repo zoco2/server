@@ -177,6 +177,7 @@ class SmartEditTimelineBuilder
      * @param array  $subtitles    字幕片段，元素见 subtitleClip()（已排好时间轴）
      * @param array  $dubbingClips 配音片段，元素见 dubbingClip()（已排好时间轴）
      * @param array  $transitionPlan planTransitions() 的结果
+     * @param bool   $autoSubtitles 正片片段是否使用 IMS AI_ASR 识别原声
      */
     public static function buildMerge(
         array $items,
@@ -187,7 +188,8 @@ class SmartEditTimelineBuilder
         array $audioClips = [],
         array $subtitles = [],
         array $dubbingClips = [],
-        array $transitionPlan = []
+        array $transitionPlan = [],
+        bool $autoSubtitles = false
     ): array {
         $clips = [];
         foreach ($items as $index => $item) {
@@ -212,13 +214,16 @@ class SmartEditTimelineBuilder
                     ['Type' => 'Volume', 'Gain' => 0],
                 ];
             }
+            if ($autoSubtitles) {
+                $clip['Effects'][] = ['Type' => 'AI_ASR'];
+            }
             if (isset($transitionPlan['clip_effects'][$index])) {
                 $clip['Effects'][] = $transitionPlan['clip_effects'][$index];
             }
             $clips[] = $clip;
         }
-        if (count($clips) < 2) {
-            throw new Exception('至少选择 2 段视频才能合并');
+        if ($clips === []) {
+            throw new Exception('至少选择 1 段视频');
         }
 
         // 封面作为轨首图片片段：后续视频自然顺次后移，无需逐段计算时间轴。

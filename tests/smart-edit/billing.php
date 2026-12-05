@@ -16,10 +16,26 @@ namespace app\common\service\smart_edit {
     {
         public static function joinUrl(string $domain, string $uri): string { return $domain . '/' . $uri; }
         public static function requirePlatform(): array { return ['region' => 'fixture', 'domain' => 'example.test', 'access_key' => 'fixture', 'secret_key' => 'fixture']; }
+        public static function getPlatform(): array { return self::requirePlatform() + ['private_access' => true]; }
+        public static function objectUrl(array $config, string $key): string { return self::joinUrl($config['domain'], $key) . '?signed'; }
     }
     class ImsClient
     {
-        public function getJob(string $id): array { return ['status' => 'success', 'duration' => 3.0]; }
+        public static array $submissions = [];
+        public static bool $failJob = false;
+
+        public function submit(array $timeline, string $url, int $width, int $height): string
+        {
+            self::$submissions[] = $timeline;
+            return 'fixture-edit-job';
+        }
+
+        public function getJob(string $id): array
+        {
+            return self::$failJob
+                ? ['status' => 'failed', 'code' => 'ASR_FIXTURE_FAILED', 'message' => 'Fixture failure']
+                : ['status' => 'success', 'duration' => 3.0];
+        }
     }
     class SmartEditMaterialService
     {
@@ -42,22 +58,28 @@ namespace think\facade {
 }
 
 namespace {
+    use app\api\controller\v1\VideoEditController;
     use app\common\enum\AdminTerminalEnum;
     use app\common\job\SmartEditGroupExpandJob;
     use app\common\model\smart_edit\SmartEditGroup as Group;
     use app\common\model\smart_edit\SmartEditTask as Task;
     use app\common\service\smart_edit\SmartEditBillingService as Billing;
     use app\common\service\smart_edit\SmartEditGroupService as Groups;
+    use app\common\service\smart_edit\ImsClient;
     use app\common\service\smart_edit\SmartEditService as Tasks;
     use app\common\service\WorkspaceSmartEditAssetService as Library;
+    use app\common\service\mq\LightMqService;
+    use app\Request;
     use think\App;
     use think\facade\Config;
     use think\facade\Db;
     use think\Model;
 
     $root = dirname(__DIR__, 2);
-    require $root . '/vendor/autoload.php';
-    require $root . '/vendor/topthink/framework/src/helper.php';
+    $vendor = $argv[1] ?? $root . '/vendor';
+    $loader = require $vendor . '/autoload.php';
+    $loader->setPsr4('app\\', [$root . '/app']);
+    require $vendor . '/topthink/framework/src/helper.php';
     require_once $root . '/app/common.php';
 
     function check(bool $ok, string $message): void
@@ -245,4 +267,89 @@ namespace {
     check(Task::where('batch_no', $queued['batch_no'])->count() === 0 && Db::name('work_item')->count() === 7, 'Failed expansion left partial results');
     balance(95);
     echo "PASS smart-edit billing, owned output groups, retries, batch expansion and completed group listing\n";
+
+    // 仅模拟 IMS，不执行 HTTPS 下载。使用公网地址格式验证直传及签名保留。
+    $one = 'https://1.1.1.1/one.mp4?signature=' . str_repeat('x', 600) . '&expires=600';
+    $two = 'https://1.1.1.1/two.mp4';
+
+    function editController(App $app, string $method, array $input, int $user = 8): VideoEditController
+    {
+        $request = (new Request())->setMethod($method)->withHeader(['Content-Type' => 'application/json']);
+        if ($method === 'POST') {
+            $request->withInput(json_encode($input, JSON_THROW_ON_ERROR));
+        } else {
+            $request->withGet($input);
+        }
+        $request->tenantId = 3;
+        $request->userInfo = ['user_id' => $user, 'tenant_id' => 3];
+        $app->instance('request', $request);
+        return new VideoEditController($app);
+    }
+
+    $before = Task::count();
+    foreach ([
+        ['videos' => []],
+        ['videos' => array_fill(0, 21, $one)],
+        ['videos' => array_fill(0, 9, $one . str_repeat('x', 5500))],
+        ['videos' => [$one], 'subtitle_mode' => 'INVALID'],
+        ['videos' => [$one], 'reference_id' => ['id' => 123]],
+        ['videos' => [['url' => $one, 'in' => 3, 'out' => 1]]],
+        ['videos' => [$one], 'expected_unit_points' => 7],
+        ['videos' => [['file_id' => 51]]],
+        ['videos' => ['https://127.0.0.1/one.mp4']],
+        ['videos' => ['http://1.1.1.1/one.mp4']],
+    ] as $invalid) {
+        $reply = editController($app, 'POST', $invalid)->submit()->getData();
+        check($reply['code'] === 0, 'Invalid edit accepted');
+    }
+    check(editController($app, 'GET', [])->submit()->getData()['code'] === 0, 'GET started an edit');
+    check(editController($app, 'POST', ['videos' => [$one]], 0)->submit()->getData()['code'] === 0, 'Anonymous edit accepted');
+    check(Task::count() === $before, 'Invalid edits created a task');
+    balance(95);
+    try {
+        Tasks::generate(3, 8, ['clips' => [$clips[0]]]);
+        throw new LogicException('The old merge accepted just one clip');
+    } catch (Exception $expected) {
+        check(str_contains($expected->getMessage(), '2 段'), 'Old merge rule changed');
+    }
+
+    $solo = editController($app, 'POST', [
+        'videos' => [['url' => $one, 'in' => 0.5, 'out' => 2]],
+        'subtitle_mode' => 'AI_ASR', 'reference_id' => 'minidrama:123', 'expected_unit_points' => 9,
+    ])->submit()->getData();
+    check($solo['code'] === 1 && $solo['data']['subtitle_mode'] === 'AI_ASR'
+        && $solo['data']['reference_id'] === 'minidrama:123'
+        && $solo['data']['status'] === Task::STATUS_SUBMITTING && $solo['data']['unit_points'] === 9, 'Single video with ASR was not queued');
+    $jobId = $solo['data']['id'];
+    check(editController($app, 'GET', ['id' => $jobId], 9)->status()->getData()['code'] === 0, 'Another user read the edit');
+    editController($app, 'GET', ['id' => $jobId]);
+    balance(86);
+    end(LightMqService::$messages)->handle();
+    $track = ImsClient::$submissions[0]['VideoTracks'][0]['VideoTrackClips'];
+    check(count($track) === 1 && $track[0]['MediaURL'] === $one
+        && $track[0]['In'] === 0.5 && (float)$track[0]['Out'] === 2.0
+        && $track[0]['Effects'] === [['Type' => 'AI_ASR']], 'Wrong ASR timeline sent to IMS');
+    Task::where('id', $jobId)->update(['next_poll_time' => 0]);
+    $result = editController($app, 'GET', ['id' => $jobId])->status()->getData()['data'];
+    $detail = Tasks::decorateRows([Task::findOrFail($jobId)->toArray()])[0];
+    check($detail['items'][0]['source_url'] === $one && $detail['items'][0]['source_uri'] === '',
+        'Signed input URL was truncated or used as a storage key');
+    check($result['status'] === Task::STATUS_SUCCESS && $result['reference_id'] === 'minidrama:123' && $result['charged_points'] === 9.0
+        && str_ends_with($result['video_url'], '?signed'), 'Successful edit did not settle or return its signed output');
+    balance(86);
+
+    $failure = editController($app, 'POST', ['videos' => [$two, $one]])->submit()->getData()['data'];
+    check($failure['subtitle_mode'] === null && $failure['reference_id'] === null, 'Unexpected default subtitles or project reference');
+    balance(77);
+    end(LightMqService::$messages)->handle();
+    $track = ImsClient::$submissions[1]['VideoTracks'][0]['VideoTrackClips'];
+    check(array_column($track, 'MediaURL') === [$two, $one]
+        && !isset($track[0]['Effects']) && !isset($track[1]['Effects']), 'Unexpected video order or default subtitles');
+    ImsClient::$failJob = true;
+    Task::where('id', $failure['id'])->update(['next_poll_time' => 0]);
+    $result = editController($app, 'GET', ['id' => $failure['id']])->status()->getData()['data'];
+    check($result['status'] === Task::STATUS_FAILED && $result['video_url'] === ''
+        && $result['error_code'] === 'ASR_FIXTURE_FAILED' && $result['charged_points'] === 0.0, 'Failed edit did not release billing');
+    balance(86);
+    echo "PASS standalone video edit: one clip, optional IMS ASR, ordered clips, ownership, and settlement\n";
 }
