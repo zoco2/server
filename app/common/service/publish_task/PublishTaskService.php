@@ -286,6 +286,40 @@ final class PublishTaskService
             ->createShare($content);
     }
 
+    /** Validate the employee link and reuse the video already assigned for this round. */
+    public static function kuaishouVideo(string $token): array
+    {
+        $context = self::noticeContext($token);
+        if ($context === null) {
+            throw new InvalidArgumentException('任务链接无效或已不可用');
+        }
+        [$task, , $runId, $staffId] = $context;
+        if (!in_array('kuaishou', json_decode($task->platforms, true, flags: JSON_THROW_ON_ERROR), true)) {
+            throw new InvalidArgumentException('此任务未选择快手');
+        }
+
+        $tenantId = (int)request()->tenantId;
+        $userId = (int)$task->user_id;
+        $materials = PublishTaskMaterialService::readExisting($tenantId, $userId, $runId, $staffId, 'kuaishou');
+        if (empty($materials['video']['url'])) {
+            throw new InvalidArgumentException('快手网页发布需要已领取的视频素材');
+        }
+
+        $caption = trim((string)($materials['copy']['text'] ?? ''));
+        if ($caption === '') {
+            $caption = trim((string)($materials['video']['title'] ?? '')) ?: '任务视频';
+        }
+        $topic = trim((string)($materials['topic']['text'] ?? ''), "# \t\n\r\0\x0B");
+        if ($topic !== '') {
+            $caption .= ' #' . $topic;
+        }
+
+        return [
+            'tenant_id' => $tenantId, 'user_id' => $userId, 'run_id' => $runId, 'staff_id' => $staffId,
+            'materials' => $materials, 'caption' => mb_substr($caption, 0, 500),
+        ];
+    }
+
     private static function noticeContext(string $token): ?array
     {
         $tenantId = (int)(request()->tenantId ?? 0);

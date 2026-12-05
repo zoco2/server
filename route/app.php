@@ -11,6 +11,20 @@
 use think\facade\Console;
 use think\facade\Route;
 
+Route::get('kuaishou/oauth/callback', function () {
+    $headers = ['Cache-Control' => 'no-store', 'Referrer-Policy' => 'no-referrer'];
+    try {
+        $request = request();
+        $host = \app\common\service\tenant\TenantUrlService::normalizeHost(
+            (string)$request->server('HTTP_HOST', $request->host())
+        );
+        $target = \app\common\service\publish_task\KuaishouTaskPublishService::callbackTarget($request->get(false), $host);
+        return redirect($target)->header($headers);
+    } catch (\Throwable) {
+        return response('快手授权未完成，请返回任务页重试', 400, $headers + ['Content-Type' => 'text/plain; charset=utf-8']);
+    }
+});
+
 // End-user H5 OAuth: WeChat validates the component platform's web domain.
 // Keep its state/cookies/tickets separate from account-management authorization.
 Route::get('wechat/official-oauth/authorize', function () {

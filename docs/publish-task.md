@@ -43,3 +43,11 @@ Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结
 升级脚本为 `upgrade/20261125_publish_task_material_assignment.sql`。执行记录表继续管理通知。新增的 `publish_task_material_assignment` 表按租户、执行轮次、员工和平台唯一保存分配结果，四类作品以稳定标识记录。分配记录提交后计为使用一次，同平台重试读取已有记录。抖音签名接口 `POST /api/publish_task/douyinShare` 读取该平台已分配的作品，使用平台配置的抖音应用凭据签名并返回 `data.schema`。已分配的文案与标签分别填入 `title` 和 `hashtag_list`，图文投稿中的文字是否带入以抖音客户端的表现为准。
 
 `POST /api/publish_task/materialUsage` 需要登录，接收 `type` 和当页作品的 `refs`，返回以作品标识为键的 `counts` 和 `limits`。使用次数来自分配明细，上限取作品当前分组的 `max_uses`，0 表示不限。达到上限的作品退出后续随机池。
+
+## 快手网站应用发布
+
+快手视频任务复用平台的快手应用配置。员工在任务页领取素材后授权快手账号，回到任务页核对账号、视频和文案，勾选确认同步后提交。快手受理后异步处理，最终状态可在快手作品列表查看。图片任务继续使用系统分享。
+
+部署时执行 `upgrade/20261205_kuaishou_task_publish.sql` 并部署配套的 PC 任务页。快手网站应用需开通 `user_info` 和 `user_video_publish`。多个租户域共用网站应用时，在 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN` 设置快手开放平台登记的 HTTPS 域，回调路径为 `/kuaishou/oauth/callback`。此入口将浏览器送回发起授权的租户任务页。未配置回调域时，单域部署可以使用租户域名下的 HTTPS `/page/publish-task/{token}`；该域名须与快手网站应用设置匹配。多实例部署需要共用授权缓存。服务器需提供 FFmpeg 以从视频提取封面。
+
+同一员工同一轮任务只允许一次已受理的提交。遇到快手未返回明确结果的情况，先到快手作品列表核对，避免重复发布。相关文档见 [网站应用授权](https://open.kuaishou.com/platformDocs/develop/web-app) 和 [创建视频](https://open.kuaishou.com/platformDocs/openAbility/contentManagement/createAVideo)。
