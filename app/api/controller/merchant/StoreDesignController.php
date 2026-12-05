@@ -50,10 +50,10 @@ class StoreDesignController extends BaseApiController
             if ($platform === 'kuaishou') {
                 $result = ['video' => $video];
             } elseif ($platform === 'douyin') {
-                $result = DouyinH5ShareService::forTenant($tenantId)->createShare(['video_path' => $video['url']]);
+                $result = (new DouyinH5ShareService())->createShare(['video_path' => $video['url']]);
                 $result = ['schema' => $result['schema']];
             } else {
-                $result = XiaohongshuH5ShareService::forTenant($tenantId)->createShare(['type' => 'video', 'video' => $video['url']]);
+                $result = (new XiaohongshuH5ShareService())->createShare(['type' => 'video', 'video' => $video['url']]);
             }
             return $this->data($result)->header(['Cache-Control' => 'private, no-store']);
         } catch (ShareServiceException $e) {
