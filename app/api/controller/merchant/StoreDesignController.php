@@ -24,7 +24,7 @@ class StoreDesignController extends BaseApiController
             return $this->fail('请使用 POST 请求');
         }
         $platform = $this->request->post('platform');
-        $features = ['douyin' => 'video_douyin', 'xiaohongshu' => 'video_xiaohongshu'];
+        $features = StoreDesignLogic::VIDEO_FEATURES;
         if (!is_string($platform) || !isset($features[$platform])) {
             return $this->fail('不支持的投稿平台');
         }
@@ -42,11 +42,14 @@ class StoreDesignController extends BaseApiController
         }
 
         try {
-            $video = PublishTaskMaterialService::pickDefaultVideo($tenantId, $ownerId);
+            $groupId = (int)($storefront['storefront']['video_group_ids'][$features[$platform]] ?? 0);
+            $video = PublishTaskMaterialService::pickStorefrontVideo($tenantId, $ownerId, $groupId);
             if (empty($video['url'])) {
-                return $this->fail('默认成片组暂无可投稿的视频');
+                return $this->fail('该入口的成片组暂无可投稿的视频');
             }
-            if ($platform === 'douyin') {
+            if ($platform === 'kuaishou') {
+                $result = ['video' => $video];
+            } elseif ($platform === 'douyin') {
                 $result = DouyinH5ShareService::forTenant($tenantId)->createShare(['video_path' => $video['url']]);
                 $result = ['schema' => $result['schema']];
             } else {

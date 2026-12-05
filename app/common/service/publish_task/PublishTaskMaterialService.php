@@ -264,14 +264,13 @@ final class PublishTaskMaterialService
         return $groups;
     }
 
-    public static function pickDefaultVideo(int $tenantId, int $userId): ?array
+    public static function pickStorefrontVideo(int $tenantId, int $userId, int $groupId): ?array
     {
-        return Db::transaction(static fn() => self::pick(
-            ['tenant_id' => $tenantId, 'user_id' => $userId],
-            'video',
-            ['id' => 0, 'active' => true, 'max_uses' => 0],
-            new PublishTaskMediaPool($tenantId, $userId)
-        ));
+        $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
+        return Db::transaction(static function () use ($owner, $tenantId, $userId, $groupId): ?array {
+            $group = self::lockGroups($owner, ['video' => $groupId])['video'];
+            return self::pick($owner, 'video', $group, new PublishTaskMediaPool($tenantId, $userId));
+        });
     }
 
     private static function pick(array $owner, string $type, array $group, PublishTaskMediaPool $media): ?array
