@@ -39,9 +39,6 @@ class LlmController extends BaseApiController
                 return json(['error' => '门店文案请求参数无效'], 400);
             }
             $experience = trim($experience);
-            if (str_starts_with($feature, 'review_') && $experience === '') {
-                return json(['error' => '请先填写一句你实际体验过的内容'], 422);
-            }
             try {
                 $messages = StoreDesignLogic::storefrontReviewMessages((int)$storeId, $feature, trim($previous), $experience);
             } catch (InvalidArgumentException $exception) {
