@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace app\api\controller;
 
+use app\api\logic\merchant\StoreDesignLogic;
 use app\common\service\model_hub\ModelHubChatClient;
 use Exception;
 use InvalidArgumentException;
 use think\response\Json;
+use Throwable;
 
 class LlmController extends BaseApiController
 {
@@ -21,13 +23,34 @@ class LlmController extends BaseApiController
             return json(['error' => '仅支持 POST 请求'], 405)->header(['Allow' => 'POST']);
         }
 
-        $prompt = $this->request->post('prompt');
-        if (!is_string($prompt) || trim($prompt) === '' || strlen($prompt) > 24000) {
-            return json(['error' => 'prompt 必须是非空文本，且最多 24000 字节'], 400);
-        }
-
-        if (preg_match('//u', $prompt) !== 1) {
-            return json(['error' => 'prompt 必须使用有效的 UTF-8 编码'], 400);
+        $payload = $this->request->post();
+        if (array_key_exists('store_id', $payload) || array_key_exists('feature', $payload) || array_key_exists('previous_draft', $payload)) {
+            $storeId = $payload['store_id'] ?? null;
+            $feature = $payload['feature'] ?? null;
+            $previous = $payload['previous_draft'] ?? '';
+            if ((!is_int($storeId) && !is_string($storeId))
+                || filter_var($storeId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false
+                || !is_string($feature) || !preg_match('/^[a-z_]{1,40}$/D', $feature)
+                || !is_string($previous) || strlen($previous) > 6000 || preg_match('//u', $previous) !== 1
+                || array_key_exists('prompt', $payload)) {
+                return json(['error' => '门店文案请求参数无效'], 400);
+            }
+            try {
+                $messages = StoreDesignLogic::storefrontReviewMessages((int)$storeId, $feature, trim($previous));
+            } catch (InvalidArgumentException $exception) {
+                return json(['error' => '此门店的文案入口暂不可用'], 404);
+            } catch (Throwable $exception) {
+                return json(['error' => '门店文案资料读取失败'], 503);
+            }
+        } else {
+            $prompt = $payload['prompt'] ?? null;
+            if (!is_string($prompt) || trim($prompt) === '' || strlen($prompt) > 24000) {
+                return json(['error' => 'prompt 必须是非空文本，且最多 24000 字节'], 400);
+            }
+            if (preg_match('//u', $prompt) !== 1) {
+                return json(['error' => 'prompt 必须使用有效的 UTF-8 编码'], 400);
+            }
+            $messages = [['role' => 'user', 'content' => trim($prompt)]];
         }
 
         try {
@@ -39,7 +62,6 @@ class LlmController extends BaseApiController
             return json(['error' => 'ModelHub 直连渠道未配置'], 503);
         }
 
-        $messages = [['role' => 'user', 'content' => trim($prompt)]];
         if ($this->request->header('accept') === 'application/x-ndjson') {
             $this->streamText($client, $messages);
         }
