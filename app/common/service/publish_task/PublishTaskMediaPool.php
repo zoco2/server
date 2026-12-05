@@ -30,6 +30,13 @@ final class PublishTaskMediaPool
         $kind = $type === 'video' ? 'video' : 'image';
 
         $refs = [];
+        if (isset($tables[$prefix . 'tenant_file'])) {
+            $page = 1;
+            do {
+                $uploads = WorkspaceAssetService::finishedUploads($this->tenantId, $this->userId, $kind, 0, $page, 100);
+                array_push($refs, ...array_column($uploads['lists'], 'ref'));
+            } while ($page++ * 100 < $uploads['count']);
+        }
 
         if ($type === 'video' && isset($tables[$prefix . 'smart_edit_task'])) {
             $films = SmartEditTask::where('user_id', $this->userId)->where('status', SmartEditTask::STATUS_SUCCESS)

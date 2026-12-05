@@ -37,7 +37,7 @@ class UploadService
      * @author 段誉
      * @date 2021/12/29 16:30
      */
-    public static function image($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/images')
+    public static function image($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/images', string $uploadOrigin = 'local')
     {
         try {
             // 租户端文件配置默认获取平台端
@@ -81,7 +81,7 @@ class UploadService
             ];
             if (!AdminTerminalEnum::isPlatform()) {
                 $fileData['tenant_id'] = self::tenantUploadTenantId();
-                $fileData['upload_origin'] = 'local';
+                $fileData['upload_origin'] = $uploadOrigin;
             }
             $file = (AdminTerminalEnum::isPlatform() ? new File() : new TenantFile())->create($fileData);
 
@@ -111,7 +111,7 @@ class UploadService
      * @author 段誉
      * @date 2021/12/29 16:32
      */
-    public static function video($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/video')
+    public static function video($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/video', string $uploadOrigin = 'local')
     {
         try {
             // 租户端文件配置默认获取平台端
@@ -156,7 +156,7 @@ class UploadService
             ];
             if (!AdminTerminalEnum::isPlatform()) {
                 $fileData['tenant_id'] = self::tenantUploadTenantId();
-                $fileData['upload_origin'] = 'local';
+                $fileData['upload_origin'] = $uploadOrigin;
             }
             $file = (AdminTerminalEnum::isPlatform() ? new File() : new TenantFile())->create($fileData);
 
@@ -186,7 +186,7 @@ class UploadService
      * @author dw
      * @date 2023/06/26
      */
-    public static function file($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/file')
+    public static function file($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/file', string $uploadOrigin = 'local')
     {
         try {
             // 租户端文件配置默认获取平台端
@@ -231,7 +231,7 @@ class UploadService
             ];
             if (!AdminTerminalEnum::isPlatform()) {
                 $fileData['tenant_id'] = self::tenantUploadTenantId();
-                $fileData['upload_origin'] = 'local';
+                $fileData['upload_origin'] = $uploadOrigin;
             }
             $file = (AdminTerminalEnum::isPlatform() ? new File() : new TenantFile())->create($fileData);
 
