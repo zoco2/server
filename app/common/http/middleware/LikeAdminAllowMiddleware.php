@@ -78,6 +78,9 @@ class LikeAdminAllowMiddleware
         // resolution, otherwise the configured platform host is rendered as a
         // tenant-domain 404 before the relay route can run.
         $normalizedPath = trim($request->pathinfo(), '/');
+        if ($normalizedPath === 'kuaishou/oauth/callback' && $request->isGet()) {
+            return $next($request);
+        }
         // 中心站点接收 Model Hub 原始回调，签名由对应控制器验证。
         if ($normalizedPath === 'api/v1.model_hub/notify' && $request->isPost()) {
             return $next($request);

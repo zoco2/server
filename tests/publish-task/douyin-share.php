@@ -5,6 +5,7 @@ declare(strict_types=1);
 use app\api\controller\PublishTaskController;
 use app\common\service\douyin\DouyinCredentialCache;
 use app\common\service\douyin\DouyinH5ShareService;
+use app\common\service\publish_task\KuaishouTaskPublishService;
 use app\common\service\publish_task\PublishTaskMaterialService;
 use app\common\service\publish_task\PublishTaskService;
 use app\common\service\share\PlatformShareConfigService;
@@ -58,7 +59,8 @@ Db::execute('CREATE TABLE test_work_item (id INTEGER PRIMARY KEY, tenant_id INTE
     group_id INTEGER, source_ref TEXT, delete_time INTEGER)');
 Db::execute('CREATE TABLE test_publish_task_material_assignment (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
     run_id INTEGER, staff_id INTEGER, platform TEXT, video_ref TEXT, finished_image_ref TEXT, copy_ref TEXT, topic_ref TEXT,
-    materials TEXT, create_time INTEGER, UNIQUE(tenant_id, run_id, staff_id, platform))');
+    materials TEXT, create_time INTEGER, kuaishou_publish_status TEXT DEFAULT \'\', kuaishou_photo_id TEXT DEFAULT \'\',
+    UNIQUE(tenant_id, run_id, staff_id, platform))');
 foreach (['video' => 'uploads/clip.mp4', 'finished_image' => 'uploads/photo.jpg'] as $kind => $uri) {
     $id = $kind === 'video' ? 4 : 5;
     Db::name('tenant_file')->insert([
@@ -173,9 +175,41 @@ try {
     check($assignments->count() === 3, 'Repeat picture signature does not allocate or charge again');
 
     $request->withPost(['token' => $token]);
+    check(str_contains($controller->kuaishouAuthorize()->getData()['msg'], '已领取的视频素材'),
+        'Kuaishou website authorization needs a video assignment and does not allocate another one');
+    check($assignments->count() === 3, 'Kuaishou authorization does not consume a material');
+    $request->withPost(['token' => $token, 'confirm' => 'true']);
+    check(str_contains($controller->kuaishouPublish()->getData()['msg'], '请先确认'),
+        'Kuaishou requires a boolean confirmation from the task page');
+    Db::name('publish_task_material_assignment')->insert([
+        'tenant_id' => 1, 'user_id' => 2, 'run_id' => 7, 'staff_id' => 3, 'platform' => 'kuaishou',
+        'video_ref' => $douyin['video']['ref'], 'materials' => json_encode($douyin, JSON_THROW_ON_ERROR),
+        'kuaishou_publish_status' => 'accepted', 'kuaishou_photo_id' => 'fixture-photo',
+    ]);
+    check(PublishTaskService::kuaishouVideo($token)['materials']['video']['url'] === 'https://tenant.example/uploads/clip.mp4',
+        'Kuaishou video is resolved from the existing assignment');
+    $afterSubmit = $controller->kuaishouAuthorize()->getData();
+    check($afterSubmit['code'] === 0 && str_contains($afterSubmit['msg'], '本次任务已提交快手'),
+        'An accepted Kuaishou task is not submitted again');
+    Env::set(['kuaishou' => ['oauth_callback_origin' => 'https://oauth.example']]);
+    $state = str_repeat('a', 48);
+    $returnUrl = 'https://tenant.example/page/publish-task/' . rawurlencode($token);
+    Cache::set('publish_task:kuaishou:state:' . $state, ['return_url' => $returnUrl], 60);
+    $callbackInput = ['state' => $state, 'code' => 'provider&code', 'return_url' => 'https://arbitrary.example/'];
+    $target = KuaishouTaskPublishService::callbackTarget($callbackInput, 'oauth.example');
+    check($target === $returnUrl . '?state=' . $state . '&code=provider%26code',
+        'The fixed callback only redirects to the cached task URL and encodes the provider code');
+    try {
+        KuaishouTaskPublishService::callbackTarget($callbackInput, 'arbitrary.example');
+        throw new RuntimeException('Kuaishou callback must reject unexpected hosts');
+    } catch (InvalidArgumentException $e) {
+        check(str_contains($e->getMessage(), '回调域名'), 'Unexpected callback host denied');
+    }
+
+    $request->withPost(['token' => $token]);
     Db::name('user_asset_state')->insert(['tenant_id' => 1, 'user_id' => 2, 'asset_ref' => 'upload:result:4', 'hidden_at' => 100]);
     $expectError('素材已移除或不可访问');
-    check($assignments->count() === 3, 'Removing media does not redraw an assignment');
+    check($assignments->count() === 4, 'Removing media does not redraw an assignment');
     $request->tenantId = 2;
     $expectError('任务链接无效');
     $request->tenantId = 1;
