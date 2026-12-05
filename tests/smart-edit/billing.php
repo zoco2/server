@@ -326,9 +326,13 @@ namespace {
     balance(86);
     end(LightMqService::$messages)->handle();
     $track = ImsClient::$submissions[0]['VideoTracks'][0]['VideoTrackClips'];
+    $portraitAsr = [
+        'Type' => 'AI_ASR', 'Font' => 'AlibabaPuHuiTi', 'FontSize' => 75, 'FontColor' => '#ffffff',
+        'Alignment' => 'TopCenter', 'Y' => 0.84, 'Outline' => 2, 'OutlineColour' => '#000000',
+    ];
     check(count($track) === 1 && $track[0]['MediaURL'] === $one
         && $track[0]['In'] === 0.5 && (float)$track[0]['Out'] === 2.0
-        && $track[0]['Effects'] === [['Type' => 'AI_ASR']], 'Wrong ASR timeline sent to IMS');
+        && $track[0]['Effects'] === [$portraitAsr], 'Wrong ASR timeline sent to IMS');
     Task::where('id', $jobId)->update(['next_poll_time' => 0]);
     $result = editController($app, 'GET', ['id' => $jobId])->status()->getData()['data'];
     $detail = Tasks::decorateRows([Task::findOrFail($jobId)->toArray()])[0];
@@ -351,5 +355,22 @@ namespace {
     check($result['status'] === Task::STATUS_FAILED && $result['video_url'] === ''
         && $result['error_code'] === 'ASR_FIXTURE_FAILED' && $result['charged_points'] === 0.0, 'Failed edit did not release billing');
     balance(86);
-    echo "PASS standalone video edit: one clip, optional IMS ASR, ordered clips, ownership, and settlement\n";
+    $multi = editController($app, 'POST', [
+        'videos' => [$one, $two], 'subtitle_mode' => 'AI_ASR', 'aspect_ratio' => '16:9',
+    ])->submit()->getData();
+    check($multi['code'] === 1 && $multi['data']['subtitle_mode'] === 'AI_ASR', 'Multi-clip edit with ASR was not queued');
+    balance(77);
+    end(LightMqService::$messages)->handle();
+    $track = ImsClient::$submissions[2]['VideoTracks'][0]['VideoTrackClips'];
+    $landscapeAsr = array_replace($portraitAsr, ['FontSize' => 42]);
+    check(array_column($track, 'MediaURL') === [$one, $two]
+        && array_column($track, 'Effects') === [[$landscapeAsr], [$landscapeAsr]],
+        'Both inputs must carry correctly styled ASR in clip order');
+    ImsClient::$failJob = false;
+    Task::where('id', $multi['data']['id'])->update(['next_poll_time' => 0]);
+    $result = editController($app, 'GET', ['id' => $multi['data']['id']])->status()->getData()['data'];
+    check($result['status'] === Task::STATUS_SUCCESS && $result['charged_points'] === 9.0,
+        'Multi-clip edit with ASR did not settle');
+    balance(77);
+    echo "PASS standalone video edit: single and multiple clips, optional IMS ASR, order, ownership, and settlement\n";
 }
