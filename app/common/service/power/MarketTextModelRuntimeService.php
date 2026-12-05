@@ -53,7 +53,7 @@ class MarketTextModelRuntimeService
     }
 
     /** Public requests have no user account. Use the configured market transport directly. */
-    public static function generatePublicText(array $model, string $prompt): string
+    public static function generatePublicText(array $model, string $prompt, ?callable $onEvent = null): string
     {
         $result = self::request(
             $model,
@@ -61,7 +61,7 @@ class MarketTextModelRuntimeService
             '',
             1024,
             [],
-            null,
+            $onEvent,
             60
         );
 

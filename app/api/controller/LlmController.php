@@ -38,6 +38,10 @@ class LlmController extends BaseApiController
             return json(['error' => '当前站点暂无可用文本模型'], 503);
         }
 
+        if ($this->request->header('accept') === 'application/x-ndjson') {
+            $this->streamText($model, trim($prompt));
+        }
+
         try {
             $text = MarketTextModelRuntimeService::generatePublicText($model, trim($prompt));
         } catch (Exception $exception) {
@@ -49,5 +53,30 @@ class LlmController extends BaseApiController
         }
 
         return json(['text' => $text]);
+    }
+
+    private function streamText(array $model, string $prompt): void
+    {
+        @ini_set('zlib.output_compression', '0');
+        while (ob_get_level() > 0 && @ob_end_flush()) {}
+        header('Content-Type: application/x-ndjson; charset=utf-8');
+        header('Cache-Control: no-store, no-transform');
+        header('X-Accel-Buffering: no');
+        $send = static function (array $record): void {
+            echo json_encode($record, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+            flush();
+        };
+        $send(['started' => true]);
+        try {
+            $text = MarketTextModelRuntimeService::generatePublicText($model, $prompt, static function (string $event, array $data) use ($send): void {
+                if ($event === 'delta') {
+                    $send(['delta' => $data['delta']]);
+                }
+            });
+            $send(trim($text) === '' ? ['error' => '未收到生成文本'] : ['text' => $text]);
+        } catch (\Throwable $exception) {
+            $send(['error' => '文案生成失败，请重试。']);
+        }
+        exit;
     }
 }
