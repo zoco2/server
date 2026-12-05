@@ -135,10 +135,11 @@ final class WorkspaceAssetService
         );
     }
 
-    public static function uploads(int $tenant, int $user, int $page, $cid = null): array
+    public static function uploads(int $tenant, int $user, int $page, $cid = null, bool $includeFinished = false): array
     {
         self::identity($tenant, $user);
-        $query = TenantFile::where(['tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user, 'upload_origin' => 'local']);
+        $query = TenantFile::where(['tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user]);
+        $query->whereIn('upload_origin', $includeFinished ? ['local', 'finished'] : ['local']);
         self::scopeVisibleUploads($query);
         if ($cid !== null && $cid !== '') {
             if (!is_numeric($cid) || (int)$cid < 0) {
@@ -156,6 +157,77 @@ final class WorkspaceAssetService
         }
         $rows = $query->order('id', 'desc')->page(max(1, $page), 100)->select()->toArray();
         return ['lists' => array_map(fn($row) => self::presentUpload($row), $rows), 'has_more' => count($rows) === 100];
+    }
+
+    public static function storeFinishedUpload(int $tenant, int $user, string $kind, mixed $group, callable $upload): array
+    {
+        $groupId = self::finishedGroupId($group);
+        if ($groupId === 0) {
+            return $upload();
+        }
+        $scope = self::finishedScope($tenant, $user, $kind);
+        return Db::transaction(static function () use ($scope, $groupId, $upload) {
+            if (!Db::name('work_group')->where($scope)->where('id', $groupId)
+                ->whereNull('delete_time')->lock(true)->find()) {
+                throw new InvalidArgumentException('所选成片组不存在或不可用');
+            }
+            $file = $upload();
+            $now = time();
+            Db::name('work_item')->insert($scope + [
+                'group_id' => $groupId,
+                'source_ref' => 'upload:result:' . $file['id'],
+                'title' => $file['name'],
+                'create_time' => $now,
+                'update_time' => $now,
+            ]);
+            return $file;
+        });
+    }
+
+    public static function finishedUploads(int $tenant, int $user, mixed $kind, mixed $group, int $page, int $size): array
+    {
+        $scope = self::finishedScope($tenant, $user, $kind);
+        $groupId = self::finishedGroupId($group);
+        $query = TenantFile::where([
+            'tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user, 'upload_origin' => 'finished',
+        ]);
+        if ($kind === 'image') {
+            $query->where('type', FileEnum::IMAGE_TYPE);
+        } else {
+            $query->whereRaw('(type = 20 OR (type = 30 AND LOWER(uri) LIKE ?))', ['%.webm']);
+        }
+        if ($groupId > 0) {
+            if (!Db::name('work_group')->where($scope)->where('id', $groupId)->whereNull('delete_time')->find()) {
+                return ['lists' => [], 'count' => 0];
+            }
+            $members = Db::name('work_item')->where($scope)->where('group_id', $groupId)
+                ->whereNull('delete_time')->field('source_ref')->buildSql();
+            $query->whereRaw("CONCAT('upload:result:', id) IN " . $members);
+        } else {
+            $excluded = DefaultWorkGroup::excludedItems($scope)->field('source_ref')->buildSql();
+            $query->whereRaw("CONCAT('upload:result:', id) NOT IN " . $excluded);
+        }
+        $count = (clone $query)->count();
+        $rows = $query->order('id', 'desc')->page($page, $size)->select()->toArray();
+        return ['lists' => array_map(fn($row) => self::presentUpload($row), $rows), 'count' => $count];
+    }
+
+    private static function finishedScope(int $tenant, int $user, mixed $kind): array
+    {
+        self::identity($tenant, $user);
+        if (!in_array($kind, ['image', 'video'], true)) {
+            throw new InvalidArgumentException('成片类型无效');
+        }
+        return ['tenant_id' => $tenant, 'user_id' => $user, 'type' => $kind === 'image' ? 'finished_image' : 'video'];
+    }
+
+    private static function finishedGroupId(mixed $group): int
+    {
+        $id = filter_var($group, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($id === false) {
+            throw new InvalidArgumentException('成片组无效');
+        }
+        return $id;
     }
 
     private static function identity(int $tenant, int $user): void
@@ -216,7 +288,7 @@ final class WorkspaceAssetService
         }
         $owner = ['tenant_id'=>$tenant,'user_id'=>$user];
         if ($source === 'upload') {
-            $file = Db::name('tenant_file')->where(['tenant_id'=>$tenant,'source_id'=>$user,'id'=>(int)$id,'source'=>FileEnum::SOURCE_USER,'upload_origin'=>'local']);
+            $file = Db::name('tenant_file')->where(['tenant_id'=>$tenant,'source_id'=>$user,'id'=>(int)$id,'source'=>FileEnum::SOURCE_USER])->whereIn('upload_origin', ['local', 'finished']);
             if ($restore) $file->where('delete_time',$stamp);
             else $file->where(function($query) { $query->whereNull('delete_time')->whereOr('delete_time',0); });
             $file->update(['delete_time'=>$restore ? null : $stamp]);
@@ -266,7 +338,7 @@ final class WorkspaceAssetService
         if ($source === 'smart_edit') return WorkspaceSmartEditAssetService::owned($tenant, $user, $ref, $includeDeleted);
         if ($source === 'canvas' && $kind === 'task') return WorkspaceCanvasAssetService::owned($tenant, $user, $ref);
         if ($source === 'upload') {
-            $file = ($includeDeleted ? TenantFile::withTrashed() : TenantFile::where([]))->where(['id' => (int)$id, 'tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user, 'upload_origin' => 'local']);
+            $file = ($includeDeleted ? TenantFile::withTrashed() : TenantFile::where([]))->where(['id' => (int)$id, 'tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user])->whereIn('upload_origin', ['local', 'finished']);
             self::scopeVisibleUploads($file);
             $file = $file->find();
             return $file ? self::presentUpload($file->toArray()) : null;
@@ -311,6 +383,7 @@ final class WorkspaceAssetService
         return ['source' => 'upload', 'ref' => 'upload:result:' . $row['id'], 'raw' => [
             'id' => (int)$row['id'], 'cid' => (int)($row['cid'] ?? 0), 'title' => $row['name'], 'type' => (int)$row['type'],
             'url' => self::url($row, 'uri'), 'uri' => (string)($row['uri'] ?? ''), 'create_time' => $row['create_time'],
+            'finished_upload' => ($row['upload_origin'] ?? '') === 'finished',
         ]];
     }
 
