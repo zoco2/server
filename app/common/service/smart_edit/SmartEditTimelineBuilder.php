@@ -215,7 +215,7 @@ class SmartEditTimelineBuilder
                 ];
             }
             if ($autoSubtitles) {
-                $clip['Effects'][] = ['Type' => 'AI_ASR'];
+                $clip['Effects'][] = self::autoSubtitleEffect($outputHeight);
             }
             if (isset($transitionPlan['clip_effects'][$index])) {
                 $clip['Effects'][] = $transitionPlan['clip_effects'][$index];
@@ -298,6 +298,22 @@ class SmartEditTimelineBuilder
         }
 
         return $timeline;
+    }
+
+    /** IMS 的 AI_ASR 效果要求字号，其他样式让自动字幕在画面底部清晰可见。 */
+    private static function autoSubtitleEffect(int $outputHeight): array
+    {
+        $height = $outputHeight > 0 ? $outputHeight : 1080;
+        return [
+            'Type' => 'AI_ASR',
+            'Font' => 'AlibabaPuHuiTi',
+            'FontSize' => max(1, (int)round($height * self::SUBTITLE_FONT_SIZE / 1080)),
+            'FontColor' => '#ffffff',
+            'Alignment' => 'TopCenter',
+            'Y' => 0.84,
+            'Outline' => 2,
+            'OutlineColour' => '#000000',
+        ];
     }
 
     /**
