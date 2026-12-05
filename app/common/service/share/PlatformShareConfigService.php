@@ -9,12 +9,13 @@ use app\common\service\ConfigService;
 use InvalidArgumentException;
 use RuntimeException;
 
-/** 平台后台管理抖音与小红书分享凭据。 */
+/** 平台后台管理分享应用凭据。 */
 final class PlatformShareConfigService
 {
     private const PLATFORMS = [
         'douyin' => ['key' => 'client_key', 'secret' => 'client_secret', 'name' => '抖音'],
         'xiaohongshu' => ['key' => 'app_key', 'secret' => 'app_secret', 'name' => '小红书'],
+        'kuaishou' => ['key' => 'app_id', 'secret' => 'app_secret', 'name' => '快手', 'write_only' => true],
     ];
 
     public static function display(bool $includeSecret = false): array
@@ -32,7 +33,7 @@ final class PlatformShareConfigService
     {
         $platform = $params['platform'] ?? null;
         if (!is_string($platform) || !isset(self::PLATFORMS[$platform])) {
-            throw new InvalidArgumentException('请选择抖音或小红书');
+            throw new InvalidArgumentException('请选择有效的分享平台');
         }
         $fields = self::PLATFORMS[$platform];
         $key = self::credential($params[$fields['key']] ?? null, 128, '应用标识');
@@ -99,7 +100,7 @@ final class PlatformShareConfigService
             $fields['secret'] . '_set' => $cipher !== '',
             'configured' => $key !== '' && $secret !== '',
         ];
-        if ($includeSecret) {
+        if ($includeSecret && !($fields['write_only'] ?? false)) {
             $config[$fields['secret']] = $secret;
         }
         return $config;

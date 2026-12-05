@@ -78,6 +78,21 @@ try {
     fails(fn () => PlatformShareConfigService::save(array_replace($douyin,['client_key'=>'changed-key','client_secret'=>''])), '对应的新密钥');
     PlatformShareConfigService::save(array_replace($douyin, ['client_secret'=>'']));
     check(PlatformShareConfigService::runtime('douyin')['client_secret'] === 'platform-secret', 'Blank secret preserves configured key');
+
+    $kuaishou = ['platform' => 'kuaishou', 'app_id' => 'ks-fixture', 'app_secret' => 'ks-secret-fixture'];
+    check($display['kuaishou'] === ['app_id' => '', 'app_secret_set' => false, 'configured' => false], 'Kuaishou configuration starts empty');
+    $savedKuaishou = PlatformShareConfigService::save($kuaishou, true);
+    check($savedKuaishou === ['app_id' => 'ks-fixture', 'app_secret_set' => true, 'configured' => true], 'Kuaishou save does not return the secret');
+    $editableShare = PlatformShareConfigService::display(true);
+    check($editableShare['kuaishou'] === $savedKuaishou, 'Kuaishou detail does not return the secret');
+    check($editableShare['xiaohongshu']['app_secret'] === 'xhs-secret', 'Xiaohongshu still returns the secret to editors');
+    $storedKuaishou = Db::name('config')->where(['type' => 'social_share', 'name' => 'kuaishou'])->value('value');
+    $storedSecret = json_decode($storedKuaishou, true, flags: JSON_THROW_ON_ERROR)['app_secret'];
+    check(str_starts_with($storedSecret, 'enc:v1:'), 'Kuaishou secret is encrypted in storage');
+    fails(fn () => PlatformShareConfigService::save(array_replace($kuaishou, ['app_id' => 'other-id', 'app_secret' => ''])), '对应的新密钥');
+    PlatformShareConfigService::save(array_replace($kuaishou, ['app_secret' => '']));
+    check(PlatformShareConfigService::runtime('kuaishou')['app_secret'] === 'ks-secret-fixture', 'Blank input retains the Kuaishou secret');
+
     $history = [];
     $stack = HandlerStack::create(new MockHandler([
         new Response(200, [], json_encode(['data' => ['error_code' => 0, 'access_token' => 'mock-token', 'expires_in' => 7200]])),
