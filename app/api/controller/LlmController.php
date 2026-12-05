@@ -24,19 +24,26 @@ class LlmController extends BaseApiController
         }
 
         $payload = $this->request->post();
-        if (array_key_exists('store_id', $payload) || array_key_exists('feature', $payload) || array_key_exists('previous_draft', $payload)) {
+        $storefrontReview = (bool)array_intersect_key($payload, array_flip(['store_id', 'feature', 'previous_draft', 'experience']));
+        if ($storefrontReview) {
             $storeId = $payload['store_id'] ?? null;
             $feature = $payload['feature'] ?? null;
             $previous = $payload['previous_draft'] ?? '';
+            $experience = $payload['experience'] ?? '';
             if ((!is_int($storeId) && !is_string($storeId))
                 || filter_var($storeId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false
                 || !is_string($feature) || !preg_match('/^[a-z_]{1,40}$/D', $feature)
                 || !is_string($previous) || strlen($previous) > 6000 || preg_match('//u', $previous) !== 1
+                || !is_string($experience) || strlen($experience) > 4000 || preg_match('//u', $experience) !== 1
                 || array_key_exists('prompt', $payload)) {
                 return json(['error' => '门店文案请求参数无效'], 400);
             }
+            $experience = trim($experience);
+            if (str_starts_with($feature, 'review_') && $experience === '') {
+                return json(['error' => '请先填写一句你实际体验过的内容'], 422);
+            }
             try {
-                $messages = StoreDesignLogic::storefrontReviewMessages((int)$storeId, $feature, trim($previous));
+                $messages = StoreDesignLogic::storefrontReviewMessages((int)$storeId, $feature, trim($previous), $experience);
             } catch (InvalidArgumentException $exception) {
                 return json(['error' => '此门店的文案入口暂不可用'], 404);
             } catch (Throwable $exception) {
@@ -63,7 +70,7 @@ class LlmController extends BaseApiController
         }
 
         if ($this->request->header('accept') === 'application/x-ndjson') {
-            $this->streamText($client, $messages);
+            $this->streamText($client, $messages, $storefrontReview);
         }
 
         try {
@@ -79,11 +86,19 @@ class LlmController extends BaseApiController
         if (!is_string($text) || trim($text) === '') {
             return json(['error' => 'ModelHub 未返回生成文本'], 502);
         }
+        if ($storefrontReview && self::hasDraftPlaceholder($text)) {
+            return json(['error' => '文案包含未填写的内容，请重新生成'], 502);
+        }
 
         return json(['text' => $text]);
     }
 
-    private function streamText(ModelHubChatClient $client, array $messages): void
+    private static function hasDraftPlaceholder(string $text): bool
+    {
+        return preg_match('/\[(?:[^\]\r\n]{1,40})\]|【(?:具体|填写|待补充|此处|满意\/一般)[^】\r\n]{0,40}】|\{\{[^{}\r\n]{1,40}\}\}/u', $text) === 1;
+    }
+
+    private function streamText(ModelHubChatClient $client, array $messages, bool $storefrontReview): void
     {
         @ini_set('zlib.output_compression', '0');
         while (ob_get_level() > 0 && @ob_end_flush()) {}
@@ -97,6 +112,10 @@ class LlmController extends BaseApiController
         $send(['started' => true]);
         try {
             $text = $client->streamMessages(self::MODEL, $messages, 1024, static fn (string $delta) => $send(['delta' => $delta]));
+            if ($storefrontReview && self::hasDraftPlaceholder($text)) {
+                $send(['error' => '文案包含未填写的内容，请重新生成']);
+                exit;
+            }
             $send(trim($text) === '' ? ['error' => '未收到生成文本'] : ['text' => $text]);
         } catch (\Throwable $exception) {
             $send(['error' => '文案生成失败，请重试。']);
