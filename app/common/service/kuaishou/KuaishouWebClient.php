@@ -11,7 +11,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Throwable;
 
-/** Website OAuth and video publishing for an employee-confirmed task. */
+/** Website OAuth and video publishing for a user-confirmed submission. */
 final class KuaishouWebClient
 {
     private const ORIGIN = 'https://open.kuaishou.com';

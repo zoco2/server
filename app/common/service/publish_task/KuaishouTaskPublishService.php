@@ -7,6 +7,7 @@ namespace app\common\service\publish_task;
 use app\common\model\tenant\Tenant;
 use app\common\service\kuaishou\KuaishouWebClient;
 use app\common\service\kuaishou\KuaishouPublishUncertain;
+use app\common\service\kuaishou\KuaishouStorefrontPublishService;
 use app\common\service\share\PlatformShareConfigService;
 use app\common\service\share\ShareServiceException;
 use app\common\service\tenant\TenantUrlService;
@@ -56,7 +57,8 @@ final class KuaishouTaskPublishService
 
         $state = self::input($input, 'state', 64);
         $record = self::cached('state', $state);
-        if (empty($record['return_url'])) {
+        $returnUrl = $record['return_url'] ?? KuaishouStorefrontPublishService::callbackReturnUrl($state);
+        if (!$returnUrl) {
             throw new InvalidArgumentException('快手授权已失效');
         }
         $code = $input['code'] ?? null;
@@ -66,7 +68,8 @@ final class KuaishouTaskPublishService
         } else {
             $params['error'] = 'authorization_failed';
         }
-        return $record['return_url'] . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        return $returnUrl . (str_contains($returnUrl, '?') ? '&' : '?')
+            . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
     }
 
     public static function account(array $input): array
@@ -159,7 +162,7 @@ final class KuaishouTaskPublishService
             + ['platform' => 'kuaishou'];
     }
 
-    private static function callbackOrigin(): string
+    public static function callbackOrigin(): string
     {
         $origin = strtolower(rtrim(trim((string)env('kuaishou.oauth_callback_origin', '')), '/'));
         if ($origin !== '' && (!preg_match('#^https://[a-z0-9.-]+$#D', $origin)

@@ -14942,6 +14942,29 @@ CREATE TABLE IF NOT EXISTS `la_work_item` (
   KEY `idx_owner_group` (`tenant_id`, `user_id`, `group_id`, `type`, `delete_time`, `id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='作品库，一条成品一行';
 
+CREATE TABLE IF NOT EXISTS `la_storefront_kuaishou_session` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `tenant_id` int unsigned NOT NULL,
+  `store_id` bigint unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `group_id` bigint unsigned NOT NULL DEFAULT 0,
+  `session_hash` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `oauth_state_hash` char(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
+  `ticket_hash` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+  `video_ref` varchar(191) NOT NULL,
+  `caption` varchar(500) NOT NULL,
+  `app_id` varchar(128) NOT NULL DEFAULT '',
+  `return_url` varchar(512) NOT NULL DEFAULT '',
+  `credential` varchar(4096) NOT NULL DEFAULT '',
+  `status` varchar(16) NOT NULL DEFAULT 'prepared',
+  `photo_id` varchar(128) NOT NULL DEFAULT '',
+  `expires_at` int unsigned NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_session_hash` (`session_hash`),
+  UNIQUE KEY `uk_oauth_state_hash` (`oauth_state_hash`),
+  KEY `idx_tenant_expiry` (`tenant_id`, `expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='门店快手投稿授权会话';
+
 -- 登记平台基础配置及其保存权限。
 INSERT INTO `la_system_menu`
     (pid,type,name,icon,sort,perms,paths,component,is_show,source,source_menu_key,create_time,update_time)

@@ -51,3 +51,9 @@ Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结
 部署时执行 `upgrade/20261205_kuaishou_task_publish.sql` 并部署配套的 PC 任务页。快手网站应用需开通 `user_info` 和 `user_video_publish`。多个租户域共用网站应用时，在 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN` 设置快手开放平台登记的 HTTPS 域，回调路径为 `/kuaishou/oauth/callback`。此入口将浏览器送回发起授权的租户任务页。未配置回调域时，单域部署可以使用租户域名下的 HTTPS `/page/publish-task/{token}`；该域名须与快手网站应用设置匹配。多实例部署需要共用授权缓存。服务器需提供 FFmpeg 以从视频提取封面。
 
 同一员工同一轮任务只允许一次已受理的提交。遇到快手未返回明确结果的情况，先到快手作品列表核对，避免重复发布。相关文档见 [网站应用授权](https://open.kuaishou.com/platformDocs/develop/web-app) 和 [创建视频](https://open.kuaishou.com/platformDocs/openAbility/contentManagement/createAVideo)。
+
+## 公开门店快手投稿
+
+部署时执行 `upgrade/20261205_storefront_kuaishou_session.sql`，并部署配套 PC。门店沿用上述快手网站应用、权限和 FFmpeg。推荐在快手开放平台登记共用的 HTTPS 回调 `/kuaishou/oauth/callback`，并复用已配置的 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN`。单域直接回跳时，快手应用须允许门店页的 HTTPS 回跳地址。
+
+访客从租户子域名打开公开门店，按后台配置的快手视频成片组取片。用户授权自己的快手账号后，可查看账号和视频，再确认提交。Server 直接下载并提交选中的视频。发布会话与员工任务分开，绑定租户、门店、成片组和固定素材，确认成功后保留作品 ID 供同一会话重试查询。

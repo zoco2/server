@@ -273,6 +273,23 @@ final class PublishTaskMaterialService
         });
     }
 
+    public static function resolveStorefrontVideo(int $tenantId, int $userId, int $groupId, string $ref): ?array
+    {
+        $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
+        $group = self::lockGroups($owner, ['video' => $groupId])['video'];
+        if (!$group['active'] || ($group['max_uses'] > 0 && self::atLimit($owner, 'video', $ref, $group['max_uses']))) {
+            return null;
+        }
+        $membership = Db::name('work_item')->where($owner + ['type' => 'video', 'source_ref' => $ref])
+            ->field('group_id,delete_time')->lock(true)->find();
+        if ($membership
+            ? (int)$membership['group_id'] !== $groupId || $membership['delete_time'] !== null
+            : $groupId !== 0) {
+            return null;
+        }
+        return (new PublishTaskMediaPool($tenantId, $userId))->resolve('video', $ref);
+    }
+
     private static function pick(array $owner, string $type, array $group, PublishTaskMediaPool $media): ?array
     {
         if (!$group['active']) {
