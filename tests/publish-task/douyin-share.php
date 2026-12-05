@@ -8,7 +8,9 @@ use app\common\service\douyin\DouyinH5ShareService;
 use app\common\service\publish_task\KuaishouTaskPublishService;
 use app\common\service\publish_task\PublishTaskMaterialService;
 use app\common\service\publish_task\PublishTaskService;
+use app\common\service\publish_task\StorefrontShareMaterials;
 use app\common\service\share\PlatformShareConfigService;
+use app\common\service\share\ShareServiceException;
 use think\App;
 use think\facade\Cache;
 use think\facade\Config;
@@ -109,6 +111,56 @@ $expectError = static function (string $message) use ($call): void {
     check($response['code'] === 0 && str_contains($response['msg'], $message), 'Expected error: ' . $message);
 };
 try {
+    $storefrontGroups = ['finished_image' => 5, 'copy' => 6, 'topic' => 7];
+    $storefrontContext = ['tenant_id' => 1, 'store_id' => 5, 'user_id' => 2, 'groups' => $storefrontGroups];
+    $storefront = StorefrontShareMaterials::prepare($storefrontContext, 'douyin', null);
+    $storefrontMaterials = $storefront['materials'];
+    $shareSession = $storefront['share_session'];
+    check(array_keys($storefrontMaterials) === ['finished_image', 'copy', 'topic']
+        && $storefrontMaterials['finished_image']['url'] === 'https://tenant.example/uploads/photo.jpg'
+        && $storefrontMaterials['copy']['text'] === '可选文案'
+        && $storefrontMaterials['topic']['title'] === '#可选素材',
+        'Storefront picker uses its configured image, copy and topic groups');
+    check(PublishTaskMaterialService::pickStorefrontMaterials(2, 2, 'douyin', $storefrontGroups) === [],
+        'Storefront picker cannot access another tenant’s groups');
+    $checkSessionFailure = static function (array $context, string $platform, string $message) use ($shareSession): void {
+        try {
+            StorefrontShareMaterials::prepare($context, $platform, $shareSession);
+        } catch (ShareServiceException $error) {
+            check(str_contains($error->getMessage(), $message), 'Unexpected share session error');
+            return;
+        }
+        throw new RuntimeException('Expected share session rejection');
+    };
+    $checkSessionFailure(['store_id' => 6] + $storefrontContext, 'douyin', '会话已失效');
+    $checkSessionFailure($storefrontContext, 'xiaohongshu', '会话已失效');
+
+    $image = Db::name('tenant_file')->where('id', 5);
+    $copy = Db::name('merchant_copy')->where('id', 1);
+    $topic = Db::name('merchant_topic')->where('id', 1);
+    $member = Db::name('work_item')->where(['type' => 'finished_image', 'source_ref' => 'upload:result:5']);
+    try {
+        $image->update(['uri' => 'uploads/refreshed.jpg']);
+        $copy->update(['content' => '修改后的文案']);
+        $topic->update(['name' => '修改后的话题']);
+        $freshMaterials = $storefrontMaterials;
+        $freshMaterials['finished_image']['url'] = 'https://tenant.example/uploads/refreshed.jpg';
+        check(StorefrontShareMaterials::prepare($storefrontContext, 'douyin', $shareSession)
+            === ['materials' => $freshMaterials, 'share_session' => $shareSession],
+            'Share refresh retains the media reference, copy and topic while resolving a fresh URL');
+
+        $member->update(['group_id' => 0]);
+        $checkSessionFailure($storefrontContext, 'douyin', '选中的素材已不可用');
+        $member->update(['group_id' => 5, 'delete_time' => time()]);
+        $checkSessionFailure($storefrontContext, 'douyin', '选中的素材已不可用');
+    } finally {
+        $image->update(['uri' => 'uploads/photo.jpg']);
+        $copy->update(['content' => '可选文案']);
+        $topic->update(['name' => '可选素材']);
+        $member->update(['group_id' => 5, 'delete_time' => null]);
+    }
+    check($assignments->count() === 0, 'Storefront preparation does not create an employee assignment');
+
     check($controller->isNotNeedLogin(), 'Notification authorizes the employee without an account session');
     $request->withPost(['token' => $token]);
     check(PublishTaskService::publicDetail($token)['content'] === $input['content'], 'Task detail stays readable');

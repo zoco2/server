@@ -52,8 +52,12 @@ Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结
 
 同一员工同一轮任务只允许一次已受理的提交。遇到快手未返回明确结果的情况，先到快手作品列表核对，避免重复发布。相关文档见 [网站应用授权](https://open.kuaishou.com/platformDocs/develop/web-app) 和 [创建视频](https://open.kuaishou.com/platformDocs/openAbility/contentManagement/createAVideo)。
 
-## 公开门店快手投稿
+## 公开门店投稿
+
+装修配置 `storefront.publish_group_ids` 按入口保存素材组，支持 `video_douyin`、`video_xiaohongshu` 和 `video_kuaishou`。各入口选择视频或成品图片，可加选标题／文案组和话题标签组。组 ID 0 代表默认组。旧配置沿用 `video_group_ids`，未选组时使用默认视频组。
+
+抖音与小红书通过 `POST /api/merchant.storeDesign/videoShare` 领取素材，并在 `data.materials` 中返回预览所用的媒体、文案和话题。签名过期时，提交同一个 `share_session` 可重新签名并沿用该份素材。多实例部署使用共用缓存。抖音按任务发布的规则填入标题和话题。小红书 SDK 接收媒体，文案和话题由顾客复制后在 App 内填写。
 
 部署时执行 `upgrade/20261205_storefront_kuaishou_session.sql`，并部署配套 PC。门店沿用上述快手网站应用、权限和 FFmpeg。推荐在快手开放平台登记共用的 HTTPS 回调 `/kuaishou/oauth/callback`，并复用已配置的 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN`。单域直接回跳时，快手应用须允许门店页的 HTTPS 回跳地址。
 
-访客从租户子域名打开公开门店，按后台配置的快手视频成片组取片。用户授权自己的快手账号后，可查看账号和视频，再确认提交。Server 直接下载并提交选中的视频。发布会话与员工任务分开，绑定租户、门店、成片组和固定素材，确认成功后保留作品 ID 供同一会话重试查询。
+快手视频沿用网页登录授权。用户核对已选视频、标题和话题并确认后，Server 提交同一份素材。发布会话与员工任务分开，绑定租户、门店、成片组和固定素材，快手受理后保留作品 ID 供同一会话重试查询。快手图片与任务页一致，使用系统分享或打开素材后在 App 内发布。
