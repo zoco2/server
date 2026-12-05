@@ -228,6 +228,7 @@ class StoreDesignLogic extends BaseLogic
                 . '全文自然使用2至4个贴合内容的 Emoji，放在标题、段首或重点旁，比如用 📍 标记位置、✨ 强调亮点。'
                 . '同一个 Emoji 尽量只用一次，避免每句话都加表情。资料充足时正文150至220字。',
             'notes_dianping' => '写一篇大众点评图文。首行是短标题。资料充足时全文3至5行，直接换行，每行约8至12字。',
+            'notes_moments' => '写一条可以配图发布的微信朋友圈种草文案。像和好友分享一样，用两三句短句提到一个实际门店亮点。直接输出正文，省略标题、话题标签、营业时间和广告口号。',
             default => throw new Invalid('此门店的文案入口暂不可用'),
         };
         [$store, $config] = self::publishedStorefront($id, 'name,intro,province,city,district');
