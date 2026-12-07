@@ -287,7 +287,8 @@ class SmartEditService
             $subtitles,
             $dubbingClips,
             $transitionPlan,
-            ($shared['subtitle_mode'] ?? '') === 'AI_ASR'
+            ($shared['subtitle_mode'] ?? '') === 'AI_ASR',
+            $shared['auto_subtitle_style'] ?? []
         );
 
         $task = SmartEditTask::create([
@@ -1641,7 +1642,8 @@ class SmartEditService
         array $subtitles = [],
         array $dubbingClips = [],
         array $transitionPlan = [],
-        bool $autoSubtitles = false
+        bool $autoSubtitles = false,
+        array $autoSubtitleStyle = []
     ): array {
         return match ($editType) {
             SmartEditTask::TYPE_MERGE => SmartEditTimelineBuilder::buildMerge(
@@ -1654,7 +1656,8 @@ class SmartEditService
                 $subtitles,
                 $dubbingClips,
                 $transitionPlan,
-                $autoSubtitles
+                $autoSubtitles,
+                $autoSubtitleStyle
             ),
             default => throw new Exception('暂不支持的剪辑类型：' . $editType),
         };
