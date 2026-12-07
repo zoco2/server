@@ -178,7 +178,7 @@ final class MiniDramaTemplatePublishedMedia
         }
         $limit = match ($type) {
             FileEnum::IMAGE_TYPE => 20 * 1024 * 1024,
-            FileEnum::VIDEO_TYPE => 256 * 1024 * 1024,
+            FileEnum::VIDEO_TYPE => 500 * 1024 * 1024,
             default => 100 * 1024 * 1024,
         };
         $scratch = tempnam(sys_get_temp_dir(), 'minidrama_share_');
