@@ -39,11 +39,13 @@ final class VideoEditService
             throw new InvalidArgumentException('reference_id 必须是 160 字以内的非空字符串');
         }
 
+        $style = $subtitleMode === 'AI_ASR' ? self::subtitleStyle($input) : [];
         $clips = self::clips($videos);
         $task = SmartEditService::submitSingleTask($tenant, $user, [
             'title' => trim($title),
             'aspect_ratio' => $ratio,
             'subtitle_mode' => $subtitleMode,
+            'auto_subtitle_style' => $style,
             'reference_id' => $referenceId,
         ], $clips, ['expected_unit_points' => $expectedPoints]);
 
@@ -53,6 +55,25 @@ final class VideoEditService
     public static function status(int $tenant, int $user, int $id): array
     {
         return self::describe(SmartEditService::detail($tenant, $user, $id));
+    }
+
+    private static function subtitleStyle(array $input): array
+    {
+        $y = $input['subtitle_y_percent'] ?? null;
+        $size = $input['subtitle_font_size'] ?? null;
+        $font = $input['subtitle_font'] ?? null;
+        if ($y !== null && ((!is_int($y) && !is_float($y)) || !is_finite($y) || $y < 0 || $y > 100)) {
+            throw new InvalidArgumentException('字幕位置必须介于 0 和 100 之间');
+        }
+        if ($size !== null && (!is_int($size) || $size < 12 || $size > 120)) {
+            throw new InvalidArgumentException('字幕字号必须是 12 到 120 之间的整数');
+        }
+        $fonts = ['AlibabaPuHuiTi', 'Microsoft YaHei', 'SimSun', 'KaiTi', 'Source Han Sans CN'];
+        if ($font !== null && !in_array($font, $fonts, true)) {
+            throw new InvalidArgumentException('不支持的字幕字体');
+        }
+
+        return ['y_percent' => $y, 'font_size' => $size, 'font' => $font];
     }
 
     private static function clips(array $videos): array

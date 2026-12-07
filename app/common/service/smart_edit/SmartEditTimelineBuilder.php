@@ -189,7 +189,8 @@ class SmartEditTimelineBuilder
         array $subtitles = [],
         array $dubbingClips = [],
         array $transitionPlan = [],
-        bool $autoSubtitles = false
+        bool $autoSubtitles = false,
+        array $autoSubtitleStyle = []
     ): array {
         $clips = [];
         foreach ($items as $index => $item) {
@@ -215,7 +216,7 @@ class SmartEditTimelineBuilder
                 ];
             }
             if ($autoSubtitles) {
-                $clip['Effects'][] = self::autoSubtitleEffect($outputHeight);
+                $clip['Effects'][] = self::autoSubtitleEffect($outputHeight, $autoSubtitleStyle);
             }
             if (isset($transitionPlan['clip_effects'][$index])) {
                 $clip['Effects'][] = $transitionPlan['clip_effects'][$index];
@@ -301,16 +302,16 @@ class SmartEditTimelineBuilder
     }
 
     /** IMS 的 AI_ASR 效果要求字号，其他样式让自动字幕在画面底部清晰可见。 */
-    private static function autoSubtitleEffect(int $outputHeight): array
+    private static function autoSubtitleEffect(int $outputHeight, array $style): array
     {
         $height = $outputHeight > 0 ? $outputHeight : 1080;
         return [
             'Type' => 'AI_ASR',
-            'Font' => 'AlibabaPuHuiTi',
-            'FontSize' => max(1, (int)round($height * self::SUBTITLE_FONT_SIZE / 1080)),
+            'Font' => $style['font'] ?? 'AlibabaPuHuiTi',
+            'FontSize' => max(1, (int)round($height * ($style['font_size'] ?? self::SUBTITLE_FONT_SIZE) / 1080)),
             'FontColor' => '#ffffff',
             'Alignment' => 'TopCenter',
-            'Y' => 0.84,
+            'Y' => isset($style['y_percent']) ? min(0.9999, round($style['y_percent'] / 100, 4)) : 0.84,
             'Outline' => 2,
             'OutlineColour' => '#000000',
         ];
