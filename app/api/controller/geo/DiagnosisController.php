@@ -4,6 +4,7 @@ namespace app\api\controller\geo;
 
 use app\api\controller\BaseApiController;
 use app\common\service\geo\GeoDiagnosisService;
+use app\common\service\geo\GeoDiagnosisReportService;
 use Exception;
 
 /**
@@ -46,6 +47,32 @@ class DiagnosisController extends BaseApiController
     {
         try {
             return $this->success('诊断已提交', GeoDiagnosisService::create($this->userId, $this->request->post()), 1, 1);
+        } catch (Exception $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
+
+    public function expandQuestions()
+    {
+        try {
+            return $this->success('生成成功', GeoDiagnosisReportService::expand(
+                (int)$this->request->tenantId,
+                $this->userId,
+                $this->request->post()
+            ));
+        } catch (Exception $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
+
+    public function regenerateReport()
+    {
+        try {
+            return $this->success('生成成功', GeoDiagnosisReportService::regenerate(
+                (int)$this->request->tenantId,
+                $this->userId,
+                (int)$this->request->post('id', 0)
+            ));
         } catch (Exception $e) {
             return $this->fail($e->getMessage());
         }

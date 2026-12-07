@@ -77,6 +77,18 @@ class GeoDiagnosisService
         }
 
         $questions = self::questions($params['questions'] ?? []);
+        $coreProduct = $params['core_product'] ?? '';
+        if (!is_string($coreProduct)) {
+            throw new Exception('核心产品格式不正确');
+        }
+        $coreProduct = mb_substr(trim($coreProduct), 0, 120);
+        $intents = [];
+        foreach ((array)($params['question_items'] ?? []) as $item) {
+            if (is_array($item) && is_string($item['prompt'] ?? null)
+                && in_array($item['intent'] ?? null, ['brand', 'positive', 'negative', 'custom'], true)) {
+                $intents[trim($item['prompt'])] = $item['intent'];
+            }
+        }
         $platforms = self::platformsInput($params['platforms'] ?? []);
         $repeatCount = min(20, max(1, (int)($params['repeat_count'] ?? 1)));
         $intervalSeconds = min(3600, max(0, (int)($params['interval_seconds'] ?? 60)));
@@ -116,7 +128,7 @@ class GeoDiagnosisService
             throw new Exception('诊断价格已变更，请刷新报价后重新确认');
         }
 
-        $batchId = Db::transaction(function () use ($userId, $brand, $questions, $platforms, $repeatCount, $intervalSeconds, $screenshot, $conversationLink, $regionCode, $aliases, $title, $platformOptions, $billing, $taskRunId) {
+        $batchId = Db::transaction(function () use ($userId, $brand, $questions, $platforms, $repeatCount, $intervalSeconds, $screenshot, $conversationLink, $regionCode, $aliases, $title, $platformOptions, $billing, $taskRunId, $coreProduct, $intents) {
             $now = time();
             $batch = GeoDiagBatch::create([
                 'tenant_id' => (int)$brand['tenant_id'],
@@ -125,6 +137,7 @@ class GeoDiagnosisService
                 'merchant_brand_id' => (int)$brand['id'],
                 'title' => mb_substr($title, 0, 200),
                 'brand_name' => (string)$brand['name'],
+                'core_product' => $coreProduct === '' ? null : $coreProduct,
                 'brand_aliases_json' => self::json($aliases),
                 'question_count' => count($questions),
                 'platforms_json' => self::json($platforms),
@@ -164,6 +177,7 @@ class GeoDiagnosisService
                     'batch_id' => (int)$batch['id'],
                     'batch_item_index' => $index,
                     'prompt' => $prompt,
+                    'intent' => $intents[$prompt] ?? 'custom',
                     'platforms_json' => self::json($platforms),
                     'idempotency_key' => $idempotencyKey . '-' . $index,
                     'status' => GeoDiagRun::STATUS_PENDING,
