@@ -14,6 +14,7 @@ use app\common\service\minidrama\MiniDramaScriptGeneration;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
+use app\common\service\minidrama\MiniDramaAutoEdit;
 use app\common\service\minidrama\MiniDramaTemplateApprovals;
 use app\common\service\minidrama\MiniDramaTemplateMaterials;
 use app\common\service\minidrama\MiniDramaTemplates;
@@ -217,6 +218,25 @@ final class MinidramaController extends BaseApiController
     public function generateShotVideo(): Json
     {
         return $this->run(true, fn(int $user): array => ['job' => MiniDramaShotVideos::submit($user, $this->request->post(false))]);
+    }
+
+    public function registerAutoEdit(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaAutoEdit::register($user, $this->request->post(false)));
+    }
+
+    public function autoEditStatus(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaAutoEdit::status(
+            $user, MiniDramaLibrary::id($this->request->get('id')) ?? 0
+        ));
+    }
+
+    public function cancelAutoEdit(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaAutoEdit::cancel(
+            $user, MiniDramaLibrary::id($this->request->post('id')) ?? 0
+        ));
     }
 
     public function shotVideoStatus(): Json

@@ -190,6 +190,28 @@ final class MiniDramaShotVideos
     }
 
     /** 调用方已校验项目归属。每个分镜仅考察最新任务，包括尚在生成或失败的任务。 */
+    public static function autoEditSources(int $user, int $projectId, array $ids): array
+    {
+        $jobs = self::jobs($user)->where('project_id', $projectId)->whereIn('id', $ids)->select()->toArray();
+        $byId = array_column($jobs, null, 'id');
+        $assets = self::videoOutputs($user)->whereIn('job_id', $ids)->select()->toArray();
+        $outputs = array_column($assets, null, 'job_id');
+        $sources = [];
+        foreach ($ids as $id) {
+            $job = $byId[$id] ?? throw new InvalidArgumentException('分镜生成任务不属于当前项目');
+            $asset = $outputs[$id] ?? null;
+            $videoId = $asset['gateway_resource_id'] ?? null;
+            $state = match ($job['status']) {
+                'queued', 'in_progress' => 'waiting',
+                'completed' => ModelHubVideoClient::isVideoId($videoId)
+                    && (int)$asset['target_id'] === (int)$job['shot_id'] ? 'ready' : 'waiting',
+                default => 'failed',
+            };
+            $sources[] = ['state' => $state, 'video_id' => $videoId, 'size' => (string)$job['size']];
+        }
+        return $sources;
+    }
+
     public static function mergeSources(int $user, int $projectId, array $shotIds): array
     {
         $latest = self::jobs($user)->where('project_id', $projectId)->whereIn('shot_id', $shotIds)
@@ -283,6 +305,12 @@ final class MiniDramaShotVideos
         }
         $call = ModelHubVideoService::applyNotification(self::call($job), $event);
         self::finish($job, $call);
+        try {
+            MiniDramaAutoEdit::afterShot($user, (int)$job['project_id'], (int)$job['id']);
+        } catch (\Throwable $error) {
+            \think\facade\Log::error('[minidrama] 自动成片暂未提交，等待回调重试：' . $error->getMessage());
+            return 503;
+        }
         return ModelHubMediaSettlement::pending($call) ? 503 : 204;
     }
 
