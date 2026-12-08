@@ -13,7 +13,7 @@ use InvalidArgumentException;
 final class MiniDramaVideoReferences
 {
     private const URL_TTL_SECONDS = 3600;
-    private const KINDS = ['角色' => 'role', '商品' => 'product', '图片' => 'image'];
+    private const KINDS = ['角色' => 'role', '商品' => 'product', '图片' => 'image', '视频' => 'video', '音频' => 'audio'];
 
     public static function sources(int $user, MiniDramaProject $project, MiniDramaShot $shot): array
     {
@@ -22,24 +22,30 @@ final class MiniDramaVideoReferences
         $projectRoles = array_map('intval', (array)($values['role_ids'] ?? []));
         $projectFiles = array_map('intval', (array)($values['reference_file_ids'] ?? []));
         $projectProduct = MiniDramaLibrary::id($values['product_id'] ?? null);
-        $attached = ['role' => (array)($bindings['role_ids'] ?? []), 'image' => (array)($bindings['reference_file_ids'] ?? [])];
-        [$mentions, $aliases] = self::mentions($user, $shot, ['role' => $projectRoles, 'image' => $projectFiles,
-            'product' => $projectProduct === null ? [] : [$projectProduct]], $attached);
+        $attachedFiles = (array)($bindings['reference_file_ids'] ?? []);
+        $attached = ['role' => (array)($bindings['role_ids'] ?? [])]
+            + array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), $attachedFiles);
+        $authorized = ['role' => $projectRoles, 'product' => $projectProduct === null ? [] : [$projectProduct]]
+            + array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), $projectFiles);
+        [$mentions, $aliases] = self::mentions($user, $shot, $authorized, $attached);
         $roles = array_values(array_unique(array_intersect(
             array_merge($attached['role'], $mentions['role']), $projectRoles
         )));
         $usesProduct = ($bindings['use_product'] ?? false) === true || $mentions['product'] !== [];
         $productId = $usesProduct ? $projectProduct : null;
         $fileIds = array_values(array_unique(array_intersect(
-            array_merge($attached['image'], $mentions['image']), $projectFiles
+            array_merge($attachedFiles, $mentions['image'], $mentions['video'], $mentions['audio']), $projectFiles
         )));
         $sources = MiniDramaLibrary::videoCovers($user, $roles, $productId);
-        foreach (MiniDramaReferenceMaterials::imageFiles($user, $fileIds) as $file) {
-            $sources['image:' . $file['id']] = ['name' => (string)$file['name'], 'asset' => $file];
+        foreach (MiniDramaReferenceMaterials::generationFiles($user, $fileIds) as $file) {
+            $kind = MiniDramaReferenceMaterials::FILE_KINDS[(int)$file['type']];
+            $sources[$kind . ':' . $file['id']] = ['name' => (string)$file['name'], 'asset' => $file, 'kind' => $kind];
         }
-        foreach ($mentions['image'] as $id) {
-            if (!isset($sources['image:' . $id])) {
-                throw new InvalidArgumentException('分镜中的 @图片 引用必须是图片素材');
+        foreach (MiniDramaMaterialMentions::FILE_LABELS as $kind => $label) {
+            foreach ($mentions[$kind] as $id) {
+                if (!isset($sources[$kind . ':' . $id])) {
+                    throw new InvalidArgumentException('分镜中的 @' . $label . ' 引用必须是' . $label . '素材');
+                }
             }
         }
         foreach ($aliases as $sourceKey => $tokens) {
@@ -53,7 +59,7 @@ final class MiniDramaVideoReferences
         // 旧版模板或 AI 起草可能只保存了正文中的标记，仍按当前项目的关联校验使用范围。
         preg_match_all(MiniDramaMaterialMentions::PATTERN, (string)$shot['prompt_template'] . "\n" . (string)$shot['dialogue'],
             $matches, PREG_SET_ORDER);
-        $mentions = ['role' => [], 'product' => [], 'image' => []];
+        $mentions = array_fill_keys(self::KINDS, []);
         $aliases = [];
         $namesByKind = [];
         foreach ($matches as [$token, $label, $rawId, $name]) {
@@ -86,9 +92,9 @@ final class MiniDramaVideoReferences
             $roles = MiniDramaLibrary::scriptReferenceDetails($user, $ids, null)['role_references'];
             return array_map(static fn(array $role): string => $role['name'], $roles);
         }
-        $images = array_filter(MiniDramaReferenceMaterials::mentionDetails($user, $ids),
-            static fn(array $file): bool => $file['kind'] === 'image');
-        return array_column($images, 'name', 'id');
+        $files = array_filter(MiniDramaReferenceMaterials::mentionDetails($user, $ids),
+            static fn(array $file): bool => $file['kind'] === $kind);
+        return array_column($files, 'name', 'id');
     }
 
     public static function manifest(array $sources): array
@@ -107,28 +113,41 @@ final class MiniDramaVideoReferences
         if ($sources === []) {
             return $prompt;
         }
-        $numbers = array_flip(array_keys($sources));
+        $counts = array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), 0);
+        $markers = [];
         $aliases = [];
         $names = [];
         foreach ($sources as $key => $source) {
+            $kind = $source['kind'] ?? 'image';
+            $marker = MiniDramaMaterialMentions::FILE_LABELS[$kind] . ++$counts[$kind];
+            $markers[$key] = $marker;
             foreach ($source['mention_aliases'] ?? [] as $token) {
-                $aliases[$token] = $numbers[$key];
+                $aliases[$token] = $marker;
             }
             $name = preg_replace('/\s+/u', ' ', $source['name']) ?? '';
-            $names[] = '图片' . ($numbers[$key] + 1) . '为' . $name;
+            $names[] = $marker . '为' . $name;
         }
         $prompt = preg_replace_callback(MiniDramaMaterialMentions::PATTERN,
-            static function (array $match) use ($numbers, $aliases): string {
-                $kind = self::KINDS[$match[1]] ?? null;
-                $index = $aliases[$match[0]] ?? ($kind === null ? null : ($numbers[$kind . ':' . $match[2]] ?? null));
-                return $index === null ? $match[0] : '图片' . ($index + 1);
+            static function (array $match) use ($markers, $aliases): string {
+                $kind = self::KINDS[$match[1]];
+                return $aliases[$match[0]] ?? $markers[$kind . ':' . $match[2]] ?? $match[0];
             }, $prompt) ?? $prompt;
-        return '参考图对应：' . implode('；', $names) . "。\n" . $prompt;
+        $heading = $counts['video'] || $counts['audio'] ? '参考素材对应：' : '参考图对应：';
+        return $heading . implode('；', $names) . "。\n" . $prompt;
+    }
+
+    public static function counts(array $sources): array
+    {
+        $counts = array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), 0);
+        foreach ($sources as $source) {
+            $counts[$source['kind'] ?? 'image']++;
+        }
+        return $counts;
     }
 
     public static function urls(array $sources): array
     {
-        $urls = [];
+        $urls = array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), []);
         foreach ($sources as $source) {
             $asset = $source['asset'];
             $url = $asset instanceof MiniDramaAsset
@@ -138,9 +157,9 @@ final class MiniDramaVideoReferences
             $parts = parse_url($url);
             if (empty($parts['host']) || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
                 || isset($parts['user']) || isset($parts['pass'])) {
-                throw new InvalidArgumentException('分镜参考图片暂时无法读取，请重新选择素材');
+                throw new InvalidArgumentException('分镜参考素材暂时无法读取，请重新选择素材');
             }
-            $urls[] = $url;
+            $urls[$source['kind'] ?? 'image'][] = $url;
         }
         return $urls;
     }

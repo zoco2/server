@@ -20,6 +20,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
     public function textVideoModels(bool $includeReferenceLimits = false): array
     {
         $catalog = ModelHubCatalogService::snapshot($this);
+        if ($includeReferenceLimits && ($catalog['synced_at'] ?? 0) < time() - 300) {
+            $catalog = ModelHubCatalogService::sync($this);
+        }
         $models = [];
         foreach ($catalog['models'] as $entry) {
             $model = $entry['id'] ?? null;
@@ -37,12 +40,6 @@ final class ModelHubVideoClient extends ModelHubBillingClient
                 $sizes = array_values(array_unique(array_filter($limits['sizes'], static fn($size): bool =>
                     self::isSize($size) && ModelHubCatalogService::hasMediaQuote($catalog, 'video', $provider, $model, $size))));
                 if ($sizes !== []) {
-                    $referenceLimit = $limits['max_reference_images'] ?? 0;
-                    $referenceSizes = $includeReferenceLimits && is_int($referenceLimit) && $referenceLimit > 0
-                        && ($video['features']['reference_image'] ?? false) === true
-                        ? array_values(array_filter($sizes, static fn(string $size): bool =>
-                            ModelHubCatalogService::hasMediaQuote($catalog, 'video', $provider, $model, $size, 1)))
-                        : [];
                     $models[] = [
                         'provider' => $provider,
                         'provider_name' => is_string($offer['name'] ?? null) && $offer['name'] !== '' ? $offer['name'] : $provider,
@@ -50,14 +47,83 @@ final class ModelHubVideoClient extends ModelHubBillingClient
                         'sizes' => $sizes,
                         'min_seconds' => $limits['min_seconds'],
                         'max_seconds' => $limits['max_seconds'],
-                    ] + ($includeReferenceLimits ? [
-                        'max_reference_images' => $referenceSizes === [] ? 0 : $referenceLimit,
-                        'reference_image_sizes' => $referenceSizes,
-                    ] : []);
+                    ] + ($includeReferenceLimits ? self::referenceModelCapabilities($catalog, $provider, $model, $sizes, $video) : []);
                 }
             }
         }
         return $models;
+    }
+
+    private static function referenceModelCapabilities(array $catalog, string $provider, string $model, array $sizes, array $video): array
+    {
+        $limits = $video['limits'];
+        $features = $video['features'];
+        $capabilities = [];
+        $audioOnly = ($features['reference_audio_only'] ?? false) === true;
+        $mediaCases = [
+            'image' => [[1, 0, 0]],
+            'video' => [[0, 1, 0]],
+            'audio' => $audioOnly ? [[0, 0, 1]] : [[1, 0, 1], [0, 1, 1]],
+        ];
+        foreach ($mediaCases as $type => $cases) {
+            $limitKey = 'max_reference_' . $type . 's';
+            $maximum = $limits[$limitKey] ?? 0;
+            $eligible = [];
+            if (($features['reference_' . $type] ?? false) === true && is_int($maximum) && $maximum > 0) {
+                foreach ($sizes as $size) {
+                    foreach ($cases as $counts) {
+                        try {
+                            ModelHubCatalogService::videoReferenceSku($catalog, $provider, $model, $size, ...$counts);
+                            $eligible[] = $size;
+                            break;
+                        } catch (InvalidArgumentException | RuntimeException) {
+                            // This size and reference combination is not available for generation.
+                        }
+                    }
+                }
+            }
+            $capabilities[$limitKey] = $eligible === [] ? 0 : $maximum;
+            $capabilities['reference_' . $type . '_sizes'] = $eligible;
+        }
+        return $capabilities + [
+            'max_reference_video_seconds' => (int)($limits['max_reference_video_seconds'] ?? 0),
+            'max_combined_video_seconds' => (int)($limits['max_combined_video_seconds'] ?? 0),
+            'reference_audio_only' => $audioOnly,
+        ];
+    }
+
+    public function quoteVideo(
+        string $provider,
+        array $spec,
+        array $referenceImages = [],
+        array $referenceVideos = [],
+        array $referenceAudios = []
+    ): array {
+        $expectedSku = null;
+        if ($referenceVideos !== [] || $referenceAudios !== []) {
+            // Older versions silently ignore these JSON fields. Verify the live capability before quoting.
+            $expectedSku = ModelHubCatalogService::videoReferenceSku(
+                $this->catalog(), $provider, $spec['model'], $spec['size'],
+                count($referenceImages), count($referenceVideos), count($referenceAudios)
+            );
+        }
+        $quote = $this->quote($provider, $spec + self::referencePayload($referenceImages, $referenceVideos, $referenceAudios));
+        if ($referenceImages !== [] && ($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
+            throw new InvalidArgumentException('Model Hub 未确认参考图片，请核对所选模型或网关版本');
+        }
+        if ($expectedSku !== null && ($quote['sku_id'] !== $expectedSku['id'] || $quote['price_version'] !== $expectedSku['version'])) {
+            throw new InvalidArgumentException('Model Hub 媒体报价规格已更新，请重新报价');
+        }
+        return $quote;
+    }
+
+    private static function referencePayload(array $images, array $videos, array $audios): array
+    {
+        return array_filter([
+            'reference_images' => $images,
+            'reference_videos' => $videos,
+            'reference_audios' => $audios,
+        ]);
     }
 
     public static function isSize(mixed $size): bool
@@ -66,7 +132,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
     }
 
     public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId,
-        array $referenceImages = []): array
+        array $referenceImages = [], array $referenceVideos = [], array $referenceAudios = []): array
     {
         $headers = $this->headers() + [
             'Content-Type' => 'application/json',
@@ -81,10 +147,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             'prompt' => $prompt,
             'size' => $size,
             'seconds' => $seconds,
-        ];
-        if ($referenceImages !== []) {
-            $payload['reference_images'] = $referenceImages;
-        }
+        ] + self::referencePayload($referenceImages, $referenceVideos, $referenceAudios);
         $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode($payload, JSON_THROW_ON_ERROR), self::options());
         return $this->receipt($response, 202);
     }

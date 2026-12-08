@@ -53,7 +53,7 @@ final class MiniDramaPublishedTemplates
             $plan['example_video']['smart_edit'] = true;
         }
         foreach ($native['reference_file_ids'] ?? [] as $id) {
-            $source = self::source($tenant, $owner, (int)$id, [FileEnum::IMAGE_TYPE, FileEnum::AUDIO_TYPE], $targetTenant);
+            $source = self::source($tenant, $owner, (int)$id, array_keys(MiniDramaReferenceMaterials::FILE_KINDS), $targetTenant);
             if ($source !== null) {
                 $plan['references'][$id] = $source;
             }
@@ -276,7 +276,7 @@ final class MiniDramaPublishedTemplates
         $references = [];
         foreach ($plan['references'] as $id => $source) {
             $references[] = ['id' => (int)$id, 'name' => $source['name'],
-                'kind' => $source['type'] === FileEnum::AUDIO_TYPE ? 'audio' : 'image', 'url' => self::url($source)];
+                'kind' => MiniDramaReferenceMaterials::FILE_KINDS[(int)$source['type']], 'url' => self::url($source)];
         }
         return $result + ['roles' => array_values(array_map(self::itemPreview(...), $plan['roles'])),
             'product' => $plan['product'] === null ? null : self::itemPreview($plan['product']),
@@ -360,7 +360,8 @@ final class MiniDramaPublishedTemplates
                     throw new InvalidArgumentException('模板参考素材暂不可用');
                 }
                 $source = $plan['references'][$id];
-                $bindings[$source['type'] === FileEnum::AUDIO_TYPE ? '音频' : '图片'][$id] = [
+                $kind = MiniDramaReferenceMaterials::FILE_KINDS[(int)$source['type']];
+                $bindings[MiniDramaMaterialMentions::FILE_LABELS[$kind]][$id] = [
                     'id' => $copy, 'name' => $references[$copy]['name'],
                 ];
             }
@@ -422,7 +423,7 @@ final class MiniDramaPublishedTemplates
 
     private static function rewrite(string $text, array $bindings): string
     {
-        return preg_replace_callback('/@(角色|商品|图片|音频)\h*「([1-9]\d*)·[^」\r\n]*」/u', static function (array $match) use ($bindings): string {
+        return preg_replace_callback(MiniDramaMaterialMentions::PATTERN, static function (array $match) use ($bindings): string {
             $target = $bindings[$match[1]][$match[2]] ?? null;
             if ($target === null) {
                 return $match[0];

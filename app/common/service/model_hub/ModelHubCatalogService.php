@@ -94,6 +94,55 @@ final class ModelHubCatalogService
         }
     }
 
+    public static function videoReferenceSku(
+        array $snapshot,
+        string $provider,
+        string $model,
+        string $size,
+        int $imageCount,
+        int $videoCount,
+        int $audioCount
+    ): array {
+        $variant = self::VIDEO_VARIANTS[$provider][$size] ?? null;
+        if ($variant === null || !ModelHubBillingClient::isRoute($provider, $model)) {
+            throw new InvalidArgumentException('Model Hub 视频规格无效');
+        }
+
+        foreach ($snapshot['models'] as $entry) {
+            if (($entry['id'] ?? null) !== $model) {
+                continue;
+            }
+            foreach ((array)($entry['providers'] ?? []) as $offer) {
+                if (($offer['id'] ?? null) !== $provider || !in_array('video', (array)($offer['capabilities'] ?? []), true)) {
+                    continue;
+                }
+                $metadata = $offer['model_metadata']['video'] ?? [];
+                $limits = $metadata['limits'] ?? [];
+                $features = $metadata['features'] ?? [];
+                if (!in_array($size, (array)($limits['sizes'] ?? []), true)) {
+                    throw new InvalidArgumentException('所选 Model Hub 模型不支持此视频尺寸');
+                }
+                foreach (['image' => [$imageCount, '图片'], 'video' => [$videoCount, '视频'], 'audio' => [$audioCount, '音频']] as $type => [$count, $label]) {
+                    $maximum = $limits['max_reference_' . $type . 's'] ?? 0;
+                    if ($count > 0 && (($features['reference_' . $type] ?? false) !== true || !is_int($maximum) || $maximum < $count)) {
+                        throw new InvalidArgumentException('所选 Model Hub 模型不支持当前参考' . $label . '数量');
+                    }
+                }
+                if ($videoCount > 0 && (int)($limits['max_reference_video_seconds'] ?? 0) < 1) {
+                    throw new InvalidArgumentException('所选 Model Hub 模型未配置参考视频时长');
+                }
+                if ($audioCount > 0 && $imageCount + $videoCount === 0 && ($features['reference_audio_only'] ?? false) !== true) {
+                    throw new InvalidArgumentException('所选 Model Hub 模型的参考音频须搭配参考图或参考视频');
+                }
+                $sku = self::pickSku($snapshot, $model, 'video', $videoCount > 0 ? $variant . '-with-video' : $variant,
+                    allowDefault: $videoCount === 0);
+                self::rates($sku, 'video', includeVideoInput: $videoCount > 0);
+                return $sku;
+            }
+        }
+        throw new InvalidArgumentException('所选 Model Hub 视频模型暂不可用');
+    }
+
     public static function quote(string $provider, array $spec, ?ModelHubBillingClient $client = null): array
     {
         $capability = $spec['capability'] ?? null;
@@ -190,7 +239,7 @@ final class ModelHubCatalogService
         throw new InvalidArgumentException('所选 Model Hub 供应商、模型或能力暂不可用');
     }
 
-    private static function pickSku(array $snapshot, string $model, string $capability, string $variant): array
+    private static function pickSku(array $snapshot, string $model, string $capability, string $variant, bool $allowDefault = true): array
     {
         $exact = null;
         $default = null;
@@ -208,7 +257,7 @@ final class ModelHubCatalogService
             }
         }
         // 公开目录可能未返回停用规则。提交时由在线报价核对该规格和版本。
-        $selected = $exact ?? $default;
+        $selected = $exact ?? ($allowDefault ? $default : null);
         if (($selected['enabled'] ?? null) !== true || !is_string($selected['id'] ?? null) || $selected['id'] === ''
             || !is_int($selected['version'] ?? null) || $selected['version'] < 1) {
             throw new RuntimeException('所选 Model Hub 模型或规格暂无可用报价');
@@ -216,9 +265,12 @@ final class ModelHubCatalogService
         return $selected;
     }
 
-    private static function rates(array $sku, string $capability): array
+    private static function rates(array $sku, string $capability, bool $includeVideoInput = false): array
     {
         $allowed = $capability === 'image' ? ['images', 'images_large'] : ['video_seconds', 'video_output_tokens'];
+        if ($capability === 'video' && $includeVideoInput) {
+            $allowed[] = 'upstream_video_seconds';
+        }
         $prices = [];
         foreach ((array)($sku['rates'] ?? []) as $rate) {
             $metric = $rate['metric'] ?? null;
