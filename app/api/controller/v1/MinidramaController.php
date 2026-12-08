@@ -206,7 +206,7 @@ final class MinidramaController extends BaseApiController
 
     public function videoModels(): Json
     {
-        return $this->run(false, static fn(): array => ['models' => ModelHubVideoClient::configured()->textVideoModels()]);
+        return $this->run(false, static fn(): array => ['models' => ModelHubVideoClient::configured()->textVideoModels(includeReferenceLimits: true)]);
     }
 
     public function quoteShotVideo(): Json

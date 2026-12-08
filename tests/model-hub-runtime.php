@@ -256,7 +256,8 @@ namespace {
         $spec = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         $quoteCalls[] = [$headers, $spec, $options];
         return $jsonResponse($quoteStatus, [
-            'estimated_amount_nano' => (string)$quoteNano, 'sku_id' => 'sku_' . $spec['capability'],
+            'estimated_amount_nano' => (string)$quoteNano, 'sku_id' => isset($spec['reference_videos'])
+                ? 'sku_video_480p-with-video' : 'sku_' . $spec['capability'],
             'price_version' => $quoteVersion, 'provider' => $headers['x-model-hub-provider'] ?? '',
         ] + ($acknowledgeVideoImages && isset($spec['reference_images'])
             ? ['reference_image_count' => count($spec['reference_images'])] : []));
@@ -1724,7 +1725,11 @@ PROMPT;
         $db->name('tenant_file')->insert(array_replace($file, [
             'id' => 110, 'type' => $audioType, 'name' => '独白.mp3', 'uri' => $audioUrl,
         ]));
-        $db->name('tenant_file')->insert(array_replace($file, ['id' => 111, 'type' => \app\common\enum\FileEnum::VIDEO_TYPE]));
+        $referenceVideoUrl = 'https://images.example.test/movement.mp4';
+        $db->name('tenant_file')->insert(array_replace($file, [
+            'id' => 111, 'type' => \app\common\enum\FileEnum::VIDEO_TYPE, 'name' => '运镜.mp4', 'uri' => $referenceVideoUrl,
+        ]));
+        $db->name('tenant_file')->insert(array_replace($file, ['id' => 114, 'type' => \app\common\enum\FileEnum::FILE_TYPE]));
         $db->name('tenant_file')->insert(array_replace($file, ['id' => 112, 'delete_time' => time()]));
         $db->name('tenant_file')->insert(array_replace($file, ['id' => 113, 'source' => \app\common\enum\FileEnum::SOURCE_ADMIN]));
         $referenceScript = array_replace($scriptDraft, ['name' => '剧本参考素材', 'reference_file_ids' => [110, 101, 110]]);
@@ -1732,9 +1737,9 @@ PROMPT;
         $saveReferences = static fn(array $input): array => $send($input, $token, path: $mini . 'saveScript');
         $tooManyReferences = $saveReferences(array_replace($referenceScript, ['reference_file_ids' => range(200, 230)]));
         check($tooManyReferences['code'] === 0 && str_contains($tooManyReferences['msg'], '30'), '限制项目素材总数');
-        foreach ([103, 104, 111, 112, 113, 999] as $unavailableId) {
+        foreach ([103, 104, 112, 113, 114, 999] as $unavailableId) {
             check($saveReferences(array_replace($referenceScript, ['reference_file_ids' => [110, $unavailableId]]))['code'] === 0,
-                '剧本素材必须属于本人和当前租户，且是未删除的图片或音频');
+                '剧本素材必须属于本人和当前租户，且是未删除的图片、视频或音频');
         }
         $badReferenceShot = array_replace($referenceShot, ['reference_file_ids' => [102]]);
         $previousProjectCount = $db->name('minidrama_project')->count();
@@ -1829,7 +1834,10 @@ PROMPT;
         $imageCatalog['models'] = array_merge($imageCatalog['models'], $catalog);
         $imageCatalog['skus'] = array_merge($imageCatalog['skus'], $videoSKUs);
         ModelHubCatalogService::sync();
-        check($send([], $token, 'GET', path: $mini . 'videoModels')['data']['models'] === $catalogResponse['models']
+        $miniVideoModels = $send([], $token, 'GET', path: $mini . 'videoModels')['data']['models'];
+        check(array_map(static fn(array $model): array => array_intersect_key($model, $catalogResponse['models'][0]), $miniVideoModels)
+            === $catalogResponse['models']
+            && $miniVideoModels[0]['max_reference_videos'] === 0 && $miniVideoModels[0]['max_reference_audios'] === 0
             && $send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job'] === null,
             '可在已保存的分镜上加载网关目录和空任务');
         $quoteNano = 30_000_000;
@@ -2148,6 +2156,84 @@ PROMPT;
         $earlierHistory = $loadHistory(['before_id' => $latestHistory['next_before_id']]);
         check(array_column($earlierHistory['items'], 'job_id') === [$shotJob['job_id']] && $earlierHistory['next_before_id'] === null,
             '历史分页没有遗漏或重复');
+
+        $db->name('tenant_file')->where('id', 110)->update([
+            'uri' => $audioUrl, 'storage_scope' => null, 'storage_engine' => null,
+            'storage_domain' => null, 'delete_time' => null,
+        ]);
+        $mixed = $saveReferences(array_replace($scriptDraft, [
+            'name' => '多模态分镜',
+            'reference_file_ids' => [101, 111, 110],
+            'shots' => [array_replace($secondShot, [
+                'prompt_template' => '按@视频「111·运镜.mp4」运镜，使用@音频「110·独白.mp3」，参考@图片「101·场景」。',
+                'reference_file_ids' => [111, 110, 101],
+            ])],
+        ]));
+        check($mixed['code'] === 1
+            && array_column($mixed['data']['reference_materials'], 'kind') === ['image', 'video', 'audio'],
+            '剧本保存并返回视频与音频素材类型');
+        $mixedProject = ['project_id' => $mixed['data']['id']];
+        $mixedShot = $send([], $token, 'GET', path: $mini . 'shots', query: $mixedProject)['data']['items'][0];
+        $mixedOptions = array_replace($shotOptions, $mixedProject + ['shot_id' => $mixedShot['id']]);
+        $catalogBeforeMixed = $imageCatalog;
+        $mediaModel = &$imageCatalog['models'][$videoCatalogIndex]['providers'][1]['model_metadata']['video'];
+        $mediaModel['features'] += ['reference_video' => true, 'reference_audio' => true];
+        $mediaModel['limits'] += ['max_reference_videos' => 1, 'max_reference_audios' => 1, 'max_reference_video_seconds' => 15];
+        unset($mediaModel);
+        $imageCatalog['skus'][] = $sku('video', 'shared.video', '480p-with-video', [$rate('video_seconds', 7_500_000)]);
+        ModelHubCatalogService::sync();
+
+        $mixedQuote = $send($mixedOptions, $token, path: $mini . 'quoteShotVideo');
+        $mixedAssets = [
+            'reference_images' => [$file['uri']], 'reference_videos' => [$referenceVideoUrl], 'reference_audios' => [$audioUrl],
+        ];
+        check($mixedQuote['code'] === 1 && $mixedQuote['data']['reference_image_count'] === 1
+            && $mixedQuote['data']['reference_video_count'] === 1 && $mixedQuote['data']['reference_audio_count'] === 1
+            && array_intersect_key(end($quoteCalls)[1], $mixedAssets) === $mixedAssets,
+            '带视频和音频的分镜通过实时网关按同一组参考素材报价');
+        $beforeMixedBalance = $imageBalance();
+        $replies[] = [202, 'req_mixed_shot', '', ['id' => 'vid_mixed_shot', 'status' => 'queued']];
+        $mixedReply = $send($mixedOptions + ['request_id' => 'mixed-shot-video', 'quote_key' => $mixedQuote['data']['quote_key']],
+            $token, path: $mini . 'generateShotVideo');
+        $mixedPayload = end($httpCalls)[2];
+        check($mixedReply['code'] === 1 && array_intersect_key(end($quoteCalls)[1], $mixedAssets) === $mixedAssets
+            && array_intersect_key($mixedPayload, $mixedAssets) === $mixedAssets
+            && str_contains($mixedPayload['prompt'], '按视频1运镜，使用音频1，参考图片1。'),
+            '分镜生成传同一组图片、视频及音频，提示词按素材类型分别编号');
+        $charges['vid_mixed_shot'] = $bill('vid_mixed_shot', 'req_mixed_shot', 'released', 0);
+        check($callback(['event_id' => 'evt_mixed_shot_failed', 'type' => 'video.failed', 'status' => 'failed',
+            'request_key' => end($httpCalls)[1]['idempotency-key'], 'video_id' => 'vid_mixed_shot']) === 204
+            && $imageBalance() === $beforeMixedBalance, '多模态视频失败时退回预占');
+        request()->tenantId = 2;
+        request()->userId = 2;
+        request()->source = AdminTerminalEnum::USER;
+        $canvasService = \app\common\service\model_hub\CanvasVideoService::class;
+        $canvasTarget = ['board_id' => 'board-mixed', 'node_id' => 'video-mixed'];
+        $canvasRequest = $mixedOptions + ['prompt' => '参考图片1、视频1和音频1',
+            'reference_file_ids' => [101], 'reference_video_file_ids' => [111], 'reference_audio_file_ids' => [110]];
+        $canvasOptions = $canvasService::options($canvasRequest);
+        $canvasQuote = $canvasService::quote(2, $canvasTarget, $canvasOptions);
+        check(array_intersect_key(end($quoteCalls)[1], $mixedAssets) === $mixedAssets, '画布对同一组混合参考素材报价');
+        try {
+            $invalidOptions = $canvasService::options(array_replace($canvasRequest, ['reference_video_file_ids' => [110]]));
+            $canvasService::quote(2, $canvasTarget, $invalidOptions);
+            throw new RuntimeException('参考视频接受了音频文件编号');
+        } catch (InvalidArgumentException $error) {
+            check(str_contains($error->getMessage(), '参考视频'), '画布按引用类型校验文件');
+        }
+        $beforeCanvasBalance = $imageBalance();
+        $replies[] = [202, 'req_mixed_canvas', '', ['id' => 'vid_mixed_canvas', 'status' => 'queued']];
+        $canvasCall = $canvasService::submit(2, $canvasTarget, $canvasOptions,
+            ['request_id' => 'mixed-canvas-video', 'quote_key' => $canvasQuote['quote_key']]);
+        check(!$canvasCall->isEmpty() && array_intersect_key(end($quoteCalls)[1], $mixedAssets) === $mixedAssets
+            && array_intersect_key(end($httpCalls)[2], $mixedAssets) === $mixedAssets, '画布生成与实时报价传同一组图片、视频及音频');
+        $charges['vid_mixed_canvas'] = $bill('vid_mixed_canvas', 'req_mixed_canvas', 'released', 0);
+        check($callback(['event_id' => 'evt_mixed_canvas_failed', 'type' => 'video.failed', 'status' => 'failed',
+            'request_key' => end($httpCalls)[1]['idempotency-key'], 'video_id' => 'vid_mixed_canvas']) === 204
+            && $imageBalance() === $beforeCanvasBalance, '画布混合参考生成失败退回预占');
+
+        $imageCatalog = $catalogBeforeMixed;
+        ModelHubCatalogService::sync();
 
         $db->name('tenant')->where('id', 2)->update(['point_balance' => 20]);
         $db->name('user')->where('id', 2)->update(['user_money' => 20]);

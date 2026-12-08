@@ -6,7 +6,8 @@ namespace app\common\service\minidrama;
 
 final class MiniDramaMaterialMentions
 {
-    public const PATTERN = '/@(角色|商品|图片|音频)\h*「([1-9][0-9]*)·([^」\r\n]*)」/u';
+    public const PATTERN = '/@(角色|商品|图片|视频|音频)\h*「([1-9][0-9]*)·([^」\r\n]*)」/u';
+    public const FILE_LABELS = ['image' => '图片', 'video' => '视频', 'audio' => '音频'];
 
     public static function name(string $name): string
     {

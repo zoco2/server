@@ -34,14 +34,18 @@ final class MiniDramaShotVideos
         $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
         $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
         $manifest = MiniDramaVideoReferences::manifest($sources);
-        $referenceImageCount = count($sources);
-        $quote = ModelHubCatalogService::quote($options['provider'], self::quoteSpec($options) + [
-            'reference_image_count' => $referenceImageCount,
-        ]);
+        $counts = MiniDramaVideoReferences::counts($sources);
+        $quote = $counts['video'] || $counts['audio']
+            ? self::liveQuote($options, MiniDramaVideoReferences::urls($sources))
+            : ModelHubCatalogService::quote($options['provider'], self::quoteSpec($options) + [
+                'reference_image_count' => $counts['image'],
+            ]);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
             'quote_key' => self::quoteKey($user, $options, $prompt, $quote, $manifest),
-            'reference_image_count' => $referenceImageCount,
+            'reference_image_count' => $counts['image'],
+            'reference_video_count' => $counts['video'],
+            'reference_audio_count' => $counts['audio'],
         ];
     }
 
@@ -69,11 +73,11 @@ final class MiniDramaShotVideos
         $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
         $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
         $manifest = MiniDramaVideoReferences::manifest($sources);
-        $referenceImages = MiniDramaVideoReferences::urls($sources);
+        $references = MiniDramaVideoReferences::urls($sources);
         [$webhookId] = ModelHubMediaWebhook::config();
-        $quote = self::liveQuote($options, $referenceImages);
+        $quote = self::liveQuote($options, $references);
         if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote, $manifest), $quoteKey)) {
-            throw new InvalidArgumentException('镜头、参考图片或报价已更新，请重新获取报价');
+            throw new InvalidArgumentException('镜头、参考素材或报价已更新，请重新获取报价');
         }
 
         // 报价在事务外获取。持有剧本和镜头锁时再核对文本，并一起提交任务和预占。
@@ -87,7 +91,7 @@ final class MiniDramaShotVideos
             $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
             if (MiniDramaVideoReferences::prompt(self::prompt($shot), $sources) !== $prompt
                 || MiniDramaVideoReferences::manifest($sources) !== $manifest) {
-                throw new InvalidArgumentException('镜头或参考图片已更新，请重新获取报价');
+                throw new InvalidArgumentException('镜头或参考素材已更新，请重新获取报价');
             }
             if (self::jobs($user)->where('shot_id', $options['shot_id'])->whereIn('status', self::ACTIVE_STATES)->find()) {
                 throw new InvalidArgumentException('此镜头已有生成中或待核对的任务');
@@ -118,7 +122,7 @@ final class MiniDramaShotVideos
             return self::refresh($job);
         }
         $call = ModelHubVideoService::dispatch($call, $options['provider'], $options['model'], $prompt,
-            $options['size'], $options['seconds'], $webhookId, $referenceImages);
+            $options['size'], $options['seconds'], $webhookId, $references['image'], $references['video'], $references['audio']);
         return self::finish($job, $call);
     }
 
@@ -340,17 +344,10 @@ final class MiniDramaShotVideos
         ];
     }
 
-    private static function liveQuote(array $options, array $referenceImages): array
+    private static function liveQuote(array $options, array $references): array
     {
-        $spec = self::quoteSpec($options);
-        if ($referenceImages !== []) {
-            $spec['reference_images'] = $referenceImages;
-        }
-        $quote = ModelHubVideoClient::configured()->quote($options['provider'], $spec);
-        if ($referenceImages !== [] && ($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
-            throw new RuntimeException('Model Hub 未确认参考图片，请更新网关后重试');
-        }
-        return $quote;
+        return ModelHubVideoClient::configured()->quoteVideo($options['provider'], self::quoteSpec($options),
+            $references['image'], $references['video'], $references['audio']);
     }
 
     private static function quoteKey(int $user, array $options, string $prompt, array $quote, array $manifest): string

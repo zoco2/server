@@ -12,6 +12,12 @@ use RuntimeException;
 
 final class MiniDramaReferenceMaterials
 {
+    public const FILE_KINDS = [
+        FileEnum::IMAGE_TYPE => 'image',
+        FileEnum::VIDEO_TYPE => 'video',
+        FileEnum::AUDIO_TYPE => 'audio',
+    ];
+
     /** @return list<int> */
     public static function normalizeIds(mixed $input): array
     {
@@ -29,27 +35,25 @@ final class MiniDramaReferenceMaterials
     public static function requireOwned(int $user, array $ids): void
     {
         if (count(self::files($user, $ids)) !== count($ids)) {
-            throw new InvalidArgumentException('参考素材不存在、无权使用或不是图片及音频');
+            throw new InvalidArgumentException('参考素材不存在、无权使用或不是图片、视频及音频');
         }
     }
 
     /** @return list<TenantFile> */
-    public static function imageFiles(int $user, array $ids): array
+    public static function generationFiles(int $user, array $ids): array
     {
         $files = self::files($user, $ids);
-        $images = [];
+        $ordered = [];
         foreach ($ids as $id) {
             if (!isset($files[$id])) {
                 throw new InvalidArgumentException('分镜参考素材不存在或无权使用');
             }
-            if ((int)$files[$id]['type'] === FileEnum::IMAGE_TYPE) {
-                if (trim((string)$files[$id]['uri']) === '') {
-                    throw new InvalidArgumentException('分镜参考图片不可用，请重新选择素材');
-                }
-                $images[] = $files[$id];
+            if (trim((string)$files[$id]['uri']) === '') {
+                throw new InvalidArgumentException('分镜参考素材不可用，请重新选择素材');
             }
+            $ordered[] = $files[$id];
         }
-        return $images;
+        return $ordered;
     }
 
     /** @return list<array{id:int,name:string,kind:string,url:string}> */
@@ -75,7 +79,7 @@ final class MiniDramaReferenceMaterials
             $items[] = [
                 'id' => $id,
                 'name' => (string)$file['name'],
-                'kind' => (int)$file['type'] === FileEnum::IMAGE_TYPE ? 'image' : 'audio',
+                'kind' => self::FILE_KINDS[(int)$file['type']],
                 'url' => $url,
             ];
         }
@@ -87,7 +91,7 @@ final class MiniDramaReferenceMaterials
     {
         return array_values(array_map(static fn(TenantFile $file): array => [
             'id' => (int)$file['id'], 'name' => (string)$file['name'],
-            'kind' => (int)$file['type'] === FileEnum::IMAGE_TYPE ? 'image' : 'audio',
+            'kind' => self::FILE_KINDS[(int)$file['type']],
         ], self::files($user, $ids)));
     }
 
@@ -100,7 +104,7 @@ final class MiniDramaReferenceMaterials
         $files = [];
         // TenantFile 自带当前租户及软删除范围，素材还必须由当前用户上传。
         foreach (TenantFile::where(['source' => FileEnum::SOURCE_USER, 'source_id' => $user])
-            ->whereIn('type', [FileEnum::IMAGE_TYPE, FileEnum::AUDIO_TYPE])->whereIn('id', $ids)->select() as $file) {
+            ->whereIn('type', array_keys(self::FILE_KINDS))->whereIn('id', $ids)->select() as $file) {
             $files[(int)$file['id']] = $file;
         }
         return $files;
