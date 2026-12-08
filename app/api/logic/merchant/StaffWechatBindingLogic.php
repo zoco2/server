@@ -90,7 +90,7 @@ class StaffWechatBindingLogic
     /**
      * Process only employee-binding subscribe/scan events. Null means the event is unrelated.
      */
-    public static function handleCallback(int $tenantId, string $appid, array $message): ?string
+    public static function handleCallback(?int $tenantId, string $appid, array $message): ?string
     {
         $event = strtolower(trim((string)($message['Event'] ?? '')));
         if (!in_array($event, ['subscribe', 'scan'], true)) {
@@ -112,7 +112,8 @@ class StaffWechatBindingLogic
 
         $cacheKey = self::TOKEN_PREFIX . $token;
         $binding = Cache::get($cacheKey);
-        if (!is_array($binding)
+        $tenantId ??= (int)($binding['tenant_id'] ?? 0);
+        if ($tenantId <= 0 || !is_array($binding)
             || (int)($binding['tenant_id'] ?? 0) !== $tenantId
             || !hash_equals((string)($binding['appid'] ?? ''), $appid)
             || (int)($binding['expires_at'] ?? 0) < time()) {
