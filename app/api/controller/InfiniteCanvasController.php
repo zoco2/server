@@ -133,7 +133,7 @@ class InfiniteCanvasController extends BaseApiController
 
     public function videoModels()
     {
-        return $this->respond(fn() => ['models' => ModelHubVideoClient::configured()->textVideoModels()], video: true);
+        return $this->respond(fn() => ['models' => ModelHubVideoClient::configured()->textVideoModels(includeReferenceLimits: true)], video: true);
     }
 
     public function videoQuote()

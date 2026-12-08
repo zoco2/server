@@ -17,7 +17,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
     private const VIDEO_STATES = ['queued', 'in_progress', 'completed', 'failed'];
 
     /** 公开目录按供应商分别声明规格，同一模型在不同供应商可以有不同的尺寸或时长。 */
-    public function textVideoModels(): array
+    public function textVideoModels(bool $includeReferenceLimits = false): array
     {
         $catalog = ModelHubCatalogService::snapshot($this);
         $models = [];
@@ -37,6 +37,12 @@ final class ModelHubVideoClient extends ModelHubBillingClient
                 $sizes = array_values(array_unique(array_filter($limits['sizes'], static fn($size): bool =>
                     self::isSize($size) && ModelHubCatalogService::hasMediaQuote($catalog, 'video', $provider, $model, $size))));
                 if ($sizes !== []) {
+                    $referenceLimit = $limits['max_reference_images'] ?? 0;
+                    $referenceSizes = $includeReferenceLimits && is_int($referenceLimit) && $referenceLimit > 0
+                        && ($video['features']['reference_image'] ?? false) === true
+                        ? array_values(array_filter($sizes, static fn(string $size): bool =>
+                            ModelHubCatalogService::hasMediaQuote($catalog, 'video', $provider, $model, $size, 1)))
+                        : [];
                     $models[] = [
                         'provider' => $provider,
                         'provider_name' => is_string($offer['name'] ?? null) && $offer['name'] !== '' ? $offer['name'] : $provider,
@@ -44,7 +50,10 @@ final class ModelHubVideoClient extends ModelHubBillingClient
                         'sizes' => $sizes,
                         'min_seconds' => $limits['min_seconds'],
                         'max_seconds' => $limits['max_seconds'],
-                    ];
+                    ] + ($includeReferenceLimits ? [
+                        'max_reference_images' => $referenceSizes === [] ? 0 : $referenceLimit,
+                        'reference_image_sizes' => $referenceSizes,
+                    ] : []);
                 }
             }
         }

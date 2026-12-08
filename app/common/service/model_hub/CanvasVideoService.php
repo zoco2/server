@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace app\common\service\model_hub;
 
+use app\common\enum\FileEnum;
 use app\common\model\ai\ModelHubCall;
+use app\common\model\file\TenantFile;
+use app\common\service\FileService;
 use InvalidArgumentException;
 
 final class CanvasVideoService
@@ -22,12 +25,25 @@ final class CanvasVideoService
             || $seconds === false || !is_string($prompt) || trim($prompt) === '' || strlen($prompt) > 32000) {
             throw new InvalidArgumentException('视频生成参数无效');
         }
-        return ['provider' => $provider, 'model' => $model, 'size' => $size, 'seconds' => $seconds, 'prompt' => trim($prompt)];
+        $referenceIds = $input['reference_file_ids'] ?? [];
+        if (!is_array($referenceIds) || !array_is_list($referenceIds) || count($referenceIds) > 16) {
+            throw new InvalidArgumentException('参考图片列表无效');
+        }
+        $ids = [];
+        foreach ($referenceIds as $value) {
+            $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (!(is_string($value) || is_int($value)) || $id === false || in_array($id, $ids, true)) {
+                throw new InvalidArgumentException('参考图片编号无效');
+            }
+            $ids[] = $id;
+        }
+        $options = ['provider' => $provider, 'model' => $model, 'size' => $size, 'seconds' => $seconds, 'prompt' => trim($prompt)];
+        return $ids === [] ? $options : $options + ['reference_file_ids' => $ids];
     }
 
     public static function quote(int $user, array $target, array $options): array
     {
-        $quote = self::liveQuote($options);
+        $quote = self::liveQuote($options, self::referenceImages($user, $options));
         return [
             'reserved_points' => number_format(ModelHubBillingClient::points($quote['estimated_amount_nano'], true), 2, '.', ''),
             'quote_key' => self::quoteKey($user, $target, $options, $quote),
@@ -50,6 +66,7 @@ final class CanvasVideoService
         ];
         $key = 'infinite-canvas-video:' . $requestId;
         [$webhookId] = ModelHubMediaWebhook::config();
+        $referenceImages = self::referenceImages($user, $options);
         [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, $key, $request, $target + [
             'infinite_canvas_video' => true,
             'provider' => $options['provider'],
@@ -57,8 +74,8 @@ final class CanvasVideoService
             'seconds' => $options['seconds'],
             'video_status' => 'queued',
             'request_id' => $requestId,
-        ], static function () use ($user, $target, $options, $quoteKey): array {
-            $quote = self::liveQuote($options);
+        ], static function () use ($user, $target, $options, $quoteKey, $referenceImages): array {
+            $quote = self::liveQuote($options, $referenceImages);
             if (!hash_equals(self::quoteKey($user, $target, $options, $quote), $quoteKey)) {
                 throw new InvalidArgumentException('视频参数或报价已更新，请重新报价');
             }
@@ -68,7 +85,7 @@ final class CanvasVideoService
             return ModelHubVideoService::refresh($call);
         }
         return ModelHubVideoService::dispatch($call, $options['provider'], $options['model'],
-            $options['prompt'], $options['size'], $options['seconds'], $webhookId);
+            $options['prompt'], $options['size'], $options['seconds'], $webhookId, $referenceImages);
     }
 
     public static function ownedCall(int $id, int $user, array $target): ModelHubCall
@@ -109,11 +126,44 @@ final class CanvasVideoService
         ];
     }
 
-    private static function liveQuote(array $options): array
+    private static function referenceImages(int $user, array $options): array
     {
-        return ModelHubVideoClient::configured()->quote($options['provider'], [
+        $ids = $options['reference_file_ids'] ?? [];
+        if ($ids === []) {
+            return [];
+        }
+        $files = TenantFile::where('source', FileEnum::SOURCE_USER)->where('source_id', $user)
+            ->where('type', FileEnum::IMAGE_TYPE)->whereIn('id', $ids)->select();
+        $urls = [];
+        foreach ($files as $file) {
+            $url = FileService::getFileUrlByStorage((string)$file['uri'], (string)$file['storage_scope'],
+                (string)$file['storage_engine'], (string)$file['storage_domain'], 3600);
+            $parts = parse_url($url);
+            if (!$parts || empty($parts['host']) || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
+                || isset($parts['user']) || isset($parts['pass'])) {
+                throw new InvalidArgumentException('画布参考图片暂时无法读取，请重新上传');
+            }
+            $urls[(int)$file['id']] = $url;
+        }
+        if (count($urls) !== count($ids)) {
+            throw new InvalidArgumentException('画布参考图片不存在，请重新上传');
+        }
+        return array_map(static fn(int $id): string => $urls[$id], $ids);
+    }
+
+    private static function liveQuote(array $options, array $referenceImages): array
+    {
+        $spec = [
             'capability' => 'video', 'model' => $options['model'], 'size' => $options['size'], 'seconds' => $options['seconds'],
-        ]);
+        ];
+        if ($referenceImages !== []) {
+            $spec['reference_images'] = $referenceImages;
+        }
+        $quote = ModelHubVideoClient::configured()->quote($options['provider'], $spec);
+        if ($referenceImages !== [] && ($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
+            throw new InvalidArgumentException('Model Hub 未确认参考图片，请核对所选模型或网关版本');
+        }
+        return $quote;
     }
 
     private static function quoteKey(int $user, array $target, array $options, array $quote): string
