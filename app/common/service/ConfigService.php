@@ -87,8 +87,8 @@ class ConfigService
     {
         // 初始化查询条件
         $query = ['type' => $type, 'name' => $name];
-        // 当查询的为文件存储配置时获取平台端配置
-        if($type === 'storage') {
+        // 文件存储和公众号基础配置由平台配置，菜单草稿按租户存取。
+        if ($type === 'storage' || ($type === 'oa_setting' && $name !== 'menu')) {
             $configClass = new Config();
         }else{
             // 根据是否为平台决定查询类

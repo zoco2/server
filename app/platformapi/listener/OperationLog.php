@@ -61,6 +61,11 @@ class OperationLog
             $params['app_secret'] = "******";
         }
 
+        $isOfficialAccountSetting = $request->controllerObject instanceof \app\platformapi\controller\channel\OfficialAccountSettingController;
+        if ($isOfficialAccountSetting) {
+            unset($params['token'], $params['encoding_aes_key']);
+        }
+
         //导出数据操作进行记录
         if (isset($params['export']) && $params['export'] == 2) {
             $notes .= '-数据导出';
@@ -72,11 +77,11 @@ class OperationLog
         $systemLog->admin_name = $request->adminInfo['name'] ?? '';
         $systemLog->action = $notes;
         $systemLog->account = $request->adminInfo['account'] ?? '';
-        $systemLog->url = $businessConfig ? $request->baseUrl(true) : $request->url(true);
+        $systemLog->url = ($businessConfig || $isOfficialAccountSetting) ? $request->baseUrl(true) : $request->url(true);
         $systemLog->type = $request->isGet() ? 'GET' : 'POST';
         $systemLog->params = json_encode($params, true);
         $systemLog->ip = $request->ip();
-        $systemLog->result = $businessConfig ? (string)$response->getCode() : $this->formatResult($response->getContent());
+        $systemLog->result = ($businessConfig || $isOfficialAccountSetting) ? (string)$response->getCode() : $this->formatResult($response->getContent());
         try {
             return $systemLog->save();
         } catch (\Throwable $e) {

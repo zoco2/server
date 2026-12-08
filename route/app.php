@@ -27,6 +27,36 @@ Route::get('kuaishou/oauth/callback', function () {
 
 // End-user H5 OAuth: WeChat validates the component platform's web domain.
 // Keep its state/cookies/tickets separate from account-management authorization.
+Route::rule('wechat/official-account/callback', function () {
+    $config = \app\common\service\wechat\WeChatConfigService::getOaConfig();
+    if (empty($config['app_id']) || empty($config['secret']) || empty($config['token'])) {
+        return response('公众号回调未配置', 503);
+    }
+
+    $mode = (int)\app\common\service\ConfigService::get('oa_setting', 'encryption_type', 1);
+    if ($mode !== 1) {
+        $config['aes_key'] = (string)\app\common\service\ConfigService::get('oa_setting', 'encoding_aes_key', '');
+        if ($config['aes_key'] === '') {
+            return response('公众号回调未配置', 503);
+        }
+    }
+    $config['require_encryption'] = $mode === 3;
+    $server = (new \EasyWeChat\OfficialAccount\Application($config))->getServer();
+    $server->addMessageListener('event', static function ($message, \Closure $next) use ($config) {
+        $reply = \app\api\logic\merchant\StaffWechatBindingLogic::handleCallback(null, $config['app_id'], [
+            'Event' => (string)($message['Event'] ?? ''),
+            'EventKey' => (string)($message['EventKey'] ?? ''),
+            'FromUserName' => (string)($message['FromUserName'] ?? ''),
+        ]);
+        return $reply === null ? $next($message) : ($reply === '' ? 'success' : $reply);
+    });
+
+    $result = $server->serve();
+    return response((string)$result->getBody(), $result->getStatusCode(), ['Content-Type' => $result->getHeaderLine('Content-Type') ?: 'text/plain;charset=utf-8']);
+}, 'GET|POST');
+
+// End-user H5 OAuth: WeChat validates the component platform's web domain.
+// Keep its state/cookies/tickets separate from account-management authorization.
 Route::get('wechat/official-oauth/authorize', function () {
     $service = new \app\common\service\wechat\OfficialAccountOAuthRelayService();
     try {

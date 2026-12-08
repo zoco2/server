@@ -50,6 +50,9 @@ class OfficialAccountMenuController extends BaseAdminController
      */
     public function saveAndPublish()
     {
+        if (!\app\common\service\wechat\OpenPlatformService::hasAuthorizedOfficialAccount($this->tenantId)) {
+            return $this->fail('平台公众号菜单由平台统一管理');
+        }
         $params = $this->request->post();
         $result = OfficialAccountMenuLogic::saveAndPublish($params);
         if($result) {
