@@ -119,10 +119,6 @@ class StaffController extends BaseApiController
      */
     public function syncBindTemplate()
     {
-        try {
-            return $this->data(StaffWechatBindingLogic::syncTemplate());
-        } catch (\Throwable $e) {
-            return $this->fail($e->getMessage());
-        }
+        return $this->fail('请联系平台管理员同步公众号通知模板');
     }
 }

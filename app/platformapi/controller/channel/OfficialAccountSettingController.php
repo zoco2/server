@@ -14,6 +14,7 @@
 
 namespace app\platformapi\controller\channel;
 
+use app\api\logic\merchant\StaffWechatBindingLogic;
 use app\platformapi\controller\BaseAdminController;
 use app\platformapi\logic\channel\OfficialAccountSettingLogic;
 use app\platformapi\validate\channel\OfficialAccountSettingValidate;
@@ -54,7 +55,21 @@ class OfficialAccountSettingController extends BaseAdminController
     public function getConfig()
     {
         $result = (new OfficialAccountSettingLogic())->getConfig();
-        return $this->data($result);
+        return $this->data($result + ['staff_template' => StaffWechatBindingLogic::platformTemplateStatus()]);
+    }
+
+    /** 同步平台公众号的员工通知模板。 */
+    public function syncStaffTemplate()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+        try {
+            $template = StaffWechatBindingLogic::syncPlatformTemplate((string)$this->request->post('app_id', ''));
+            return $this->data(['template_id' => $template['template_id']]);
+        } catch (\Exception $e) {
+            return $this->fail($e->getMessage());
+        }
     }
 
     /**

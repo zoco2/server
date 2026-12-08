@@ -76,11 +76,16 @@ class AuthMiddleware
         if ($modelHubCatalog || $templateApproval) {
             $accessUri = $templateApproval ? $templateUri : str_replace('_', '', $accessUri);
         }
+        $officialAccountTemplateSync = $templateUri === 'channel.officialaccountsetting/syncstafftemplate';
+        if ($officialAccountTemplateSync) {
+            $accessUri = $templateUri;
+        }
+
         // 全部路由
         $allUri = $this->formatUrl($adminAuthCache->getAllUri());
 
         // 判断该当前访问的uri是否存在，不存在无需验证
-        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !$modelHubCatalog && !$templateApproval
+        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !$modelHubCatalog && !$templateApproval && !$officialAccountTemplateSync
             && !in_array($accessUri, $allUri)) {
             return $next($request);
         }
@@ -88,7 +93,7 @@ class AuthMiddleware
         // 当前管理员拥有的路由权限
         $AdminUris = $adminAuthCache->getAdminUri() ?? [];
         $AdminUris = $this->formatUrl($AdminUris);
-        if ($templateApproval) {
+        if ($templateApproval || $officialAccountTemplateSync) {
             $AdminUris = str_replace(['_', '-'], '', $AdminUris);
         } elseif ($modelHubCatalog) {
             $AdminUris = str_replace('_', '', $AdminUris);
