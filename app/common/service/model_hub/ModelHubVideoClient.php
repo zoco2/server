@@ -115,17 +115,24 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             $key = $item['object_key'] ?? null;
             $url = $item['url'] ?? null;
             $expires = $item['expires_at'] ?? null;
-            $parts = is_string($url) && strlen($url) <= 8192 && filter_var($url, FILTER_VALIDATE_URL)
-                ? parse_url($url) : false;
             if (!in_array($id, $videoIds, true) || !is_string($key) || $key === '' || strlen($key) > 1024
-                || $parts === false || ($parts['scheme'] ?? '') !== 'https' || empty($parts['host'])
-                || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])
-                || !is_int($expires) || $expires <= time()) {
+                || !is_int($expires) || ($expires !== 0 && $expires <= time()) || !self::isPlaybackUrl($url, $expires)) {
                 continue;
             }
             $links[$id] = ['video_id' => $id, 'object_key' => $key, 'url' => $url, 'expires_at' => $expires];
         }
         return $links;
+    }
+
+    public static function isPlaybackUrl(mixed $url, int $expiresAt): bool
+    {
+        if (!is_string($url) || strlen($url) > 8192 || !filter_var($url, FILTER_VALIDATE_URL)) {
+            return false;
+        }
+        $parts = parse_url($url);
+        return $parts !== false && ($parts['scheme'] ?? '') === 'https' && !empty($parts['host'])
+            && !isset($parts['user']) && !isset($parts['pass']) && !isset($parts['fragment'])
+            && ($expiresAt !== 0 || !isset($parts['query']));
     }
 
     /** @return array{body:string,type:string} */

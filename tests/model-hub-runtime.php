@@ -1963,11 +1963,15 @@ PROMPT;
             'expires_at' => time() + 3600,
         ];
         $signedItems = [$archivedShot];
+        $duringPlaybackLookup = null;
         $GLOBALS['modelHubPlayback'] = static function (array $headers, string $body, array $options)
-            use (&$playbackLookups, &$signedItems, $jsonResponse): Response {
+            use (&$playbackLookups, &$signedItems, &$duringPlaybackLookup, $jsonResponse): Response {
             check($headers['Authorization'] === 'Bearer fixture-hub-key' && $options['follow_redirects'] === false
                 && $options['timeout'] <= 2, '只向网关认证查签名，并使用短超时');
             $playbackLookups[] = json_decode($body, true, flags: JSON_THROW_ON_ERROR)['video_ids'];
+            if ($duringPlaybackLookup !== null) {
+                $duringPlaybackLookup();
+            }
             return $jsonResponse(200, ['items' => $signedItems]);
         };
         $shotEvent = ['event_id' => 'evt_shot', 'type' => 'video.completed', 'status' => 'completed',
@@ -2041,6 +2045,31 @@ PROMPT;
         check($loadDirect()['playback_url'] === $renewed['url'] && count($playbackLookups) === 3
             && $savedShotResult()['video_playback'] === $renewed && $savedShotResult()['billing_charge']['status'] === 'settled'
             && $shotGatewayReads === $beforeRecordsReads, '即将到期时刷新同一 OSS 对象签名，列表全程不读媒体字节并保留结算');
+        $publicShot = array_replace($archivedShot, [
+            'url' => 'https://zoco2.oss-cn-hangzhou.aliyuncs.com/model-hub/archive/videos/vid_shot.mp4', 'expires_at' => 0,
+        ]);
+        $callRow()->update(['result' => json_encode($expiringResult, JSON_THROW_ON_ERROR)]);
+        $signedItems = [
+            array_replace($publicShot, ['url' => $publicShot['url'] . '?signature=non-permanent']),
+            array_replace($publicShot, ['url' => $publicShot['url'] . '#fragment']),
+            array_replace($publicShot, ['url' => str_replace('https://', 'https://user:pass@', $publicShot['url'])]),
+        ];
+        check(str_starts_with($loadDirect()['playback_url'], '/v1.minidrama/shotVideoPlayback?') && count($playbackLookups) === 4,
+            '永久地址必须是不含查询参数、凭据和片段的公开链接');
+        $signedItems = [$publicShot];
+        $publicRecord = $loadDirect();
+        check($publicRecord['playback_url'] === $publicShot['url'] && $publicRecord['playback_url_expires_at'] === 0
+            && $savedShotResult()['video_playback'] === $publicShot && $loadDirect()['playback_url'] === $publicShot['url']
+            && count($playbackLookups) === 5, '公开 OSS 地址持久复用且不续签');
+        $callRow()->update(['result' => json_encode($expiringResult, JSON_THROW_ON_ERROR)]);
+        $duringPlaybackLookup = static function () use ($callRow, $expiringResult, $publicShot): void {
+            $latestResult = array_replace($expiringResult, ['video_playback' => $publicShot, 'concurrent_receipt' => true]);
+            $callRow()->update(['result' => json_encode($latestResult, JSON_THROW_ON_ERROR)]);
+        };
+        $signedItems = [$renewed];
+        check($loadDirect()['playback_url'] === $publicShot['url'] && count($playbackLookups) === 6
+            && $savedShotResult()['video_playback'] === $publicShot && $savedShotResult()['concurrent_receipt'] === true
+            && $shotGatewayReads === $beforeRecordsReads, '并发保存的公开地址不会被迟到的签名响应覆盖');
         unset($GLOBALS['modelHubPlayback']);
         $ticket = $playbackQuery['ticket'];
         $claims = (time() - 1) . substr($ticket, strpos($ticket, '.'), -65);
