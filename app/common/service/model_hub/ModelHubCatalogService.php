@@ -84,9 +84,10 @@ final class ModelHubCatalogService
         string $provider,
         string $model,
         string $size,
+        int $referenceImageCount = 0,
     ): bool {
         try {
-            self::resolvePrice($snapshot, $capability, $provider, $model, $size);
+            self::resolvePrice($snapshot, $capability, $provider, $model, $size, $referenceImageCount);
             return true;
         } catch (InvalidArgumentException | RuntimeException) {
             return false;
