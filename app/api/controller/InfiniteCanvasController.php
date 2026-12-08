@@ -2,7 +2,11 @@
 
 namespace app\api\controller;
 
+use app\common\service\model_hub\CanvasVideoService;
+use app\common\service\model_hub\ModelHubVideoClient;
+use app\common\service\model_hub\ModelHubVideoService;
 use InvalidArgumentException;
+use think\Response;
 use think\facade\Db;
 
 class InfiniteCanvasController extends BaseApiController
@@ -127,7 +131,69 @@ class InfiniteCanvasController extends BaseApiController
         }, true);
     }
 
-    private function respond(callable $action, bool $write = false)
+    public function videoModels()
+    {
+        return $this->respond(fn() => ['models' => ModelHubVideoClient::configured()->textVideoModels()], video: true);
+    }
+
+    public function videoQuote()
+    {
+        return $this->respond(fn() => CanvasVideoService::quote(
+            $this->userId, $this->videoTarget(), CanvasVideoService::options($this->request->post(false))
+        ), write: true, video: true);
+    }
+
+    public function videoSubmit()
+    {
+        return $this->respond(function () {
+            $input = $this->request->post(false);
+            $call = CanvasVideoService::submit($this->userId, $this->videoTarget(), CanvasVideoService::options($input), $input);
+            return CanvasVideoService::describe($call);
+        }, write: true, video: true);
+    }
+
+    public function videoStatus()
+    {
+        return $this->respond(function () {
+            $call = CanvasVideoService::ownedCall($this->integer('task_id', 1, PHP_INT_MAX), $this->userId, $this->videoTarget(requireSavedNode: false));
+            return CanvasVideoService::describe(ModelHubVideoService::refresh($call));
+        }, video: true);
+    }
+
+    public function videoContent()
+    {
+        return $this->respond(function () {
+            $call = CanvasVideoService::ownedCall($this->integer('task_id', 1, PHP_INT_MAX), $this->userId, $this->videoTarget(requireSavedNode: false));
+            if (!CanvasVideoService::describe($call)['content_available']) {
+                return $this->fail('视频尚未完成')->code(409);
+            }
+            $media = ModelHubVideoClient::configured()->content((string)$call['result']['gateway_video_id']);
+            return response($media['body'], 200, [
+                'Content-Type' => $media['type'],
+                'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'private, no-store',
+            ]);
+        }, video: true);
+    }
+
+    private function videoTarget(bool $requireSavedNode = true): array
+    {
+        $target = ['board_id' => $this->key('board_id'), 'node_id' => $this->key('node_id')];
+        if (!$requireSavedNode) {
+            return $target;
+        }
+        $document = $this->boards()->where('board_id', $target['board_id'])->value('document');
+        if (is_string($document)) {
+            foreach (json_decode($document, true, 512, JSON_THROW_ON_ERROR)['nodes'] ?? [] as $node) {
+                if (($node['id'] ?? null) === $target['node_id'] && ($node['kind'] ?? null) === 'video') {
+                    return $target;
+                }
+            }
+        }
+        throw new InvalidArgumentException('请先保存画布视频节点');
+    }
+
+    private function respond(callable $action, bool $write = false, bool $video = false)
     {
         try {
             $owner = $this->owner();
@@ -140,12 +206,13 @@ class InfiniteCanvasController extends BaseApiController
             if ($write ? !$this->request->isPost() : !$this->request->isGet()) {
                 throw new InvalidArgumentException('请求方式错误');
             }
-            return $this->data($action());
+            $result = $action();
+            return $result instanceof Response ? $result : $this->data($result);
         } catch (InvalidArgumentException $e) {
             return $this->fail($e->getMessage());
         } catch (\Throwable $e) {
             \think\facade\Log::error('Infinite canvas: ' . get_class($e));
-            return $this->fail('画布存储暂不可用，请稍后重试');
+            return $this->fail($video ? '画布视频服务暂不可用，请稍后重试' : '画布存储暂不可用，请稍后重试');
         }
     }
 

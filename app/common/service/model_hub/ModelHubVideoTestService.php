@@ -35,7 +35,7 @@ final class ModelHubVideoTestService
     {
         $call = ModelHubVideoService::ownedCall($callId, $userId);
         // 测试入口只查询测试业务，短剧的视频通过镜头归属校验。
-        return ($call['result']['minidrama_shot_video'] ?? false) === true ? new ModelHubCall() : $call;
+        return (($call['result']['minidrama_shot_video'] ?? false) === true || ($call['result']['infinite_canvas_video'] ?? false) === true) ? new ModelHubCall() : $call;
     }
 
     public static function refresh(ModelHubCall $call): ModelHubCall
