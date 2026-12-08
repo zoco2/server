@@ -79,6 +79,9 @@ final class ModelHubMediaWebhook
             if ($capability === 'video' && ($result['minidrama_shot_video'] ?? false) === true) {
                 return MiniDramaShotVideos::notify((int)$owner['id'], (int)$owner['user_id'], $event);
             }
+            if ($capability === 'video' && ($result['infinite_canvas_video'] ?? false) === true) {
+                return CanvasVideoService::notify((int)$owner['id'], (int)$owner['user_id'], $event);
+            }
             return $capability === 'image'
                 ? ModelHubImageTestService::notify((int)$owner['id'], (int)$owner['user_id'], $event)
                 : ModelHubVideoTestService::notify((int)$owner['id'], (int)$owner['user_id'], $event);
