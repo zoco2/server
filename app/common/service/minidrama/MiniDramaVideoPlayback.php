@@ -4,12 +4,90 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\model\ai\ModelHubCall;
+use app\common\service\model_hub\ModelHubVideoClient;
 use think\Response;
+use think\facade\Db;
+use Throwable;
 
 final class MiniDramaVideoPlayback
 {
     private const TTL = 900;
     private const PATH = '/v1.minidrama/shotVideoPlayback';
+    private const RENEW_BEFORE = 900;
+
+    /** @param ModelHubCall[] $calls 已校验归属及产物的分镜调用单。 */
+    public static function directLinks(int $user, array $calls): array
+    {
+        $links = $pending = [];
+        foreach ($calls as $call) {
+            $id = (int)$call['id'];
+            $result = (array)$call['result'];
+            $videoId = $result['gateway_video_id'] ?? null;
+            if ($call['status'] !== 'settled' || ($result['video_status'] ?? '') !== 'completed'
+                || !ModelHubVideoClient::isVideoId($videoId)) {
+                continue;
+            }
+            $cached = self::cachedLink($result, $videoId);
+            if ($cached !== null) {
+                $links[$id] = $cached;
+            } else {
+                $pending[$id] = $videoId;
+            }
+        }
+        if ($pending === []) {
+            return $links;
+        }
+
+        // 签名请求在事务外完成。未归档和旧版网关继续使用播放票据。
+        try {
+            $signed = ModelHubVideoClient::configured()->playbackUrls(array_values($pending));
+            $pending = array_filter($pending, static fn(string $videoId): bool =>
+                ($signed[$videoId]['expires_at'] ?? 0) > time() + self::RENEW_BEFORE);
+            if ($pending !== []) {
+                $links += self::saveLinks($user, $pending, $signed);
+            }
+        } catch (Throwable) {
+            // 预览地址可在下次请求刷新，结算和记录查询继续完成。
+        }
+        return $links;
+    }
+
+    private static function cachedLink(array $result, string $videoId): ?array
+    {
+        $link = $result['video_playback'] ?? null;
+        return is_array($link) && ($link['video_id'] ?? null) === $videoId
+            && is_string($link['object_key'] ?? null) && is_string($link['url'] ?? null)
+            && is_int($link['expires_at'] ?? null) && $link['expires_at'] > time() + self::RENEW_BEFORE
+            ? $link : null;
+    }
+
+    private static function saveLinks(int $user, array $pending, array $signed): array
+    {
+        return Db::transaction(static function () use ($user, $pending, $signed): array {
+            $links = [];
+            $calls = ModelHubCall::where(['user_id' => $user, 'capability' => 'video', 'status' => 'settled'])
+                ->whereIn('id', array_keys($pending))->order('id', 'asc')->lock(true)->select();
+            foreach ($calls as $call) {
+                $id = (int)$call['id'];
+                $videoId = $pending[$id];
+                $result = (array)$call['result'];
+                if (($result['gateway_video_id'] ?? null) !== $videoId || ($result['video_status'] ?? '') !== 'completed') {
+                    continue;
+                }
+                $link = $signed[$videoId];
+                $cached = self::cachedLink($result, $videoId);
+                if ($cached !== null && $cached['expires_at'] >= $link['expires_at']) {
+                    $links[$id] = $cached;
+                    continue;
+                }
+                $result['video_playback'] = $link;
+                $call->save(['result' => $result]);
+                $links[$id] = $link;
+            }
+            return $links;
+        });
+    }
 
     public static function url(int $tenant, int $user, int $project, int $shot, int $job, string $videoId): ?string
     {

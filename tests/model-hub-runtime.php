@@ -24,6 +24,15 @@ namespace WpOrg\Requests {
             if ($url === 'https://hub.test/v1/billing/quote') {
                 return ($GLOBALS['modelHubQuote'])($headers, $body, $options);
             }
+            if ($url === 'https://hub.test/v1/videos/playback-urls') {
+                if (isset($GLOBALS['modelHubPlayback'])) {
+                    return ($GLOBALS['modelHubPlayback'])($headers, $body, $options);
+                }
+                $response = new Response();
+                $response->status_code = 404;
+                $response->body = '{}';
+                return $response;
+            }
             return ($GLOBALS['modelHubPost'])($url, $headers, $body, $options);
         }
 
@@ -1947,9 +1956,27 @@ PROMPT;
             '分镜任务只可由所属用户通过业务接口查看');
         $shotGatewayState = 'completed';
         $charges['vid_shot'] = $bill('vid_shot', 'req_shot_video', 'settled', 20_000_000);
+        $playbackLookups = [];
+        $archivedShot = [
+            'video_id' => 'vid_shot', 'object_key' => 'model-hub/archive/videos/vid_shot.mp4',
+            'url' => 'https://oss.test/model-hub/archive/videos/vid_shot.mp4?signature=initial',
+            'expires_at' => time() + 3600,
+        ];
+        $signedItems = [$archivedShot];
+        $GLOBALS['modelHubPlayback'] = static function (array $headers, string $body, array $options)
+            use (&$playbackLookups, &$signedItems, $jsonResponse): Response {
+            check($headers['Authorization'] === 'Bearer fixture-hub-key' && $options['follow_redirects'] === false
+                && $options['timeout'] <= 2, '只向网关认证查签名，并使用短超时');
+            $playbackLookups[] = json_decode($body, true, flags: JSON_THROW_ON_ERROR)['video_ids'];
+            return $jsonResponse(200, ['items' => $signedItems]);
+        };
         $shotEvent = ['event_id' => 'evt_shot', 'type' => 'video.completed', 'status' => 'completed',
             'request_key' => $shotHeaders['idempotency-key'], 'video_id' => 'vid_shot'];
         check($callback($shotEvent) === 204 && $callback($shotEvent) === 204, '视频回调和重放均可确认');
+        $callRow = static fn() => $db->name('model_hub_call')->where('id', $shotCallId);
+        $savedShotResult = static fn(): array => json_decode($callRow()->value('result'), true, flags: JSON_THROW_ON_ERROR);
+        check($playbackLookups === [['vid_shot']] && $savedShotResult()['video_playback'] === $archivedShot
+            && $savedShotResult()['billing_charge']['status'] === 'settled', '首次登记产物后保存 OSS 对象键和有效期，重放保留原结算和链接');
         $shotDone = $send([], $token, 'GET', path: $mini . 'shotVideoStatus', query: $shotQuery)['data']['job'];
         check($shotDone['status'] === 'completed' && $shotDone['charged_points'] === '2.00'
             && $shotDone['job_id'] === $shotJob['job_id'] && $shotDone['asset']['id'] > 0
@@ -1991,6 +2018,30 @@ PROMPT;
         check($playbackPath === $mini . 'shotVideoPlayback' && $playbackQuery['tenant_id'] === '2'
             && $shotGatewayReads === $beforeRecordsReads && !isset($byJob[$photoDone['job_id']]['playback_url']),
             '完成的分镜在首次记录响应中带播放地址，签发不读取网关文件');
+        $overview = $send([], $token, 'GET', path: $generationPath, query: ['resolve_playback' => '0'])['data'];
+        $overviewRow = array_column($overview['items'], null, 'job_id')[$shotDone['job_id']];
+        $withDirect = $projectQuery + ['resolve_playback' => '1'];
+        $loadDirect = static fn(): array => $send([], $token, 'GET', path: $generationPath, query: $withDirect)['data']['items'][0];
+        $direct = $loadDirect();
+        check(str_starts_with($overviewRow['playback_url'], '/v1.minidrama/shotVideoPlayback?')
+            && $direct['playback_url'] === $archivedShot['url'] && $direct['playback_url_expires_at'] === $archivedShot['expires_at']
+            && str_ends_with($direct['download_url'], '&download=1') && count($playbackLookups) === 1,
+            '任务概览沿用廉价票据，显式请求直链时复用签名缓存');
+        $expiringResult = $savedShotResult();
+        $expiringResult['video_playback']['expires_at'] = time() + 899;
+        $callRow()->update(['result' => json_encode($expiringResult, JSON_THROW_ON_ERROR)]);
+        $signedItems = [
+            array_replace($archivedShot, ['video_id' => 'vid_other']),
+            array_replace($archivedShot, ['url' => 'http://oss.test/untrusted']),
+        ];
+        check(str_starts_with($loadDirect()['playback_url'], '/v1.minidrama/shotVideoPlayback?') && count($playbackLookups) === 2,
+            '更新失败和不匹配的签名拒绝后仍能用原票据播放');
+        $renewed = array_replace($archivedShot, ['url' => $archivedShot['url'] . '-renewed', 'expires_at' => time() + 3600]);
+        $signedItems = [$renewed];
+        check($loadDirect()['playback_url'] === $renewed['url'] && count($playbackLookups) === 3
+            && $savedShotResult()['video_playback'] === $renewed && $savedShotResult()['billing_charge']['status'] === 'settled'
+            && $shotGatewayReads === $beforeRecordsReads, '即将到期时刷新同一 OSS 对象签名，列表全程不读媒体字节并保留结算');
+        unset($GLOBALS['modelHubPlayback']);
         $ticket = $playbackQuery['ticket'];
         $claims = (time() - 1) . substr($ticket, strpos($ticket, '.'), -65);
         $expired = $claims . '.' . hash_hmac('sha256', 'minidrama.video.playback.v1|2|' . $claims, 'fixture-hub-key');
