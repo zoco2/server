@@ -113,9 +113,10 @@ final class MinidramaController extends BaseApiController
                 $user,
                 $kind === '' ? null : $kind,
                 MiniDramaLibrary::id($this->request->get('project_id')),
-                MiniDramaLibrary::id($this->request->get('before_id'))
+                MiniDramaLibrary::id($this->request->get('before_id')),
+                $this->request->get('resolve_playback', '') === '1'
             ) + ['supports_project_video_merge' => true];
-        });
+        })->header(['Cache-Control' => 'private, no-store']);
     }
 
     public function generationImage(): Json

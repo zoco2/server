@@ -86,6 +86,55 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         return $this->receipt($response, 200, $videoId);
     }
 
+    /** @return array<string, array{video_id:string,object_key:string,url:string,expires_at:int}> */
+    public function playbackUrls(array $videoIds): array
+    {
+        $videoIds = array_values(array_unique(array_map(self::videoId(...), $videoIds)));
+        if ($videoIds === []) {
+            return [];
+        }
+        if (count($videoIds) > 50) {
+            throw new InvalidArgumentException('一次最多读取 50 个视频播放地址');
+        }
+        $response = Requests::post(
+            $this->baseUrl . '/videos/playback-urls',
+            $this->headers() + ['Content-Type' => 'application/json'],
+            json_encode(['video_ids' => $videoIds], JSON_THROW_ON_ERROR),
+            ['connect_timeout' => 1, 'timeout' => 2, 'max_bytes' => 512 * 1024] + self::options()
+        );
+        if ((int)$response->status_code !== 200) {
+            return [];
+        }
+        $items = json_decode($response->body, true)['items'] ?? null;
+        if (!is_array($items) || !array_is_list($items)) {
+            return [];
+        }
+        $links = [];
+        foreach ($items as $item) {
+            $id = $item['video_id'] ?? null;
+            $key = $item['object_key'] ?? null;
+            $url = $item['url'] ?? null;
+            $expires = $item['expires_at'] ?? null;
+            if (!in_array($id, $videoIds, true) || !is_string($key) || $key === '' || strlen($key) > 1024
+                || !is_int($expires) || ($expires !== 0 && $expires <= time()) || !self::isPlaybackUrl($url, $expires)) {
+                continue;
+            }
+            $links[$id] = ['video_id' => $id, 'object_key' => $key, 'url' => $url, 'expires_at' => $expires];
+        }
+        return $links;
+    }
+
+    public static function isPlaybackUrl(mixed $url, int $expiresAt): bool
+    {
+        if (!is_string($url) || strlen($url) > 8192 || !filter_var($url, FILTER_VALIDATE_URL)) {
+            return false;
+        }
+        $parts = parse_url($url);
+        return $parts !== false && ($parts['scheme'] ?? '') === 'https' && !empty($parts['host'])
+            && !isset($parts['user']) && !isset($parts['pass']) && !isset($parts['fragment'])
+            && ($expiresAt !== 0 || !isset($parts['query']));
+    }
+
     /** @return array{body:string,type:string} */
     public function content(string $videoId): array
     {

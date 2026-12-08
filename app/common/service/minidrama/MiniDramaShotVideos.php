@@ -420,7 +420,7 @@ final class MiniDramaShotVideos
     private static function finish(MiniDramaJob $job, ModelHubCall $call): array
     {
         // 回调与浏览器轮询可能并发。锁住当前账单和任务后再登记唯一产物。
-        return Db::transaction(static function () use ($job, $call): array {
+        [$description, $archiveCall] = Db::transaction(static function () use ($job, $call): array {
             $user = (int)$job['user_id'];
             $bill = ModelHubCall::where(['id' => (int)$call['id'], 'user_id' => $user])->lock(true)->findOrFail();
             $current = self::jobs($user)->where('id', (int)$job['id'])->lock(true)->findOrFail();
@@ -429,7 +429,7 @@ final class MiniDramaShotVideos
             if ($bill['status'] === 'needs_review') {
                 $status = 'needs_review';
             }
-            $asset = null;
+            $asset = $archiveCall = null;
             if ($status === 'completed' && $bill['status'] === 'settled' && ModelHubVideoClient::isVideoId($videoId)) {
                 $asset = self::output($current)->findOrEmpty();
                 if ($asset->isEmpty()) {
@@ -437,14 +437,19 @@ final class MiniDramaShotVideos
                         'user_id' => $user, 'target_kind' => 'shot', 'target_id' => (int)$current['shot_id'],
                         'media_kind' => 'video', 'job_id' => (int)$current['id'], 'gateway_resource_id' => $videoId,
                     ]);
+                    $archiveCall = $bill;
                     // 首条成片可直接使用，已有选择以及已删除镜头保持原状态。
                     MiniDramaShot::where(['id' => (int)$current['shot_id'], 'user_id' => $user, 'project_id' => (int)$current['project_id']])
                         ->whereNull('delete_time')->whereNull('selected_video_asset_id')->update(['selected_video_asset_id' => (int)$asset['id']]);
                 }
             }
             $current->save(['status' => $status, 'reason' => (string)$bill['reason'], 'gateway_task_id' => $videoId]);
-            return self::describe($current, $bill, $asset);
+            return [self::describe($current, $bill, $asset), $archiveCall];
         });
+        if ($archiveCall !== null) {
+            MiniDramaVideoPlayback::directLinks((int)$job['user_id'], [$archiveCall]);
+        }
+        return $description;
     }
 
     private static function describe(MiniDramaJob $job, ?ModelHubCall $bill, ?MiniDramaAsset $asset): array

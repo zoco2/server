@@ -22,7 +22,7 @@ final class MiniDramaGenerationRecords
     private const ROLE_IMAGE = 'role_image';
     private const SHOT_VIDEO = 'shot_video';
 
-    public static function list(int $user, ?string $kind, ?int $projectId, ?int $beforeId): array
+    public static function list(int $user, ?string $kind, ?int $projectId, ?int $beforeId, bool $resolvePlayback = false): array
     {
         $query = self::jobs($user);
         if ($kind !== null) {
@@ -61,7 +61,7 @@ final class MiniDramaGenerationRecords
             }
         }
 
-        // 播放地址仅用已保存的任务、账单和产物签发，列表不读取视频文件。
+        // 只为已保存且有归属的产物签发播放地址。列表不读取视频文件。
         $roles = $roleIds === [] ? [] : MiniDramaRole::where('user_id', $user)->whereIn('id', $roleIds)->column('name', 'id');
         $products = $productIds === [] ? [] : MiniDramaProduct::where('user_id', $user)->whereIn('id', $productIds)->column('name', 'id');
         $projects = $projectIds === [] ? [] : MiniDramaProject::where('user_id', $user)->whereIn('id', $projectIds)
@@ -76,7 +76,7 @@ final class MiniDramaGenerationRecords
         $assets = MiniDramaAsset::where(['user_id' => $user, 'output_no' => 1])->whereNull('delete_time')
             ->whereIn('job_id', $jobIds)->column('target_kind,target_id,media_kind,gateway_resource_id', 'job_id');
 
-        $items = [];
+        $items = $videoCalls = $playbackRows = [];
         foreach ($jobs as $job) {
             $jobId = (int)$job['id'];
             $isVideo = $job['action'] === self::SHOT_VIDEO;
@@ -106,6 +106,11 @@ final class MiniDramaGenerationRecords
                     $item['playback_url'] = MiniDramaVideoPlayback::url(
                         (int)$job['tenant_id'], $user, $projectId, $shotId, $jobId, $asset['gateway_resource_id']
                     );
+                    if ($resolvePlayback && $asset['gateway_resource_id'] === ($call['result']['gateway_video_id'] ?? null)) {
+                        $callId = (int)$call['id'];
+                        $videoCalls[$callId] = $call;
+                        $playbackRows[count($items)] = $callId;
+                    }
                 }
             } else {
                 $isProduct = $job['action'] === MiniDramaProductImages::ACTION;
@@ -118,6 +123,17 @@ final class MiniDramaGenerationRecords
                 ] + ($isProduct ? ['four_view' => true] : ['three_view' => ($call['result']['three_view'] ?? false) === true]);
             }
             $items[] = $item;
+        }
+        $links = MiniDramaVideoPlayback::directLinks($user, $videoCalls);
+        foreach ($playbackRows as $index => $callId) {
+            if (isset($links[$callId])) {
+                $ticket = $items[$index]['playback_url'];
+                if ($ticket !== null) {
+                    $items[$index]['download_url'] = $ticket . '&download=1';
+                }
+                $items[$index]['playback_url'] = $links[$callId]['url'];
+                $items[$index]['playback_url_expires_at'] = $links[$callId]['expires_at'];
+            }
         }
         return ['items' => $items, 'next_before_id' => $hasMore ? (int)end($jobs)['id'] : null];
     }
