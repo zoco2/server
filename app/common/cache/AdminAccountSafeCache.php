@@ -66,13 +66,14 @@ class AdminAccountSafeCache extends BaseCache
     }
 
     /**
-     * @notes 删除该ip记录错误次数
+     * @notes 删除指定 IP 的登录失败记录，默认使用当前请求的 IP
      * @author 令狐冲
      * @date 2021/6/30 01:55
      */
-    public function relieve()
+    public function relieve(?string $ip = null): bool
     {
-        $this->delete($this->key);
+        $key = $ip === null ? $this->key : $this->tagName . $ip;
+        return $this->delete($key);
     }
 
 

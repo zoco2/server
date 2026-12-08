@@ -5,6 +5,7 @@
 return [
     // 指令定义
     'commands' => [
+        'admin:unlock-login' => \app\common\command\AdminUnlockLogin::class,
         'point-alert:maintain' => 'app\\common\\command\\PointAlertMaintain',
         'micro-video:worker' => 'app\\common\\command\\MicroVideoWorkerCommand',
         'canvas:adapt-projects' => 'app\\common\\command\\CanvasAdaptProjects',
