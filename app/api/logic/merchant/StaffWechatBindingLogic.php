@@ -5,6 +5,7 @@ namespace app\api\logic\merchant;
 use app\common\model\merchant\MerchantStaff;
 use app\common\model\merchant\MerchantStore;
 use app\common\model\wechat\WechatAuthorizer;
+use app\common\service\ConfigService;
 use app\common\service\SubmitLockService;
 use app\common\service\wechat\OpenPlatformService;
 use app\common\service\wechat\WeChatConfigService;
@@ -62,13 +63,33 @@ class StaffWechatBindingLogic
         ];
     }
 
-    /**
-     * Add the code-defined template to this tenant's official account and save its returned ID.
-     */
-    public static function syncTemplate(): array
+    public static function platformTemplateStatus(): array
     {
-        $tenantId = (int)request()->tenantId;
-        return self::resolveBindTemplate($tenantId, true, self::bindingOfficialAppId($tenantId));
+        $config = WeChatConfigService::getOaConfig();
+        $appId = (string)($config['app_id'] ?? '');
+        return [
+            'app_id' => $appId,
+            'configured' => $appId !== '' && !empty($config['secret']),
+            'template_id' => $appId === '' ? '' : self::platformTemplateId($appId),
+        ];
+    }
+
+    public static function syncPlatformTemplate(string $expectedAppId): array
+    {
+        $lock = SubmitLockService::acquire('platform.official_account.staff_template');
+        try {
+            $config = WeChatConfigService::getOaConfig();
+            $appId = (string)($config['app_id'] ?? '');
+            if ($appId === '' || empty($config['secret'])) {
+                throw new \RuntimeException('请先保存平台公众号 AppID 和 AppSecret');
+            }
+            if ($appId !== $expectedAppId) {
+                throw new \RuntimeException('平台公众号已变更，请刷新后重试');
+            }
+            return self::resolveBindTemplate(0, true, $appId);
+        } finally {
+            SubmitLockService::release($lock);
+        }
     }
 
     public static function testSend(int $staffId): array
@@ -205,6 +226,9 @@ class StaffWechatBindingLogic
             if (!self::isTemplateInvalidMessage($e->getMessage())) {
                 throw $e;
             }
+            if (self::manualOfficialConfigForAppid($appid) !== []) {
+                throw new \RuntimeException('平台公众号通知模板已失效，请联系平台管理员重新同步', 0, $e);
+            }
             Log::warning('[merchant.staff.bind] invalid template_id tenant_id=' . $tenantId . ' template_id=' . $templateId . ' error=' . $e->getMessage());
             $template = self::resolveBindTemplate($tenantId, true, $appid);
             self::wechatRequest($tenantId, 'cgi-bin/message/template/send', [
@@ -250,7 +274,6 @@ class StaffWechatBindingLogic
         }
     }
 
-    /** 定时任务只查找现有模板，模板同步仍由员工管理入口负责。 */
     private static function resolveBindTemplate(int $tenantId, bool $forceSync = false, string $appid = '', bool $readOnly = false): array
     {
         $definition = (array)config('merchant.staff_bind_notice', []);
@@ -264,6 +287,21 @@ class StaffWechatBindingLogic
         }
 
         $appid = trim($appid) !== '' ? trim($appid) : self::bindingOfficialAppId($tenantId);
+        $usesPlatformAccount = self::manualOfficialConfigForAppid($appid) !== [];
+        $syncingPlatformTemplate = $tenantId === 0 && $forceSync && $usesPlatformAccount;
+        if ($usesPlatformAccount && !$syncingPlatformTemplate) {
+            $templateId = self::platformTemplateId($appid);
+            if ($templateId === '') {
+                throw new \RuntimeException('请联系平台管理员同步公众号通知模板');
+            }
+            return [
+                'template_id' => $templateId,
+                'title' => $title,
+                'field_map' => $fieldMap,
+                'has_content_field' => $hasContentField,
+            ];
+        }
+
         $existing = self::wechatRequest(
             $tenantId,
             'cgi-bin/template/get_all_private_template',
@@ -273,7 +311,7 @@ class StaffWechatBindingLogic
             $appid
         );
         $templates = (array)($existing['template_list'] ?? []);
-        $savedTemplateIds = self::savedBindTemplateIds($tenantId, $appid);
+        $savedTemplateIds = $forceSync ? [] : self::savedBindTemplateIds($tenantId, $appid);
 
         if (!$forceSync) {
             foreach ($savedTemplateIds as $savedTemplateId) {
@@ -313,14 +351,16 @@ class StaffWechatBindingLogic
             $created = self::wechatRequest($tenantId, 'cgi-bin/template/api_add_template', [
                 'template_id_short' => $shortId,
                 'keyword_name_list' => $keywords,
-            ], 'merchant.staff.bind.template.add');
+            ], 'merchant.staff.bind.template.add', 'POST', $appid);
             $templateId = trim((string)($created['template_id'] ?? ''));
         }
         if ($templateId === '') {
             throw new \RuntimeException('微信未返回员工绑定模板 ID');
         }
 
-        if (!$readOnly) {
+        if ($syncingPlatformTemplate) {
+            ConfigService::set('oa_setting', self::bindTemplateConfigName($appid), $templateId);
+        } elseif (!$readOnly) {
             self::saveBindTemplateId($tenantId, $appid, $templateId);
         }
         return [
@@ -339,6 +379,11 @@ class StaffWechatBindingLogic
             }
         }
         return false;
+    }
+
+    private static function platformTemplateId(string $appId): string
+    {
+        return trim((string)ConfigService::get('oa_setting', self::bindTemplateConfigName($appId), ''));
     }
 
     private static function savedBindTemplateIds(int $tenantId, string $appid): array
@@ -530,16 +575,5 @@ class StaffWechatBindingLogic
             || str_contains($message, '失效')
             || str_contains($message, '过期')
             || str_contains($message, '不是最新');
-    }
-
-    private static function assertBindNoticeReady(int $tenantId): void
-    {
-        $templateId = trim((string)\app\common\model\TenantConfig::withoutGlobalScope()
-            ->where(['tenant_id' => $tenantId, 'type' => 'merchant', 'name' => 'staff_bind_template_id'])
-            ->value('value'));
-        $fieldMap = (array)(config('merchant.staff_bind_notice.field_map') ?? []);
-        if ($templateId === '' || !self::hasNoticeFieldMap($fieldMap)) {
-            throw new \RuntimeException('请先配置并同步员工绑定通知模板');
-        }
     }
 }
