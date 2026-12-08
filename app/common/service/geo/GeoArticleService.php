@@ -257,20 +257,19 @@ class GeoArticleService
             throw new Exception('租户不存在，无法生成稿件预览地址');
         }
         $links = TenantUrlService::links($tenant->toArray());
-        [$domain, $query] = array_pad(explode('?', $links['current']['pc'], 2), 2, '');
+        $domain = $links['subdomain']['pc'];
         $host = strtolower((string)parse_url($domain, PHP_URL_HOST));
         if (!str_contains($host, '.') || str_ends_with($host, '.test') || str_ends_with($host, '.localhost')) {
             throw new Exception('请先配置租户公网域名，再生成稿件预览地址');
         }
-        return rtrim($domain, '/') . '/api/geo.article/preview?token=' . rawurlencode($token)
-            . ($query !== '' ? '&' . $query : '');
+        return rtrim($domain, '/') . '/api/geo.article/preview?token=' . rawurlencode($token);
     }
 
-    /** 将历史 test 链接转换为可供媒体访问的租户链接。 */
+    /** 将已保存的稿件预览链接转换为租户的平台子域名。 */
     public static function publicPreviewUrl(string $url, int $tenantId): string
     {
         $parts = parse_url($url);
-        if (strtolower($parts['host'] ?? '') !== 'test') {
+        if (($parts['path'] ?? '') !== '/api/geo.article/preview') {
             return $url;
         }
 
