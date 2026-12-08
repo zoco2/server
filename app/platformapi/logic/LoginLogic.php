@@ -48,7 +48,7 @@ class LoginLogic extends BaseLogic
         $admin->save();
 
         //设置token
-        $adminInfo = AdminTokenService::setToken($admin->id, $params['terminal'], $admin->multipoint_login);
+        $adminInfo = AdminTokenService::setToken($admin->id, $params['terminal']);
 
         //返回登录信息
         $avatar = $admin->avatar ? $admin->avatar : Config::get('project.default_image.admin_avatar');

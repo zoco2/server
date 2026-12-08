@@ -30,7 +30,6 @@ class AdminTokenService
      * @notes 设置或更新管理员token
      * @param $adminId //管理员id
      * @param $terminal //多终端名称
-     * @param $multipointLogin //是否支持多处登录
      * @return false|mixed
      * @throws \think\db\exception\DataNotFoundException
      * @throws \think\db\exception\DbException
@@ -38,7 +37,7 @@ class AdminTokenService
      * @author 令狐冲
      * @date 2021/7/2 20:25
      */
-    public static function setToken($adminId, $terminal, $multipointLogin = 1)
+    public static function setToken($adminId, $terminal)
     {
         $time = time();
         $adminSession = AdminSession::where([['admin_id', '=', $adminId], ['terminal', '=', $terminal]])->find();
@@ -49,10 +48,10 @@ class AdminTokenService
 
         //token处理
         if ($adminSession) {
-            if ($adminSession->expire_time < $time || $multipointLogin === 0) {
+            // Platform 允许多处登录，已有会话仅在到期后轮换 token。
+            if ($adminSession->expire_time <= $time) {
                 //清空缓存
                 $adminTokenCache->deleteAdminInfo($adminSession->token);
-                //如果token过期或账号设置不支持多处登录，更新token
                 $adminSession->token = create_token($adminId);
             }
             $adminSession->expire_time = $expireTime;
