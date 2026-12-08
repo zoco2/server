@@ -57,7 +57,7 @@ final class VideoEditService
         return self::describe(SmartEditService::detail($tenant, $user, $id));
     }
 
-    private static function subtitleStyle(array $input): array
+    public static function subtitleStyle(array $input): array
     {
         $y = $input['subtitle_y_percent'] ?? null;
         $size = $input['subtitle_font_size'] ?? null;

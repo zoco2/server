@@ -154,7 +154,7 @@ final class MiniDramaVideoMerge
     }
 
     /** 取首镜头最接近的智能剪辑输出比例。 */
-    private static function aspectRatio(string $size): string
+    public static function aspectRatio(string $size): string
     {
         if (!ModelHubVideoClient::isSize($size)) {
             return SmartEditService::DEFAULT_ASPECT_RATIO;
