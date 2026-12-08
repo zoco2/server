@@ -31,7 +31,7 @@ class GeoArticleService
      */
     public static function lists(array $params, int $userId = 0): array
     {
-        $query = GeoArticle::field(GeoArticle::LIST_FIELDS);
+        $query = GeoArticle::field(GeoArticle::LIST_FIELDS . ',tenant_id');
         if ($userId > 0) {
             $query->where('user_id', $userId);
         } else {
@@ -61,6 +61,8 @@ class GeoArticleService
             ->select()
             ->toArray();
         foreach ($rows as &$row) {
+            $row['preview_url'] = self::publicPreviewUrl((string)$row['preview_url'], (int)$row['tenant_id']);
+            unset($row['tenant_id']);
             $row['status_text'] = GeoArticle::STATUS_TEXT[$row['status']] ?? $row['status'];
         }
         unset($row);
@@ -87,6 +89,7 @@ class GeoArticleService
         foreach (self::SECRET_FIELDS as $field) {
             unset($data[$field]);
         }
+        $data['preview_url'] = self::publicPreviewUrl((string)$data['preview_url'], (int)($data['tenant_id'] ?? 0));
         $data['status_text'] = GeoArticle::STATUS_TEXT[$data['status']] ?? $data['status'];
         return $data;
     }
@@ -133,7 +136,7 @@ class GeoArticleService
                 if ($row['status'] === GeoArticle::STATUS_DRAFT && (string)$row['preview_url'] === '') {
                     $data['status'] = GeoArticle::STATUS_READY;
                     $data['preview_token'] = $row['preview_token'] ?: self::newToken();
-                    $data['preview_url'] = self::buildPreviewUrl($data['preview_token']);
+                    $data['preview_url'] = self::buildPreviewUrl($data['preview_token'], (int)$row['tenant_id']);
                 }
             }
             // 已投稿/已发布的稿件允许改正文，但预览 token 保持不变，避免旧订单的链接失效。
@@ -144,7 +147,7 @@ class GeoArticleService
         $data['user_id'] = $userId;
         $data['status'] = GeoArticle::STATUS_READY;
         $data['preview_token'] = self::newToken();
-        $data['preview_url'] = self::buildPreviewUrl($data['preview_token']);
+        $data['preview_url'] = self::buildPreviewUrl($data['preview_token'], (int)(request()->tenantId ?? 0));
         $data['create_time'] = time();
         $row = GeoArticle::create($data);
         return self::detail((int)$row['id'], $userId);
@@ -245,23 +248,35 @@ class GeoArticleService
      * 预览地址。取当前租户域名，保证海讯社能公网访问。
      *
      * @param string $token 预览 token
-     * @param int $tenantId 后台生成时显式传入租户 ID，不依赖队列进程的请求域名
+     * @param int $tenantId 稿件所属租户 ID
      */
-    public static function buildPreviewUrl(string $token, int $tenantId = 0): string
+    public static function buildPreviewUrl(string $token, int $tenantId): string
     {
-        $domain = (string)request()->domain();
-        $query = '';
-        if ($tenantId > 0) {
-            $tenant = Tenant::where('id', $tenantId)->findOrEmpty();
-            if ($tenant->isEmpty()) {
-                throw new Exception('租户不存在，无法生成稿件预览地址');
-            }
-            $links = TenantUrlService::links($tenant->toArray());
-            // 同时支持子域名、自定义域名和带 tenant_id 的租户入口。
-            [$domain, $query] = array_pad(explode('?', $links['current']['pc'], 2), 2, '');
+        $tenant = Tenant::where('id', $tenantId)->findOrEmpty();
+        if ($tenant->isEmpty()) {
+            throw new Exception('租户不存在，无法生成稿件预览地址');
+        }
+        $links = TenantUrlService::links($tenant->toArray());
+        [$domain, $query] = array_pad(explode('?', $links['current']['pc'], 2), 2, '');
+        $host = strtolower((string)parse_url($domain, PHP_URL_HOST));
+        if (!str_contains($host, '.') || str_ends_with($host, '.test') || str_ends_with($host, '.localhost')) {
+            throw new Exception('请先配置租户公网域名，再生成稿件预览地址');
         }
         return rtrim($domain, '/') . '/api/geo.article/preview?token=' . rawurlencode($token)
             . ($query !== '' ? '&' . $query : '');
+    }
+
+    /** 将历史 test 链接转换为可供媒体访问的租户链接。 */
+    public static function publicPreviewUrl(string $url, int $tenantId): string
+    {
+        $parts = parse_url($url);
+        if (strtolower($parts['host'] ?? '') !== 'test') {
+            return $url;
+        }
+
+        parse_str($parts['query'] ?? '', $query);
+        $token = $query['token'] ?? '';
+        return is_string($token) && $token !== '' ? self::buildPreviewUrl($token, $tenantId) : '';
     }
 
     /** 为本轮生成的稿件启用投稿所需的公开预览。 */

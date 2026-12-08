@@ -50,7 +50,8 @@ class GeoOrderService
         if (trim((string)$article['content']) === '') {
             throw new InvalidArgumentException('稿件正文为空，不能投稿');
         }
-        if (trim((string)$article['preview_url']) === '') {
+        $previewUrl = GeoArticleService::publicPreviewUrl((string)$article['preview_url'], (int)($article['tenant_id'] ?? 0));
+        if (trim($previewUrl) === '') {
             throw new InvalidArgumentException('请先保存稿件再投稿');
         }
         $media = GeoMedia::where('id', $mediaId)->findOrEmpty();
@@ -81,7 +82,7 @@ class GeoOrderService
             'cost_price' => $costPrice,
             'sale_price' => $salePrice,
             'title' => (string)$article['title'],
-            'content_url' => (string)$article['preview_url'],
+            'content_url' => $previewUrl,
             'remark' => mb_substr(trim((string)($params['remark'] ?? '')), 0, 500),
             'origin' => mb_substr(trim((string)($params['origin'] ?? '')), 0, 255),
             'status' => GeoOrder::STATUS_LOCAL,

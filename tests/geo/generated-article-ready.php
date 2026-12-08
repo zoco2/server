@@ -107,7 +107,7 @@ namespace {
     function request(): object
     {
         // A worker has no originating HTTP request; never derive its tenant URL here.
-        return new class { public function domain(): string { return 'http://localhost'; } };
+        return new class { public int $tenantId = 7; public function domain(): string { return 'http://test'; } };
     }
     function get_file_domain(string $content): string { return $content; }
     function check(bool $condition, string $message): void
@@ -152,6 +152,16 @@ namespace {
     $saved = GeoArticleService::save(23, ['id' => $id, 'title' => '修改标题', 'content' => '<p>修改正文</p>']);
     check($saved['preview_url'] === $url && $saved['status'] === 'ready', 'Editing must retain the ready state and existing link');
     check($saved['source'] === 'ai' && $saved['source_question'] === '写稿要求', 'Editing must retain AI attribution');
+
+    $manual = GeoArticleService::save(23, ['title' => '手写稿件', 'content' => '<p>正文</p>', 'tenant_id' => 8]);
+    check($manual['preview_url'] === 'http://tenant-a.platform.example/api/geo.article/preview?token=' . $manual['preview_token'], 'Manual creation must use the active tenant, even through an internal request host');
+
+    $brokenUrl = 'http://test/api/geo.article/preview?token=' . $row['preview_token'];
+    $row->save(['preview_url' => $brokenUrl]);
+    $repaired = GeoArticleService::detail($id, 23);
+    check($repaired['preview_url'] === $url && $repaired['preview_token'] === $row['preview_token'], 'Legacy URLs must preserve the token and use the owning tenant domain');
+    expectError(fn() => GeoOrderService::create(23, ['article_id' => $id, 'media_id' => 0]), '媒体资源不存在');
+    $row->save(['preview_url' => $url]);
 
     $legacy = GeoArticle::create($row->toArray());
     $legacyId = array_key_last(GeoArticle::$rows);
