@@ -172,10 +172,13 @@ namespace {
     check($savedLegacy['preview_token'] === str_repeat('b', 40), 'Saving an existing draft must preserve its token');
 
     $aliasId = GeoArticleService::createGeneratedArticle(8, 23, '别名租户', $article);
-    check(str_starts_with(GeoArticle::$rows[$aliasId]['preview_url'], 'http://brand.example/api/geo.article/preview?token='), 'Worker must respect the configured alias');
+    check(str_starts_with(GeoArticle::$rows[$aliasId]['preview_url'], 'http://tenant-b.platform.example/api/geo.article/preview?token='), 'Worker must use the platform subdomain even for alias tenants');
+    $aliasToken = GeoArticle::$rows[$aliasId]['preview_token'];
+    $oldAliasUrl = 'https://brand.example/api/geo.article/preview?token=' . $aliasToken;
+    check(GeoArticleService::publicPreviewUrl($oldAliasUrl, 8) === GeoArticle::$rows[$aliasId]['preview_url'], 'Existing custom-domain links must preserve their token on the platform subdomain');
     $idModeId = GeoArticleService::createGeneratedArticle(9, 23, 'ID 租户', $article);
     $idModeUrl = GeoArticle::$rows[$idModeId]['preview_url'];
-    check(str_starts_with($idModeUrl, 'http://platform.example/api/geo.article/preview?token=') && str_ends_with($idModeUrl, '&tenant_id=9'), 'ID access mode must keep tenant routing in the preview query');
+    check(str_starts_with($idModeUrl, 'http://tenant-c.platform.example/api/geo.article/preview?token=') && !str_contains($idModeUrl, '&tenant_id='), 'ID mode tenants must also be routed by their platform subdomain');
     check(GeoArticle::$rows[$aliasId]['preview_token'] !== GeoArticle::$rows[$idModeId]['preview_token'], 'Generated articles must have distinct preview tokens');
     $count = count(GeoArticle::$rows);
     expectError(fn() => GeoArticleService::createGeneratedArticle(999, 23, '不存在的租户', $article), '租户不存在，无法生成稿件预览地址');
