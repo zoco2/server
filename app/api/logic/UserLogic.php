@@ -70,6 +70,7 @@ class UserLogic extends BaseLogic
             $user[$key] = $value;
         }
         $tenantId = (int)($userInfo['tenant_id'] ?? 0);
+        $user['tenant_id'] = $tenantId;
         $user['distribution_enabled'] = DistributionService::isEnabled($tenantId) ? 1 : 0;
         $user['distribution_invite_code'] = $user['distribution_enabled']
             ? (string)DistributionService::ensurePromoter($tenantId, (int)$userInfo['user_id'])['invite_code']
