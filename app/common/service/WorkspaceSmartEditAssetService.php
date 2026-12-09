@@ -15,6 +15,13 @@ final class WorkspaceSmartEditAssetService
 {
     private const FIELDS = 'id,title,status,duration,create_time,output_uri,cover_uri,storage_domain';
 
+    public static function recentWorks(int $tenant, int $user, int $limit): array
+    {
+        $rows = self::visibleTasks($tenant, $user, '', '')->field(self::FIELDS)
+            ->order(['create_time' => 'desc', 'id' => 'desc'])->limit($limit)->select();
+        return array_map([self::class, 'present'], $rows->toArray());
+    }
+
     public static function lists(int $tenant, int $user, int $page, int $size, string $keyword, ?int $groupId = null): array
     {
         if ($page < 1 || $size < 1 || $size > 100 || $page > intdiv(PHP_INT_MAX, $size)) {

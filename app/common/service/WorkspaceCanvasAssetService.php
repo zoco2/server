@@ -8,6 +8,16 @@ use think\facade\Db;
 /** Read stored canvas outputs without polling providers or changing the user's graph. */
 final class WorkspaceCanvasAssetService
 {
+    public static function recentWorkRuns(int $tenant, int $user, int $limit): array
+    {
+        $rows = Db::name('aigc_canvas_run')
+            ->where(['tenant_id' => $tenant, 'user_id' => $user, 'delete_time' => 0, 'status' => 'success'])
+            ->whereIn('run_type', ['image', 'video'])
+            ->order(['create_time' => 'desc', 'id' => 'desc'])->limit($limit)->select()->toArray();
+
+        return array_merge([], ...array_map([self::class, 'outputs'], $rows));
+    }
+
     public static function lists(int $tenant, int $user, int $page, string $kind = 'task'): array
     {
         if ($tenant <= 0 || $user <= 0 || !in_array($kind, ['task', 'result'], true)) throw new \InvalidArgumentException('资产来源无效');
