@@ -17,7 +17,7 @@ class FileCateLists extends BaseApiDataLists
     public function lists(): array
     {
         $lists = $this->query()
-            ->field('id,pid,type,name')
+            ->field('id,pid,type,name,max_uses')
             ->order('id', 'desc')
             ->select()
             ->toArray();

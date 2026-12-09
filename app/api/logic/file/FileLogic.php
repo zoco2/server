@@ -28,6 +28,12 @@ class FileLogic extends BaseLogic
         }
         $pid = (int)$params['pid'];
         $type = (int)$params['type'];
+        $limit = array_key_exists('max_uses', $params) ? $params['max_uses'] : 0;
+        if ((!is_int($limit) && !is_string($limit)) || !ctype_digit((string)$limit)
+            || (int)$limit > 1000) {
+            self::setError('每条素材的使用上限必须是 0 到 1000 的整数');
+            return false;
+        }
         if ($pid > 0 && !self::parentAllowed($userId, $pid, $type)) {
             return false;
         }
@@ -41,6 +47,7 @@ class FileLogic extends BaseLogic
                 'pid' => $pid,
                 'type' => $type,
                 'name' => trim((string)$params['name']),
+                'max_uses' => (int)$limit,
             ]);
             return true;
         } catch (Throwable $e) {
