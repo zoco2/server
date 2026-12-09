@@ -380,7 +380,7 @@ class GeoOrderService
      */
     public static function lists(array $params, int $userId = 0): array
     {
-        $query = GeoOrder::field('id,user_id,order_no,article_id,media_name,resource_type,price_type,'
+        $query = GeoOrder::field('id,tenant_id,user_id,order_no,article_id,media_name,resource_type,price_type,'
             . 'cost_price,sale_price,title,status,remote_flag,publish_url,fail_reason,retryable,'
             . 'create_time,update_time,finish_time,power_log_id');
         if ($userId > 0) {

@@ -18,6 +18,7 @@ use app\platformapi\logic\WorkbenchLogic;
 use app\common\service\geo\GeoDiagProvider;
 use app\common\service\geo\GeoMediaCatalogService;
 use app\common\service\geo\GeoMediaSyncService;
+use app\common\service\geo\GeoOrderService;
 use app\common\model\geo\GeoMedia;
 use app\common\service\geo\GeoDiagConfigService;
 use app\common\service\workbench\OperationsAccess;
@@ -98,6 +99,15 @@ class WorkbenchController extends BaseAdminController
         } catch (\Exception $e) {
             return $this->fail($e->getMessage());
         }
+    }
+
+    public function geoOrders()
+    {
+        if (!OperationsAccess::allowed($this->adminInfo, true)) {
+            return $this->fail('权限不足，无法查看 GEO 投稿订单');
+        }
+
+        return $this->data(GeoOrderService::lists($this->request->get()));
     }
 
     public function operations()
