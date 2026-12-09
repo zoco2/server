@@ -234,6 +234,21 @@ final class MiniDramaTemplates
         return $tenantId;
     }
 
+    public static function deleteOwned(int $user, int $id): void
+    {
+        $tenant = self::tenantId($user);
+        Db::transaction(static function () use ($user, $id, $tenant): void {
+            $template = self::owned($user)->where('id', $id)->lock(true)->findOrEmpty();
+            if ($template->isEmpty()) {
+                throw new InvalidArgumentException('只能删除自己的模板，或该模板已删除');
+            }
+
+            $now = time();
+            $template->save(['delete_time' => $now]);
+            MiniDramaTemplateApprovals::closeForDeletedTemplate($tenant, $user, $id, $now);
+        });
+    }
+
     private static function owned(int $user): Query
     {
         self::tenantId($user);

@@ -79,12 +79,22 @@ final class MinidramaController extends BaseApiController
     public function templates(): Json
     {
         return $this->run(false, static fn(int $user): array =>
-            MiniDramaTemplates::list($user) + ['supports_inline_shots' => true, 'supports_template_projects' => true]);
+            MiniDramaTemplates::list($user) + ['supports_inline_shots' => true, 'supports_template_projects' => true, 'supports_template_delete' => true]);
     }
 
     public function saveTemplate(): Json
     {
         return $this->run(true, fn(int $user): array => MiniDramaTemplates::save($user, $this->request->post(false)));
+    }
+
+    public function deleteTemplate(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            $id = MiniDramaLibrary::id($this->request->post('id'))
+                ?? throw new InvalidArgumentException('请选择要删除的模板');
+            MiniDramaTemplates::deleteOwned($user, $id);
+            return ['id' => $id];
+        });
     }
 
     public function submitTemplateApproval(): Json

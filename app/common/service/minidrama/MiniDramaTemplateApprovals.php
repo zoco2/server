@@ -86,6 +86,19 @@ final class MiniDramaTemplateApprovals
         });
     }
 
+    public static function closeForDeletedTemplate(int $tenant, int $user, int $templateId, int $now): void
+    {
+        if (!self::available()) {
+            return;
+        }
+        Db::name(self::TABLE)->where([
+            'tenant_id' => $tenant, 'user_id' => $user, 'template_id' => $templateId, 'status' => 'pending',
+        ])->update([
+            'status' => 'rejected', 'reason' => '申请人已删除原模板',
+            'review_time' => $now, 'update_time' => $now,
+        ]);
+    }
+
     public static function sourceRevision(array $template): string
     {
         return hash('sha256', self::snapshot($template));
