@@ -45,6 +45,11 @@ namespace app\common\service\geo {
         {
             return $message;
         }
+        public static function resources(string $token, int $type, int $page, int $limit): array
+        {
+            return ['total' => 1001, 'list' => []];
+        }
+
         public static function accessToken(): string
         {
             return 'test-token';
@@ -225,6 +230,15 @@ namespace {
     checkOrder((int)$db->name('geo_order')->where('id', $other['id'])->value('tenant_id') === 8, 'Order must belong to the article tenant');
     checkOrder((int)$db->name('user')->where('id', 24)->value('user_money') === 99697 && $balance() === 302, 'Only the ordering tenant user is charged');
     checkOrder(end(AigcGeoManuscriptService::$submissions)['price'] === 2.42, 'Both tenants submit the original channel price');
+
+    try {
+        \app\common\service\geo\GeoMediaSyncService::syncType(0, 1, true);
+        throw new \LogicException('An early empty page must not report a successful sync');
+    } catch (\Exception $e) {
+        checkOrder(str_contains($e->getMessage(), '同步不完整'), 'Incomplete provider pagination must surface an error');
+    }
+    checkOrder((int)$db->name('geo_media')->where('id', 59479)->value('flag') === 1,
+        'Incomplete sync must preserve the status of unseen media');
 
     echo "PASS: media order pricing, reservation, provider balance rejection, retry and idempotent refund\n";
 }

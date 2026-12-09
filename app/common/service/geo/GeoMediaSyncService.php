@@ -68,7 +68,7 @@ class GeoMediaSyncService
                 $openToken,
                 static fn (string $token): array => AigcGeoManuscriptService::resources($token, $type, $page, self::PAGE_SIZE)
             );
-            $total = (int)$payload['total'];
+            $total = max($total, (int)$payload['total']);
             // data.list 可能是对象（海讯偶尔按 sourceid 做 key），统一成列表。
             $list = array_values(is_array($payload['list']) ? $payload['list'] : []);
             $pages++;
@@ -109,6 +109,15 @@ class GeoMediaSyncService
         } while ($list !== [] && $page <= $pagesTotal && $page <= 200);
 
         $gone = 0;
+        // 上游提前返回空页、重复资源或达到分页上限时，不应按全量结果下架。
+        if (!$limited && count($seen) < $total) {
+            throw new Exception(sprintf(
+                '媒体同步不完整：海讯社报告 %d 条，本次收到 %d 个不同资源（%d 页），未下架缺失媒体',
+                $total,
+                count($seen),
+                $pages
+            ));
+        }
         // 限制条数时数据不完整，不能判断哪些资源已经下线。
         if ($markMissing && !$limited && $seen !== []) {
             $gone = self::markGone($type, array_keys($seen));
