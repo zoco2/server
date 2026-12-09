@@ -31,6 +31,16 @@ final class ModelHubCatalogService
         ],
     ];
 
+    // HappyWan 的像素档和自适应档使用独立的百炼报价规则。
+    private const HAPPYWAN_VARIANTS = [
+        '480p' => '480p', '854x480' => '480p', '752x560' => '480p', '640x640' => '480p',
+        '560x752' => '480p', '480x854' => '480p', '992x432' => '480p',
+        '720p' => '720p', '1280x720' => '720p', '1112x834' => '720p', '960x960' => '720p',
+        '834x1112' => '720p', '720x1280' => '720p', '1470x630' => '720p',
+        '1080p' => '1080p', '1920x1080' => '1080p', '1664x1248' => '1080p', '1440x1440' => '1080p',
+        '1248x1664' => '1080p', '1080x1920' => '1080p', '2206x946' => '1080p',
+    ];
+
     public static function cached(): array
     {
         $snapshot = self::catalogCache()->get(self::CACHE_KEY);
@@ -103,7 +113,7 @@ final class ModelHubCatalogService
         int $videoCount,
         int $audioCount
     ): array {
-        $variant = self::VIDEO_VARIANTS[$provider][$size] ?? null;
+        $variant = self::videoVariant($provider, $model, $size);
         if ($variant === null || !ModelHubBillingClient::isRoute($provider, $model)) {
             throw new InvalidArgumentException('Model Hub 视频规格无效');
         }
@@ -200,7 +210,7 @@ final class ModelHubCatalogService
                 throw new InvalidArgumentException('Model Hub 生图报价规格无效');
             }
         } else {
-            $variant = self::VIDEO_VARIANTS[$provider][$size] ?? null;
+            $variant = self::videoVariant($provider, $model, $size);
             $sizes = $limits['sizes'] ?? [];
             if ($variant === null || !is_array($sizes) || ($sizes !== [] && !in_array($size, $sizes, true))) {
                 throw new InvalidArgumentException('Model Hub 视频报价规格无效');
@@ -208,6 +218,14 @@ final class ModelHubCatalogService
         }
         $sku = self::pickSku($snapshot, $model, $capability, $variant);
         return [$sku, $variant, $limits, self::rates($sku, $capability)];
+    }
+
+    private static function videoVariant(string $provider, string $model, string $size): ?string
+    {
+        if ($provider === 'bailian' && $model === 'happywan') {
+            return self::HAPPYWAN_VARIANTS[$size] ?? null;
+        }
+        return self::VIDEO_VARIANTS[$provider][$size] ?? null;
     }
 
     private static function routeLimits(array $snapshot, string $model, string $provider, string $capability, int $referenceImageCount): array
