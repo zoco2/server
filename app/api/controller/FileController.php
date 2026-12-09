@@ -5,12 +5,29 @@ namespace app\api\controller;
 use app\api\lists\file\FileCateLists;
 use app\api\logic\file\FileLogic;
 use app\api\validate\file\FileValidate;
+use app\common\service\file\MaterialUsageService;
 
 /**
  * 用户文件分组。
  */
 class FileController extends BaseApiController
 {
+    public function usage()
+    {
+        $ids = $this->request->post('ids', []);
+        if (!is_array($ids) || count($ids) > 100) {
+            return $this->fail('每次最多查询 100 条素材');
+        }
+        foreach ($ids as $id) {
+            if ((!is_int($id) && !is_string($id)) || !ctype_digit((string)$id) || (int)$id <= 0) {
+                return $this->fail('素材编号无效');
+            }
+        }
+        return $this->success('', ['usage' => (object)MaterialUsageService::summary(
+            (int)$this->request->tenantId, $this->userId, array_unique(array_map('intval', $ids))
+        )]);
+    }
+
     /**
      * @notes 分组树
      * @return \think\response\Json

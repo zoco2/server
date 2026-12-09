@@ -70,6 +70,8 @@ namespace {
     use app\common\service\WorkspaceSmartEditAssetService as Library;
     use app\common\service\mq\LightMqService;
     use app\Request;
+    use app\common\service\file\MaterialUsageService as MaterialUsage;
+    use app\common\service\smart_edit\SmartEditMaterialUsage as SmartEditUsage;
     use think\App;
     use think\facade\Config;
     use think\facade\Db;
@@ -100,7 +102,7 @@ namespace {
     Model::setDb($app->make('db'));
     Model::maker(static fn(Model $model) => $model->setDateFormat('Y-m-d H:i:s'));
     $schema = file_get_contents($root . '/public/install/db/like.sql');
-    foreach (['smart_edit_task', 'smart_edit_task_item', 'smart_edit_group', 'tenant_file', 'user', 'user_account_log', 'work_group', 'work_item', 'user_asset_state'] as $table) {
+    foreach (['smart_edit_task', 'smart_edit_task_item', 'smart_edit_group', 'tenant_file', 'material_usage', 'user_file_cate', 'user', 'user_account_log', 'work_group', 'work_item', 'user_asset_state'] as $table) {
         $pattern = '/CREATE TABLE (?:IF NOT EXISTS )?`la_' . $table . '`\s*\((.*?)\)\s*ENGINE/is';
         check((bool)preg_match($pattern, $schema, $match), "Missing installation table $table");
         preg_match_all('/^\s*`(\w+)`\s+(\w+)/m', $match[1], $columns, PREG_SET_ORDER);
@@ -373,4 +375,42 @@ namespace {
         'Multi-clip edit with ASR did not settle');
     balance(77);
     echo "PASS standalone video edit: single and multiple clips, optional IMS ASR, order, ownership, and settlement\n";
+
+    Db::execute('CREATE UNIQUE INDEX material_usage_document ON la_material_usage (tenant_id,user_id,asset_ref,work_ref)');
+    Db::name('user_file_cate')->insert(['id' => 18, 'tenant_id' => 3, 'user_id' => 8, 'max_uses' => 2]);
+    Db::name('tenant_file')->insert([
+        'id' => 21, 'tenant_id' => 3, 'source_id' => 8, 'source' => 1, 'type' => 20, 'cid' => 18, 'uri' => 'a.mp4',
+    ]);
+    $limitedGroup = Groups::create(3, 8, ['expected_combo_count' => 2, 'shots' => [
+        ['videos' => [$clips[0]]], ['videos' => [...$clips, ['uri' => 'c.mp4', 'out' => 4]]],
+    ]]);
+    check((int)$limitedGroup['combo_count'] === 2, 'Preview did not enforce the per-file quota');
+    $limitedJob = new SmartEditGroupExpandJob(['batch_no' => $limitedGroup['batch_no']]);
+    $limitedJob->handle();
+    $limitedTasks = Task::where('batch_no', $limitedGroup['batch_no'])->order('combo_index')->select();
+    check(count($limitedTasks) === 2, 'Worker did not skip the third combination');
+    check(MaterialUsage::summary(3, 8, [21])[21] === ['count' => 0, 'limit' => 2],
+        'Creating tasks must not record a use');
+    check(MaterialUsage::summary(3, 9, [21]) === [], 'Usage leaked across accounts');
+    Billing::fail($limitedTasks[0], ['status' => Task::STATUS_FAILED]);
+    Tasks::retry(Task::findOrFail($limitedTasks[0]['id']));
+    check(MaterialUsage::summary(3, 8, [21])[21]['count'] === 0, 'Retry must not record a use');
+    SmartEditUsage::recordSuccess($limitedTasks[1]);
+    SmartEditUsage::recordSuccess($limitedTasks[1]);
+    check(MaterialUsage::summary(3, 8, [21])[21]['count'] === 1, 'Repeated success must count only once');
+    Tasks::cancel(3, 8, $limitedTasks[0]['id']);
+    check(MaterialUsage::summary(3, 8, [21])[21]['count'] === 1, 'Cancellation must not change usage');
+    $lastOutput = Tasks::generate(3, 8, ['clips' => [$clips[0], $clips[0]]]);
+    SmartEditUsage::recordSuccess(Task::findOrFail($lastOutput['id']));
+    check(MaterialUsage::summary(3, 8, [21])[21] === ['count' => 2, 'limit' => 2],
+        'A file repeated in the same output must count once');
+    $blocked = false;
+    try {
+        Tasks::generate(3, 8, ['clips' => $clips]);
+    } catch (RuntimeException $e) {
+        $blocked = str_contains($e->getMessage(), '使用次数上限');
+    }
+    check($blocked, 'A single task exceeded the shared quota');
+
+    echo "PASS success-only material quotas and stable references\n";
 }

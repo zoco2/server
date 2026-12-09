@@ -4,6 +4,7 @@ namespace app\api\controller\smart_edit;
 
 use app\api\controller\BaseApiController;
 use app\common\service\smart_edit\SmartEditGroupService;
+use app\common\service\smart_edit\SmartEditBillingService;
 use Exception;
 use think\facade\Log;
 use Throwable;
@@ -16,6 +17,20 @@ use Throwable;
  */
 class GroupController extends BaseApiController
 {
+    public function estimate()
+    {
+        try {
+            $tenantId = (int)$this->request->tenantId;
+            $shots = SmartEditGroupService::normalizeShots($this->request->post('shots', []));
+            return $this->success('', [
+                'combo_count' => SmartEditGroupService::availableComboCount($tenantId, $this->userId, $shots),
+                'unit_points' => SmartEditBillingService::unitPoints(),
+            ]);
+        } catch (Exception $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
+
     /**
      * 建组。校验镜头与素材后落组行，展开与提交都在消费端完成。
      */
