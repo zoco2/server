@@ -1537,6 +1537,7 @@ CREATE TABLE `la_user_file_cate`
     `pid`         int(10) UNSIGNED                                             NOT NULL DEFAULT 0 COMMENT '父级ID',
     `type`        tinyint(2) UNSIGNED                                          NOT NULL DEFAULT 10 COMMENT '类型[10=图片，20=视频，30=文件]',
     `name`        varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '分类名称',
+    `max_uses`    int(10) UNSIGNED                                             NOT NULL DEFAULT 0 COMMENT '每条素材最多使用次数，0表示不限',
     `create_time` int(10) UNSIGNED                                             NULL     DEFAULT NULL COMMENT '创建时间',
     `update_time` int(10) UNSIGNED                                             NULL     DEFAULT NULL COMMENT '更新时间',
     `delete_time` int(10) UNSIGNED                                             NULL     DEFAULT NULL COMMENT '删除时间',
