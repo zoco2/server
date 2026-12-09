@@ -1,6 +1,7 @@
 <?php
 namespace app\common\service;
 
+use app\common\service\app\AppRegistryService;
 use app\common\enum\FileEnum;
 use app\common\model\file\TenantFile;
 use app\common\model\file\UserFileCate;
@@ -76,6 +77,90 @@ final class WorkspaceAssetService
             if ($asset) $supplemental[] = $asset;
         }
         return ['states' => array_map(fn($row) => array_intersect_key($row, array_flip(['asset_ref','favorite','label','trashed_at','hidden_at'])), $states), 'supplemental' => $supplemental, 'labels' => WorkspaceAssetLabelService::read($tenant,$user)];
+    }
+
+    public static function recentWorks(int $tenant, int $user): array
+    {
+        self::identity($tenant, $user);
+        $limit = 4;
+        $scope = ['tenant_id' => $tenant, 'user_id' => $user];
+        $hidden = Db::name(self::TABLE)->where($scope)
+            ->whereRaw('(trashed_at > 0 OR hidden_at > 0)');
+        $excluded = array_fill_keys((clone $hidden)->column('asset_ref'), true);
+        $hiddenSql = $hidden->field('asset_ref')->buildSql();
+        $installed = array_fill_keys(array_column(AppRegistryService::frontendEntries($tenant, 'pc'), 'app_code'), true);
+        $always = ['image', 'video', 'digital_human', 'image_human', 'pic_lipsync', 'canvas'];
+        $videos = ['video', 'digital_human', 'image_human', 'pic_lipsync', 'action_transfer',
+            'person_replacement', 'smart_clip', 'product_promo_video', 'watermark_removal'];
+        $tables = array_fill_keys(Db::connect()->getTables(), true);
+        $branches = [];
+        $sources = [];
+
+        foreach (self::SOURCES as $source => $prefix) {
+            if (in_array($source, ['fitting', 'music', 'music_cover'], true)
+                || (!isset($installed[$prefix]) && !in_array($source, $always, true))) {
+                continue;
+            }
+            $mixed = in_array($source, ['canvas', 'short_drama'], true);
+            $table = Db::name($prefix . ($mixed ? '_asset' : '_result'))->getTable();
+            $task = Db::name($prefix . '_task')->getTable();
+            if (!isset($tables[$table]) || (!$mixed && !isset($tables[$task]))
+                || !preg_match('/\A[a-zA-Z0-9_]+\z/', $table) || !preg_match('/\A[a-zA-Z0-9_]+\z/', $task)) {
+                continue;
+            }
+            $field = $mixed ? 'uri' : (in_array($source, $videos, true) ? 'video_uri' : 'image_uri');
+            $join = '';
+            $filter = "AND r.`{$field}` <> ''";
+            if ($mixed) {
+                $filter .= " AND r.status IN ('ready', 'success', 'completed')";
+                if ($source === 'short_drama') {
+                    $filter .= " AND r.asset_type IN ('subject_image', 'three_view', 'scene_image', 'shot_image',
+                        'shot_video', 'bgm_audio', 'final_video', 'reference_image')";
+                }
+            } else {
+                $join = "JOIN `{$task}` AS t ON t.id = r.task_id AND t.tenant_id = r.tenant_id AND t.user_id = r.user_id";
+                $filter .= " AND t.delete_time = 0 AND t.status IN ('success', 'completed', 'ready')";
+            }
+            $sourceIndex = count($sources);
+            $sources[] = $source;
+            // Fixed source allowlist, validated table identifiers, and integer scope values.
+            $branches[] = "(SELECT r.id, r.create_time, {$sourceIndex} AS source_index
+                FROM `{$table}` AS r {$join}
+                WHERE r.tenant_id = {$tenant} AND r.user_id = {$user} AND r.delete_time = 0
+                AND CONCAT('{$source}:result:', r.id) NOT IN {$hiddenSql}
+                {$filter} ORDER BY r.create_time DESC, r.id DESC LIMIT {$limit})";
+        }
+
+        $candidates = [];
+        if ($branches) {
+            $sql = implode(' UNION ALL ', $branches);
+            foreach (Db::query("SELECT * FROM ({$sql}) AS recent ORDER BY create_time DESC, id DESC") as $row) {
+                $row['ref'] = $sources[(int)$row['source_index']] . ':result:' . (int)$row['id'];
+                $candidates[] = $row;
+            }
+        }
+        $special = WorkspaceSmartEditAssetService::recentWorks($tenant, $user, $limit);
+        if (isset($tables[Db::name('aigc_canvas_run')->getTable()])) {
+            array_push($special, ...WorkspaceCanvasAssetService::recentWorkRuns($tenant, $user, 20));
+        }
+        foreach ($special as $asset) {
+            if (!isset($excluded[$asset['ref']])) {
+                $candidates[] = ['ref' => $asset['ref'], 'id' => $asset['raw']['id'],
+                    'create_time' => $asset['raw']['create_time'], 'asset' => $asset];
+            }
+        }
+        usort($candidates, static fn($a, $b) =>
+            [(int)$b['create_time'], (int)$b['id'], $b['ref']] <=> [(int)$a['create_time'], (int)$a['id'], $a['ref']]);
+        $lists = [];
+        foreach ($candidates as $candidate) {
+            $ref = $candidate['ref'];
+            if (isset($excluded[$ref]) || isset($lists[$ref])) continue;
+            $asset = $candidate['asset'] ?? self::owned($tenant, $user, $ref);
+            if (!$asset) continue;
+            $lists[$ref] = $asset;
+            if (count($lists) === $limit) break;
+        }
+        return ['lists' => array_values($lists), 'count' => count($lists)];
     }
 
     public static function update(int $tenant, int $user, array $params): array
