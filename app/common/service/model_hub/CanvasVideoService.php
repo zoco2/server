@@ -13,7 +13,7 @@ use InvalidArgumentException;
 final class CanvasVideoService
 {
     private const REFERENCE_FIELDS = [
-        'reference_file_ids' => [FileEnum::IMAGE_TYPE, 30, '图片'],
+        'reference_file_ids' => [FileEnum::IMAGE_TYPE, 50, '图片'],
         'reference_video_file_ids' => [FileEnum::VIDEO_TYPE, 10, '视频'],
         'reference_audio_file_ids' => [FileEnum::AUDIO_TYPE, 10, '音频'],
     ];

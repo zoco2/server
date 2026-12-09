@@ -40,14 +40,20 @@ final class ModelHubVideoClient extends ModelHubBillingClient
                 $sizes = array_values(array_unique(array_filter($limits['sizes'], static fn($size): bool =>
                     self::isSize($size) && ModelHubCatalogService::hasMediaQuote($catalog, 'video', $provider, $model, $size))));
                 if ($sizes !== []) {
-                    $models[] = [
+                    $modelOffer = [
                         'provider' => $provider,
                         'provider_name' => is_string($offer['name'] ?? null) && $offer['name'] !== '' ? $offer['name'] : $provider,
                         'model' => $model,
                         'sizes' => $sizes,
                         'min_seconds' => $limits['min_seconds'],
                         'max_seconds' => $limits['max_seconds'],
-                    ] + ($includeReferenceLimits ? self::referenceModelCapabilities($catalog, $provider, $model, $sizes, $video) : []);
+                    ];
+                    $displayName = $video['display_name'] ?? $entry['display_name'] ?? null;
+                    if (is_string($displayName) && trim($displayName) !== '') {
+                        $modelOffer['display_name'] = trim($displayName);
+                    }
+                    $models[] = $modelOffer
+                        + ($includeReferenceLimits ? self::referenceModelCapabilities($catalog, $provider, $model, $sizes, $video) : []);
                 }
             }
         }
@@ -128,7 +134,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
 
     public static function isSize(mixed $size): bool
     {
-        return is_string($size) && strlen($size) <= 64 && preg_match('/\A[1-9][0-9]*x[1-9][0-9]*\z/', $size) === 1;
+        return is_string($size) && strlen($size) <= 64 && preg_match('/\A(?:[1-9][0-9]*x[1-9][0-9]*|480p|720p|1080p)\z/', $size) === 1;
     }
 
     public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId,

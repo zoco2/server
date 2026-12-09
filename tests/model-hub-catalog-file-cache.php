@@ -2,9 +2,11 @@
 
 declare(strict_types=1);
 
+use app\common\service\model_hub\CanvasVideoService;
 use app\common\service\model_hub\ModelHubBillingClient;
 use app\common\service\minidrama\MiniDramaProductImages;
 use app\common\service\model_hub\ModelHubCatalogService;
+use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubImageClient;
 use think\App;
 use think\app\MultiApp;
@@ -39,7 +41,7 @@ try {
     $key = 'model_hub:platform_catalog:v1';
     $model = 'doubao-seedance-2-0-260128';
     $catalog = [
-        'models' => [['id' => $model, 'providers' => [[
+        'models' => [['id' => $model, 'display_name' => 'Seedance 2.0', 'providers' => [[
             'id' => 'ark', 'capabilities' => ['video'],
             'model_metadata' => ['video' => ['features' => ['text' => true, 'reference_image' => true],
                 'limits' => ['min_seconds' => 4, 'max_seconds' => 15, 'max_reference_images' => 9, 'sizes' => ['864x480']]]],
@@ -59,6 +61,25 @@ try {
         'id' => 'test-image-sku', 'model' => $imageModel, 'capability' => 'image', 'variant' => '',
         'enabled' => true, 'version' => 1, 'rates' => [['metric' => 'images', 'price_nano' => '250000000']],
     ];
+    $catalog['models'][] = [
+        'id' => 'happywan', 'providers' => [[
+            'id' => 'bailian', 'capabilities' => ['video'],
+            'model_metadata' => ['video' => ['display_name' => 'HappyWan',
+                'features' => ['text' => true, 'reference_image' => true, 'reference_video' => true],
+                'limits' => ['min_seconds' => 2, 'max_seconds' => 45, 'max_reference_images' => 50,
+                    'max_reference_videos' => 10, 'max_reference_video_seconds' => 45,
+                    'sizes' => ['480p', '854x480', '2206x946', '832x480']],
+            ]],
+        ]],
+    ];
+    foreach ([
+        '480p' => ['video_seconds', '300000000'],
+        '1080p' => ['video_seconds', '1200000000'],
+        '1080p-with-video' => ['upstream_video_seconds', '1200000000'],
+    ] as $variant => [$metric, $price]) {
+        $catalog['skus'][] = ['id' => 'happywan-' . $variant, 'model' => 'happywan', 'capability' => 'video',
+            'enabled' => true, 'version' => 1, 'variant' => $variant, 'rates' => [['metric' => $metric, 'price_nano' => $price]]];
+    }
     $old = ['synced_at' => 1] + $catalog;
     unset($old['models'][0]['providers'][0]['model_metadata']['video']['features']['reference_image']);
     $client = new class('https://model-hub.fixture.invalid', 'test') extends ModelHubBillingClient {
@@ -117,6 +138,27 @@ try {
             check($error->getMessage() === '商品四视图需要正方形分辨率', 'four-view quote rejects non-square sizes');
         }
     }
+
+    $videoModels = (new ModelHubVideoClient('https://model-hub.fixture.invalid', 'test'))->textVideoModels(includeReferenceLimits: true);
+    check($videoModels[0]['display_name'] === 'Seedance 2.0' && $videoModels[0]['model'] === $model,
+        'Seedance display name preserves its routing ID in the video catalog');
+    check($videoModels[1]['display_name'] === 'HappyWan'
+        && $videoModels[1]['sizes'] === ['480p', '854x480', '2206x946']
+        && $videoModels[1]['reference_video_sizes'] === ['2206x946'],
+        'HappyWan offers are filtered by its resolution tiers and reference-video SKUs');
+    $happywanQuote = ModelHubCatalogService::quote('bailian', [
+        'capability' => 'video', 'model' => 'happywan', 'size' => '854x480', 'seconds' => 2,
+    ], $client);
+    check($happywanQuote['estimated_amount_nano'] === 600_000_000 && $happywanQuote['sku_id'] === 'happywan-480p',
+        'HappyWan fixed dimensions select its resolution SKU');
+    check(ModelHubCatalogService::videoReferenceSku($fresh, 'bailian', 'happywan', '2206x946', 1, 1, 0)['id']
+        === 'happywan-1080p-with-video', 'HappyWan reference-video requests use the matching special SKU');
+    $canvasOptions = CanvasVideoService::options([
+        'provider' => 'bailian', 'model' => 'happywan', 'size' => '480p', 'seconds' => 2,
+        'prompt' => '示例', 'reference_file_ids' => range(1, 50),
+    ]);
+    check($canvasOptions['size'] === '480p' && count($canvasOptions['reference_file_ids']) === 50,
+        'Canvas can pass the catalog-declared adaptive size and image count');
 
     startApp($root, 'platformapi');
     try {
