@@ -59,9 +59,16 @@ class GeoMediaSyncService
         $updated = 0;
         $processed = 0;
         $total = 0;
+        $firstReportedTotal = null;
+        $reportedTotal = 0;
+        $received = 0;
+        $duplicates = 0;
+        $invalid = 0;
         $page = 1;
         $pages = 0;
         $largestPage = 1;
+        $pagesTotal = 1;
+        $earlyEmptyPage = false;
         $limited = false;
 
         do {
@@ -70,11 +77,13 @@ class GeoMediaSyncService
                 $openToken,
                 static fn (string $token): array => AigcGeoManuscriptService::resources($token, $type, $page, self::PAGE_SIZE)
             );
-            $total = max($total, (int)$payload['total']);
+            $reportedTotal = (int)$payload['total'];
+            $firstReportedTotal ??= $reportedTotal;
+            $total = max($total, $reportedTotal);
             // data.list 可能是对象（海讯偶尔按 sourceid 做 key），统一成列表。
             $list = array_values(is_array($payload['list']) ? $payload['list'] : []);
             $pages++;
-            $seenBeforePage = count($seen);
+            $received += count($list);
             $largestPage = max($largestPage, count($list));
             $pagesTotal = max($page, (int)ceil($total / $largestPage));
             if ($onProgress !== null) {
@@ -89,16 +98,22 @@ class GeoMediaSyncService
                     'updated' => $updated,
                 ]);
             }
+            if ($list === [] && ($page < $pagesTotal || ($page === 1 && $total > 0))) {
+                $earlyEmptyPage = true;
+                break;
+            }
             foreach ($list as $row) {
                 if ($limit > 0 && $processed >= $limit) {
                     $limited = true;
                     break 2;
                 }
-                if (!is_array($row)) {
+                $sourceid = is_array($row) ? trim((string)($row['sourceid'] ?? '')) : '';
+                if ($sourceid === '') {
+                    $invalid++;
                     continue;
                 }
-                $sourceid = trim((string)($row['sourceid'] ?? ''));
-                if ($sourceid === '' || isset($seen[$sourceid])) {
+                if (isset($seen[$sourceid])) {
+                    $duplicates++;
                     continue;
                 }
                 $seen[$sourceid] = true;
@@ -110,16 +125,21 @@ class GeoMediaSyncService
                 }
             }
             $page++;
-        } while (count($seen) > $seenBeforePage && count($seen) < $total && $page <= self::MAX_PAGES);
+        } while ($page <= $pagesTotal && $page <= self::MAX_PAGES);
 
         $gone = 0;
-        // 上游提前返回空页、重复资源或达到分页上限时，不应按全量结果下架。
-        if (!$limited && count($seen) !== $total) {
+        // 按分页完成判定；上游条数和去重后的条数可能因分页期间目录变化而不同。
+        if (!$limited && ($earlyEmptyPage || $pages < $pagesTotal)) {
             throw new Exception(sprintf(
-                '媒体同步不完整：海讯社报告 %d 条，本次收到 %d 个不同资源（%d 页），未下架缺失媒体',
+                '媒体同步不完整：上游总数首报 %d、末报 %d、最大 %d；%d 页返回 %d 条，重复 %d 条，无有效 ID %d 条，实收 %d 个不同资源；未下架缺失媒体',
+                $firstReportedTotal,
+                $reportedTotal,
                 $total,
-                count($seen),
-                $pages
+                $pages,
+                $received,
+                $duplicates,
+                $invalid,
+                count($seen)
             ));
         }
         // 限制条数时数据不完整，不能判断哪些资源已经下线。

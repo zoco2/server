@@ -243,7 +243,8 @@ namespace {
         \app\common\service\geo\GeoMediaSyncService::syncType(0, 1, true);
         throw new \LogicException('An early empty page must not report a successful sync');
     } catch (\Exception $e) {
-        checkOrder(str_contains($e->getMessage(), '同步不完整'), 'Incomplete provider pagination must surface an error');
+        checkOrder(str_contains($e->getMessage(), '1 页返回 0 条，重复 0 条，无有效 ID 0 条'),
+            'Incomplete provider pagination must report the returned row and duplicate counts');
     }
     checkOrder((int)$db->name('geo_media')->where('id', 59479)->value('flag') === 1,
         'Incomplete sync must preserve the status of unseen media');
@@ -254,12 +255,15 @@ namespace {
         ['id' => 59483, 'tenant_id' => 0, 'sourceid' => 'missing-soft', 'resource_type' => 1, 'sync_status' => 'synced', 'flag' => 1],
     ]);
     AigcGeoManuscriptService::$resourcePages = [
-        1 => ['total' => 2, 'list' => [['sourceid' => 'single-media', 'name' => '首页媒体', 'costprice' => 24]]],
-        2 => ['total' => 2, 'list' => [['sourceid' => 'second-soft', 'name' => '第二页媒体', 'costprice' => 30]]],
+        1 => ['total' => 3, 'list' => [
+            ['sourceid' => 'single-media', 'name' => '首页媒体', 'costprice' => 24],
+            ['sourceid' => 'single-media', 'name' => '重复媒体', 'costprice' => 24],
+        ]],
+        2 => ['total' => 3, 'list' => [['sourceid' => 'second-soft', 'name' => '第二页媒体', 'costprice' => 30]]],
     ];
     $result = \app\common\service\geo\GeoMediaSyncService::syncType(0, 1, true);
     checkOrder($result['pages'] === 2 && $result['updated'] === 2 && $result['gone'] === 1,
-        'Short upstream pages must be followed until all resources arrive, then reconcile missing media');
+        'A complete set of pages must reconcile missing media even when the deduplicated count differs from total');
     checkOrder((float)$db->name('geo_media')->where('id', 59482)->value('costprice') === 30.0,
         'An existing media on a later page must be updated in place');
     checkOrder($db->name('geo_media')->where('id', 59483)->value('sync_status') === 'gone',
