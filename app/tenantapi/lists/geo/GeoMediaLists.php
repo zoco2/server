@@ -34,7 +34,7 @@ class GeoMediaLists extends BaseAdminDataLists implements ListsSearchInterface, 
 
     public function lists(): array
     {
-        $query = GeoMedia::where($this->searchWhere);
+        $query = GeoMedia::catalog()->where($this->searchWhere);
         $this->applyExtra($query);
         $rows = $query
             ->field(GeoMedia::OUTPUT_FIELDS)
@@ -54,7 +54,7 @@ class GeoMediaLists extends BaseAdminDataLists implements ListsSearchInterface, 
 
     public function count(): int
     {
-        $query = GeoMedia::where($this->searchWhere);
+        $query = GeoMedia::catalog()->where($this->searchWhere);
         $this->applyExtra($query);
         return (int)$query->count();
     }

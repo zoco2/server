@@ -55,7 +55,7 @@ app/api/controller/geo/*          app/tenantapi/controller/geo/*
 | `upgrade/20261103_geo_media_article_order.sql` | 建 `la_geo_media` / `la_geo_article` / `la_geo_order` / `la_geo_order_log` |
 | `app/common/model/geo/GeoMedia.php` | `$json = ['price_types']`；`sale_price` **不落库**，getter 实时算 `costprice × ratio` |
 | `app/common/service/geo/GeoMediaSyncService.php` | `syncType / syncAll / markup / tenantConfig / suggestSalePrice` |
-| `app/common/command/GeoMediaSync.php` | 命令 `geo:media-sync`，参数 `--tenant --type --limit --state --no-progress` |
+| `app/common/command/GeoMediaSync.php` | 命令 `geo:media-sync`，参数 `--type --limit --state --no-progress` |
 | `app/tenantapi/controller/geo/MediaController.php` | 后台：lists/types/sync/update/refreshStates/saveMarkup |
 | `app/tenantapi/logic/geo/GeoMediaLogic.php` | 后台逻辑层 |
 | `app/tenantapi/lists/geo/GeoMediaLists.php` | 后台列表（价格区间按 成本×倍率 在 SQL 里算） |
@@ -63,11 +63,13 @@ app/api/controller/geo/*          app/tenantapi/controller/geo/*
 **关键设计：售价不落库。** 生效倍率 = 行级 `price_ratio`（>0 时）否则租户默认 `geo_manuscript.markup`。
 调倍率不需要回写数据。`la_geo_media` 里**没有 `sale_price` 列**（如早期部署过，需 `ALTER TABLE ... DROP COLUMN sale_price`）。
 
-**实测命令：**
+**共享目录切换**
+
+Platform 工作台的「海讯社媒体目录」按类型同步平台账号的媒体，所有租户读取同一份目录。上线切流前使用已配置的海讯社平台账号执行一次全量同步。订单和算力仍按租户记账。
 ```bash
-php think geo:media-sync --tenant=1 --type=1
-php think geo:media-sync --tenant=1            # 全部类型
-php think geo:media-sync --tenant=1 --limit=100  # 试跑
+php think geo:media-sync --type=1
+php think geo:media-sync            # 全部类型
+php think geo:media-sync --limit=100  # 试跑
 ```
 
 ---
@@ -250,8 +252,8 @@ php think geo:media-sync --tenant=1 --limit=100  # 试跑
 
 ```bash
 # 资源同步（必须先配好海讯账号：租户后台 → 设置 → 海讯社）
-php think geo:media-sync --tenant=1 --type=1
-php think geo:media-sync --tenant=1
+php think geo:media-sync --type=1
+php think geo:media-sync
 
 # 投稿单状态同步（必须挂 cron，每 5 分钟）
 php think geo:order-sync --no-progress

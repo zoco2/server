@@ -28,6 +28,25 @@ class GeoMedia extends BaseModel
     /** 必须明确提供价格类别的资源：短视频、微信、微博。 */
     public const MULTI_PRICE_RESOURCE_TYPES = [12, 13, 14];
 
+    public const CATALOG_TENANT_ID = 0;
+
+    public static function catalog(): \think\db\BaseQuery
+    {
+        return self::withoutGlobalScope()->where('tenant_id', self::CATALOG_TENANT_ID);
+    }
+
+    public static function findCatalogMedia(int $id): self
+    {
+        $media = self::catalog()->where('id', $id)->findOrEmpty();
+        if (!$media->isEmpty()) {
+            return $media;
+        }
+
+        // Older favorites and scheduled tasks still refer to tenant-specific media IDs.
+        $sourceId = self::where('id', $id)->value('sourceid');
+        return $sourceId ? self::catalog()->where('sourceid', (string)$sourceId)->findOrEmpty() : $media;
+    }
+
     protected $name = 'geo_media';
     protected $json = ['price_type_json'];
     protected $jsonAssoc = true;

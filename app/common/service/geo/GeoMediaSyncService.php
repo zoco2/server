@@ -99,7 +99,7 @@ class GeoMediaSyncService
                 }
                 $seen[$sourceid] = true;
                 $processed++;
-                if (self::saveRow($tenantId, $type, $sourceid, $row)) {
+                if (self::saveRow($type, $sourceid, $row)) {
                     $created++;
                 } else {
                     $updated++;
@@ -111,7 +111,7 @@ class GeoMediaSyncService
         $gone = 0;
         // 限制条数时数据不完整，不能判断哪些资源已经下线。
         if ($markMissing && !$limited && $seen !== []) {
-            $gone = self::markGone($tenantId, $type, array_keys($seen));
+            $gone = self::markGone($type, array_keys($seen));
         }
 
         return [
@@ -157,7 +157,7 @@ class GeoMediaSyncService
             $checked++;
             $down += $state['flag'] === 1 ? 0 : 1;
             $removed += $state['deleted'] === 1 ? 0 : 1;
-            GeoMedia::where(['sourceid' => $sourceId])->update([
+            GeoMedia::catalog()->where(['sourceid' => $sourceId])->update([
                 'flag' => $state['flag'],
                 'deleted' => $state['deleted'],
                 'sync_status' => $state['available'] ? 'synced' : ($state['deleted'] === 1 ? 'stale' : 'gone'),
@@ -269,11 +269,11 @@ class GeoMediaSyncService
      * @param array<string, mixed> $row 海讯原始行
      * @return bool true=新建，false=更新
      */
-    private static function saveRow(int $tenantId, int $type, string $sourceid, array $row): bool
+    private static function saveRow(int $type, string $sourceid, array $row): bool
     {
         $cost = round((float)($row['costprice'] ?? 0), 2);
         $data = [
-            'tenant_id' => $tenantId,
+            'tenant_id' => GeoMedia::CATALOG_TENANT_ID,
             'sourceid' => $sourceid,
             'resource_type' => $type,
             'name' => self::text($row['name'] ?? '', 200),
@@ -307,7 +307,7 @@ class GeoMediaSyncService
             'last_sync_time' => time(),
             'update_time' => time(),
         ];
-        $exists = GeoMedia::where(['sourceid' => $sourceid])->findOrEmpty();
+        $exists = GeoMedia::catalog()->where(['sourceid' => $sourceid])->findOrEmpty();
         if ($exists->isEmpty()) {
             $data['create_time'] = time();
             GeoMedia::create($data);
@@ -325,9 +325,9 @@ class GeoMediaSyncService
      * @param int $type 资源类型
      * @param array<int, string> $seenIds 本次出现的资源ID
      */
-    private static function markGone(int $tenantId, int $type, array $seenIds): int
+    private static function markGone(int $type, array $seenIds): int
     {
-        $query = GeoMedia::where(['resource_type' => $type])
+        $query = GeoMedia::catalog()->where(['resource_type' => $type])
             ->where('sync_status', '<>', 'gone');
         if ($seenIds !== []) {
             $query->whereNotIn('sourceid', $seenIds);

@@ -54,11 +54,11 @@ class GeoOrderService
         if (trim($previewUrl) === '') {
             throw new InvalidArgumentException('请先保存稿件再投稿');
         }
-        $media = GeoMedia::where('id', $mediaId)->findOrEmpty();
+        $media = GeoMedia::findCatalogMedia($mediaId);
         if ($media->isEmpty()) {
             throw new InvalidArgumentException('媒体资源不存在');
         }
-        if ((int)$media['flag'] !== 1 || (int)$media['deleted'] !== 1) {
+        if ((int)$media['flag'] !== 1 || (int)$media['deleted'] !== 1 || (int)$media['local_hidden'] !== 0) {
             throw new InvalidArgumentException('该媒体已下架或已删除，请重新选择');
         }
 
@@ -74,7 +74,7 @@ class GeoOrderService
             'user_id' => $userId,
             'order_no' => self::newOrderNo(),
             'article_id' => $articleId,
-            'media_id' => $mediaId,
+            'media_id' => (int)$media['id'],
             'sourceid' => (string)$media['sourceid'],
             'resource_type' => (int)$media['resource_type'],
             'media_name' => (string)$media['name'],
@@ -145,7 +145,7 @@ class GeoOrderService
         }
 
         // 推送前刷新资源价与状态，避免海讯调价后 priceError。
-        $media = GeoMedia::where('id', (int)$order['media_id'])->findOrEmpty();
+        $media = GeoMedia::catalog()->where('sourceid', (string)$order['sourceid'])->findOrEmpty();
         if ($media->isEmpty()) {
             self::fail($order, '媒体资源不存在', false);
             return $order;
