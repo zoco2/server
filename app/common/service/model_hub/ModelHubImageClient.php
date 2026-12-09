@@ -48,6 +48,10 @@ final class ModelHubImageClient extends ModelHubBillingClient
                         'model' => $model,
                         'sizes' => $sizes,
                     ];
+                    $displayName = $metadata['display_name'] ?? $entry['display_name'] ?? null;
+                    if (is_string($displayName) && trim($displayName) !== '') {
+                        $modelOffer['display_name'] = trim($displayName);
+                    }
                     if (($metadata['features']['reference_image'] ?? null) === true) {
                         $modelOffer['reference_image'] = true;
                     }
@@ -61,7 +65,7 @@ final class ModelHubImageClient extends ModelHubBillingClient
     public static function isSize(mixed $size): bool
     {
         return is_string($size) && strlen($size) <= 64
-            && preg_match('/\A(?:[1-9][0-9]*x[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?K)\z/i', $size) === 1;
+            && preg_match('/\A(?:[1-9][0-9]*[x:][1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?K|auto)\z/i', $size) === 1;
     }
 
     public function requireAvailableSize(string $provider, string $model, string $size, bool $withReference = false): void
