@@ -20,6 +20,8 @@ class GeoMediaSyncService
 {
     /** 单页条数，海讯建议不超过 3000。 */
     public const PAGE_SIZE = 1000;
+    private const MAX_PAGES = 10000;
+    private const GONE_BATCH_SIZE = 1000;
 
     /** 单页抓取最大重试次数。 */
     public const MAX_ATTEMPTS = 3;
@@ -59,7 +61,7 @@ class GeoMediaSyncService
         $total = 0;
         $page = 1;
         $pages = 0;
-        $pagesTotal = 1;
+        $largestPage = 1;
         $limited = false;
 
         do {
@@ -72,7 +74,9 @@ class GeoMediaSyncService
             // data.list 可能是对象（海讯偶尔按 sourceid 做 key），统一成列表。
             $list = array_values(is_array($payload['list']) ? $payload['list'] : []);
             $pages++;
-            $pagesTotal = max(1, (int)ceil($total / self::PAGE_SIZE));
+            $seenBeforePage = count($seen);
+            $largestPage = max($largestPage, count($list));
+            $pagesTotal = max($page, (int)ceil($total / $largestPage));
             if ($onProgress !== null) {
                 $onProgress([
                     'phase' => 'page',
@@ -94,7 +98,7 @@ class GeoMediaSyncService
                     continue;
                 }
                 $sourceid = trim((string)($row['sourceid'] ?? ''));
-                if ($sourceid === '') {
+                if ($sourceid === '' || isset($seen[$sourceid])) {
                     continue;
                 }
                 $seen[$sourceid] = true;
@@ -106,11 +110,11 @@ class GeoMediaSyncService
                 }
             }
             $page++;
-        } while ($list !== [] && $page <= $pagesTotal && $page <= 200);
+        } while (count($seen) > $seenBeforePage && count($seen) < $total && $page <= self::MAX_PAGES);
 
         $gone = 0;
         // 上游提前返回空页、重复资源或达到分页上限时，不应按全量结果下架。
-        if (!$limited && count($seen) < $total) {
+        if (!$limited && count($seen) !== $total) {
             throw new Exception(sprintf(
                 '媒体同步不完整：海讯社报告 %d 条，本次收到 %d 个不同资源（%d 页），未下架缺失媒体',
                 $total,
@@ -119,8 +123,8 @@ class GeoMediaSyncService
             ));
         }
         // 限制条数时数据不完整，不能判断哪些资源已经下线。
-        if ($markMissing && !$limited && $seen !== []) {
-            $gone = self::markGone($type, array_keys($seen));
+        if ($markMissing && !$limited) {
+            $gone = self::markGone($type, $seen);
         }
 
         return [
@@ -327,26 +331,32 @@ class GeoMediaSyncService
         return false;
     }
 
-    /**
-     * 全量同步后，本次未出现的资源标记 gone（海讯已删除）。
-     *
-     * @param int $tenantId 租户 ID
-     * @param int $type 资源类型
-     * @param array<int, string> $seenIds 本次出现的资源ID
-     */
-    private static function markGone(int $type, array $seenIds): int
+    /** @param array<int|string, bool> $seen 本次完整同步收到的资源 ID */
+    private static function markGone(int $type, array $seen): int
     {
-        $query = GeoMedia::catalog()->where(['resource_type' => $type])
-            ->where('sync_status', '<>', 'gone');
-        if ($seenIds !== []) {
-            $query->whereNotIn('sourceid', $seenIds);
-        }
-        return (int)$query->update([
-            'flag' => 0,
-            'deleted' => 0,
-            'sync_status' => 'gone',
-            'update_time' => time(),
-        ]);
+        $query = GeoMedia::catalog()->where('resource_type', $type)->where('sync_status', '<>', 'gone');
+        $lastId = 0;
+        $gone = 0;
+        do {
+            $rows = (clone $query)->where('id', '>', $lastId)
+                ->order('id', 'asc')->limit(self::GONE_BATCH_SIZE)->column('sourceid', 'id');
+            $missing = [];
+            foreach ($rows as $id => $sourceId) {
+                $lastId = (int)$id;
+                if (!isset($seen[$sourceId])) {
+                    $missing[] = $lastId;
+                }
+            }
+            if ($missing !== []) {
+                $gone += (int)(clone $query)->whereIn('id', $missing)->update([
+                    'flag' => 0,
+                    'deleted' => 0,
+                    'sync_status' => 'gone',
+                    'update_time' => time(),
+                ]);
+            }
+        } while (count($rows) === self::GONE_BATCH_SIZE);
+        return $gone;
     }
 
     /**

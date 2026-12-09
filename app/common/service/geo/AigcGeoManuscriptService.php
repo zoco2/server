@@ -208,8 +208,11 @@ class AigcGeoManuscriptService
         }
         $payload = self::request('POST', '/api/media/resources/list' . $type . 'ON', $body, $openToken);
         $data = is_array($payload['data'] ?? null) ? $payload['data'] : [];
-        $list = is_array($data['list'] ?? null) ? array_values($data['list']) : [];
-        return ['total' => (int)($data['total'] ?? 0), 'list' => $list];
+        $total = filter_var($data['total'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($total === false || !is_array($data['list'] ?? null)) {
+            throw new \UnexpectedValueException('海讯社资源列表返回格式无效，无法确认同步完整');
+        }
+        return ['total' => $total, 'list' => array_values($data['list'])];
     }
 
     /**
