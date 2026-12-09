@@ -140,8 +140,8 @@ final class MiniDramaProductImages
         if (!ModelHubImageClient::isSize($size)) {
             throw new InvalidArgumentException('请选择商品四视图的分辨率');
         }
-        $dimensions = explode('x', strtolower($size));
-        if (count($dimensions) === 2 && $dimensions[0] !== $dimensions[1]) {
+        if (strcasecmp($size, 'auto') === 0
+            || (preg_match('/\A([0-9]+)[x:]([0-9]+)\z/i', $size, $dimensions) === 1 && $dimensions[1] !== $dimensions[2])) {
             throw new InvalidArgumentException('商品四视图需要正方形分辨率');
         }
     }

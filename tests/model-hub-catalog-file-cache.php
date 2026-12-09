@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 use app\common\service\model_hub\ModelHubBillingClient;
+use app\common\service\minidrama\MiniDramaProductImages;
 use app\common\service\model_hub\ModelHubCatalogService;
+use app\common\service\model_hub\ModelHubImageClient;
 use think\App;
 use think\app\MultiApp;
 use think\facade\Cache;
@@ -45,6 +47,18 @@ try {
         'skus' => [['id' => 'test-video-sku', 'model' => $model, 'capability' => 'video', 'enabled' => true, 'version' => 2,
             'variant' => '480p', 'rates' => [['metric' => 'video_seconds', 'price_nano' => '1000000']]]],
     ];
+    $imageModel = 'gpt-image-2.6';
+    $catalog['models'][] = [
+        'id' => $imageModel, 'display_name' => 'GPT Image 2.6', 'providers' => [[
+            'id' => 'power_market', 'name' => '算力超市', 'capabilities' => ['image'],
+            'model_metadata' => ['image' => ['features' => ['async_only' => true, 'reference_image' => true],
+                'limits' => ['max_images' => 1, 'sizes' => ['1:1', '16:9', 'auto', 'bogus']]]],
+        ]],
+    ];
+    $catalog['skus'][] = [
+        'id' => 'test-image-sku', 'model' => $imageModel, 'capability' => 'image', 'variant' => '',
+        'enabled' => true, 'version' => 1, 'rates' => [['metric' => 'images', 'price_nano' => '250000000']],
+    ];
     $old = ['synced_at' => 1] + $catalog;
     unset($old['models'][0]['providers'][0]['model_metadata']['video']['features']['reference_image']);
     $client = new class('https://model-hub.fixture.invalid', 'test') extends ModelHubBillingClient {
@@ -78,6 +92,31 @@ try {
     ], $client);
     check($quote['price_version'] === 2 && $quote['estimated_amount_nano'] === 4_000_000 && $client->reads === 1,
         'reference-image quote uses updated capability and SKU without reading Model Hub');
+
+    $imageClient = new ModelHubImageClient('https://model-hub.fixture.invalid', 'test');
+    $imageOffer = $imageClient->textImageModels();
+    check($imageOffer === [[
+        'provider' => 'power_market', 'provider_name' => '算力超市', 'model' => $imageModel,
+        'sizes' => ['1:1', '16:9', 'auto'], 'display_name' => 'GPT Image 2.6', 'reference_image' => true,
+    ]], 'synced image offer exposes its friendly name and advertised aspect ratios');
+    $imageClient->requireAvailableSize('power_market', $imageModel, '1:1', true);
+    $productQuote = ModelHubCatalogService::quote('power_market', [
+        'capability' => 'image', 'model' => $imageModel, 'size' => '1:1', 'n' => 1,
+    ], $client);
+    check($productQuote['estimated_amount_nano'] === 250_000_000 && $productQuote['sku_id'] === 'test-image-sku',
+        'square aspect ratio resolves the default per-image SKU');
+    $requireSquare = new ReflectionMethod(MiniDramaProductImages::class, 'requireSquare');
+    foreach (['1:1', '1024x1024', '1K'] as $squareSize) {
+        $requireSquare->invoke(null, $squareSize);
+    }
+    foreach (['16:9', '1280x720', 'auto'] as $nonSquareSize) {
+        try {
+            $requireSquare->invoke(null, $nonSquareSize);
+            throw new LogicException('non-square image size was accepted');
+        } catch (InvalidArgumentException $error) {
+            check($error->getMessage() === '商品四视图需要正方形分辨率', 'four-view quote rejects non-square sizes');
+        }
+    }
 
     startApp($root, 'platformapi');
     try {
