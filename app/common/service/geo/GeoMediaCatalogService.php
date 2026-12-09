@@ -32,7 +32,7 @@ class GeoMediaCatalogService
      */
     public static function types(): array
     {
-        $base = GeoMedia::where(self::ON_SALE);
+        $base = GeoMedia::catalog()->where(self::ON_SALE);
         $counts = (clone $base)
             ->group('resource_type')
             ->column('count(*)', 'resource_type');
@@ -79,7 +79,7 @@ class GeoMediaCatalogService
         $pageSize = min(100, max(1, (int)($params['page_size'] ?? 20)));
         $pageNo = max(1, (int)($params['page_no'] ?? 1));
 
-        $query = GeoMedia::where(self::ON_SALE);
+        $query = GeoMedia::catalog()->where(self::ON_SALE);
         self::applyFilters($query, $params);
 
         $count = (int)(clone $query)->count();
@@ -102,8 +102,8 @@ class GeoMediaCatalogService
      */
     public static function detail(int $id): array
     {
-        $row = GeoMedia::where(self::ON_SALE)->where('id', $id)->findOrEmpty();
-        if ($row->isEmpty()) {
+        $row = GeoMedia::findCatalogMedia($id);
+        if ($row->isEmpty() || (int)$row['flag'] !== 1 || (int)$row['deleted'] !== 1 || (int)$row['local_hidden'] !== 0) {
             throw new \Exception('媒体资源不存在或已下架');
         }
         return self::publicRow($row->toArray());

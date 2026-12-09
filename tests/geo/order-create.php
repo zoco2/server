@@ -14,11 +14,14 @@ namespace app\common\service {
 }
 
 namespace app\common\model {
-    // Use the real ORM and GEO models with an isolated database, without app tenant scopes.
+    // Use the real ORM and GEO models with an isolated database, with an isolated stand-in for the tenant scope.
     class BaseModel extends \think\Model
     {
         protected $autoWriteTimestamp = 'int';
-        public static function onBeforeInsert($model): void { $model->tenant_id = 7; }
+        public static int $tenant = 7;
+        protected $globalScope = ['tenantId'];
+        public static function scopeTenantId($query): void { $query->where('tenant_id', self::$tenant); }
+        public static function onBeforeInsert($model): void { $model->tenant_id = self::$tenant; }
     }
 }
 
@@ -63,6 +66,8 @@ namespace app\common\service\geo {
 namespace {
     use app\common\enum\user\AccountLogEnum;
     use app\common\model\geo\GeoOrder;
+    use app\common\model\BaseModel;
+    use app\common\model\geo\GeoMedia;
     use app\common\service\geo\AigcGeoManuscriptService;
     use app\common\service\geo\GeoOrderService;
     use think\DbManager;
@@ -111,22 +116,26 @@ namespace {
     $db->name('geo_article')->insert([
         'id' => 14, 'tenant_id' => 7, 'user_id' => 23,
         'title' => '测试稿件', 'content' => '<p>正文</p>',
-        'preview_url' => 'https://tenant.example/api/geo.article/preview?token=test',
+        'preview_url' => 'https://tenant.example/public-preview/test',
     ]);
     $db->name('geo_media')->insertAll([
-        ['id' => 59479, 'tenant_id' => 7, 'sourceid' => 'single-media', 'resource_type' => 1,
+        ['id' => 59479, 'tenant_id' => 0, 'sourceid' => 'single-media', 'resource_type' => 1,
             'name' => '单价媒体', 'costprice' => 322, 'price_ratio' => 1.75,
             'price_type_json' => '[]', 'flag' => 1, 'deleted' => 1],
-        ['id' => 59480, 'tenant_id' => 7, 'sourceid' => 'multi-media', 'resource_type' => 12,
+        ['id' => 59480, 'tenant_id' => 0, 'sourceid' => 'multi-media', 'resource_type' => 12,
             'name' => '多价媒体', 'costprice' => 80, 'price_ratio' => 1.75,
             'price_type_json' => '[{"type":2,"price":80},{"type":3,"price":120}]', 'flag' => 1, 'deleted' => 1],
     ]);
+
+    $shared = $db->name('geo_media')->where('id', 59479)->find();
+    $db->name('geo_media')->insert(array_replace($shared, ['id' => 59481, 'tenant_id' => 7, 'costprice' => 999]));
+    checkOrder((int)GeoMedia::findCatalogMedia(59481)['id'] === 59479, 'Old tenant media ID must resolve to the shared media');
 
     $db->name('user')->insert(['id' => 23, 'tenant_id' => 7, 'user_money' => 100000]);
     $balance = static fn (): int => (int)$db->name('user')->where('id', 23)->value('user_money');
     $ledger = static fn (array $order): array => $db->name('user_account_log')
         ->whereLike('source_sn', $order['order_no'] . '-%')->order('id')->select()->toArray();
-    $GLOBALS['geoOrderSuffixes'] = [123, 123, 124, 125, 126, 127];
+    $GLOBALS['geoOrderSuffixes'] = [123, 123, 124, 125, 126, 127, 128];
     $first = GeoOrderService::create(23, ['article_id' => 14, 'media_id' => 59479, 'price_type' => 1]);
     checkOrder($first['status'] === 0 && $first['remote_flag'] === 0, 'Successful submission must be pending');
     checkOrder($first['cost_price'] === 322.0 && $first['sale_price'] === 402.5, 'Single-price order quote must match');
@@ -201,6 +210,21 @@ namespace {
         'status' => GeoOrder::STATUS_PENDING, 'remote_flag' => GeoOrder::STATUS_PENDING]);
     GeoOrderService::sync($legacy);
     checkOrder($balance() === 302 && $ledger($legacy->toArray()) === [], 'Old orders without a reservation produce no refund');
+
+    $db->name('geo_article')->insert([
+        'id' => 15, 'tenant_id' => 8, 'user_id' => 24,
+        'title' => '第二个租户的稿件', 'content' => '<p>正文</p>',
+        'preview_url' => 'https://other.example/public-preview/test',
+    ]);
+    $db->name('user')->insert(['id' => 24, 'tenant_id' => 8, 'user_money' => 100000]);
+    $tenant7Catalog = GeoMedia::catalog()->order('id')->select()->toArray();
+    BaseModel::$tenant = 8;
+    checkOrder(GeoMedia::catalog()->order('id')->select()->toArray() === $tenant7Catalog, 'Both tenants must see an identical catalog');
+    checkOrder(GeoMedia::findCatalogMedia(59481)->isEmpty(), 'Other tenant cannot resolve a private legacy media ID');
+    $other = GeoOrderService::create(24, ['article_id' => 15, 'media_id' => 59479, 'expected_points' => 303]);
+    checkOrder((int)$db->name('geo_order')->where('id', $other['id'])->value('tenant_id') === 8, 'Order must belong to the article tenant');
+    checkOrder((int)$db->name('user')->where('id', 24)->value('user_money') === 99697 && $balance() === 302, 'Only the ordering tenant user is charged');
+    checkOrder(end(AigcGeoManuscriptService::$submissions)['price'] === 2.42, 'Both tenants submit the original channel price');
 
     echo "PASS: media order pricing, reservation, provider balance rejection, retry and idempotent refund\n";
 }
