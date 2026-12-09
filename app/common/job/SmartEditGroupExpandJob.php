@@ -7,6 +7,7 @@ use app\common\service\smart_edit\SmartEditGroupService;
 use app\common\service\smart_edit\SmartEditService;
 use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\smart_edit\SmartEditBillingService;
+use app\common\service\smart_edit\SmartEditMaterialUsage;
 use think\facade\Db;
 use think\facade\Log;
 
@@ -71,9 +72,15 @@ class SmartEditGroupExpandJob extends Job
                     return [];
                 }
                 $taskIds = $this->expand($locked, $tenantId);
+                if ($taskIds === []) {
+                    SmartEditBillingService::settleGroup($locked, 0);
+                }
                 $locked->save([
-                    'status' => SmartEditGroup::STATUS_SUBMITTED, 'error_code' => '',
-                    'error_message' => '', 'update_time' => time(),
+                    'status' => $taskIds === [] ? SmartEditGroup::STATUS_FAILED : SmartEditGroup::STATUS_SUBMITTED,
+                    'combo_count' => count($taskIds),
+                    'error_code' => $taskIds === [] ? 'MATERIAL_USAGE_LIMIT' : '',
+                    'error_message' => $taskIds === [] ? '视频素材使用次数不足，请更换素材' : '',
+                    'update_time' => time(),
                 ]);
                 return $taskIds;
             });
@@ -142,8 +149,16 @@ class SmartEditGroupExpandJob extends Job
 
         $workGroupId = SmartEditService::lockOutputGroup($tenantId, $userId, $shared);
         $combos = SmartEditGroupService::expandShots($shots);
+        $capacity = SmartEditMaterialUsage::capacity($tenantId, $userId, array_merge(...array_column($shots, 'videos')));
         $taskIds = [];
         foreach ($combos as $index => $clips) {
+            if (count($taskIds) >= (int)$group['combo_count']) {
+                break;
+            }
+            $fileIds = SmartEditMaterialUsage::take($capacity, $clips);
+            if ($fileIds === null) {
+                continue;
+            }
             $comboIndex = $index + 1;
             // 多组标题按 combo 序号循环对应：C1→G0，C2→G1，…，用完从头再来
             $taskShared = SmartEditService::sharedForCombo($shared, $comboIndex);
@@ -155,7 +170,8 @@ class SmartEditGroupExpandJob extends Job
                     $clips,
                     $batchNo,
                     $comboIndex,
-                    $workGroupId
+                    $workGroupId,
+                    materialFileIds: $fileIds
                 );
             } catch (\Throwable $e) {
                 // 带上组合序号和素材，排查时直接知道是哪条视频出的问题

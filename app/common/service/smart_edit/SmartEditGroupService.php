@@ -46,7 +46,6 @@ class SmartEditGroupService
         $title = mb_substr($title, 0, 100);
 
         $shots = self::normalizeShots($params['shots'] ?? []);
-        $comboCount = self::countCombos($shots);
 
         // 共用配置走与单任务完全相同的归一化，保证两边语义一致
         $shared = SmartEditService::normalizeSharedForGroup($params);
@@ -76,7 +75,14 @@ class SmartEditGroupService
         // 不把问题留给后台展开任务。
         SmartEditService::assertSharedResolvable($tenantId, $shared);
 
-        // 组合数已确定，提交时按总条数预占并保存本次单价。
+        $comboCount = self::availableComboCount($tenantId, $userId, $shots);
+        if ($comboCount === 0) {
+            throw new Exception('视频素材使用次数不足，请更换素材');
+        }
+        if (isset($params['expected_combo_count']) && (string)$params['expected_combo_count'] !== (string)$comboCount) {
+            throw new Exception('可用组合数量已变更，请刷新预估后重新提交');
+        }
+        // 提交时按可用组合数预占算力并保存本次单价。
         $shared['unit_points'] = SmartEditBillingService::quote($params);
         $shared['reserved_points'] = $shared['unit_points'] * $comboCount;
         $batchNo = self::newBatchNo();
@@ -356,6 +362,18 @@ class SmartEditGroupService
             $total *= max(1, count($shot['videos'] ?? []));
         }
         return $total;
+    }
+
+    public static function availableComboCount(int $tenantId, int $userId, array $shots): int
+    {
+        $capacity = SmartEditMaterialUsage::capacity($tenantId, $userId, array_merge(...array_column($shots, 'videos')));
+        $count = 0;
+        foreach (self::expandShots($shots) as $clips) {
+            if (SmartEditMaterialUsage::take($capacity, $clips) !== null) {
+                $count++;
+            }
+        }
+        return $count;
     }
 
     /**

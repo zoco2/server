@@ -23,6 +23,7 @@ use think\facade\Log;
  */
 class SmartEditService
 {
+    public const WORK_REF_PREFIX = 'smart_edit:task:';
     public const MAX_CLIPS = 20;
     public const MAX_POLL_ATTEMPTS = 240;
     public const CLIP_STAGE_TIMEOUT = 900;
@@ -128,7 +129,8 @@ class SmartEditService
         $shared['unit_points'] = SmartEditBillingService::quote($params);
         $task = Db::transaction(static function () use ($tenantId, $userId, $shared, $clips, $params) {
             $workGroupId = self::lockOutputGroup($tenantId, $userId, $params);
-            $task = self::createTask($tenantId, $userId, $shared, $clips, workGroupId: $workGroupId);
+            $fileIds = SmartEditMaterialUsage::eligibleFiles($tenantId, $userId, $clips);
+            $task = self::createTask($tenantId, $userId, $shared, $clips, workGroupId: $workGroupId, materialFileIds: $fileIds);
             SmartEditBillingService::reserve($tenantId, $userId, $shared['unit_points'], 1, (string)$task['task_no']);
             return $task;
         });
@@ -182,7 +184,8 @@ class SmartEditService
         string $batchNo = '',
         int $comboIndex = 0,
         int $workGroupId = 0,
-        array $modelHubVideoIds = []
+        array $modelHubVideoIds = [],
+        ?array $materialFileIds = null
     ): SmartEditTask {
         $editType = (string)($shared['edit_type'] ?? SmartEditTask::TYPE_MERGE);
         $title = (string)($shared['title'] ?? '多视频合并');
@@ -305,6 +308,7 @@ class SmartEditService
                 'edit_type' => $editType,
                 'title' => $title,
                 'clips' => $clips,
+                'material_file_ids' => $materialFileIds,
                 'cover_uri' => $coverUri,
                 'aspect_ratio' => $aspectRatio,
                 'transitions' => $transitionKeys,
@@ -470,7 +474,7 @@ class SmartEditService
             $now = time();
             Db::name('work_item')->insert([
                 'tenant_id' => $tenantId, 'user_id' => $userId, 'type' => 'video', 'group_id' => $workGroupId,
-                'source_ref' => 'smart_edit:task:' . $task['id'], 'title' => $title,
+                'source_ref' => self::WORK_REF_PREFIX . $task['id'], 'title' => $title,
                 'create_time' => $now, 'update_time' => $now,
             ]);
         }
@@ -558,6 +562,9 @@ class SmartEditService
         }
         $changed = SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $task, ?SmartEditGroup $group) use ($output) {
             $params = (array)$task['params_json'];
+            if (isset($params['material_file_ids'])) {
+                SmartEditMaterialUsage::eligibleFiles((int)$task['tenant_id'], (int)$task['user_id'], (array)$params['clips']);
+            }
             $params['billing_attempt'] = SmartEditBillingService::attempt($task) + 1;
             $stagedClips = !empty($params['model_hub_video_ids']);
             if ($stagedClips) {
@@ -1851,6 +1858,7 @@ class SmartEditService
 
     private static function markSuccess(SmartEditTask $task, array $job): void
     {
+        SmartEditMaterialUsage::recordSuccess($task);
         $uri = (string)$task['output_target'];
         $duration = (float)$job['duration'];
         $inputDuration = (float)$task['input_duration'];
