@@ -45,9 +45,10 @@ namespace app\common\service\geo {
         {
             return $message;
         }
+        public static array $resourcePages = [];
         public static function resources(string $token, int $type, int $page, int $limit): array
         {
-            return ['total' => 1001, 'list' => []];
+            return self::$resourcePages[$page] ?? ['total' => 1001, 'list' => []];
         }
 
         public static function accessToken(): string
@@ -123,6 +124,13 @@ namespace {
         'title' => '测试稿件', 'content' => '<p>正文</p>',
         'preview_url' => 'https://tenant.example/public-preview/test',
     ]);
+    foreach ([
+        'classify', 'region', 'portalmedia', 'industrystr', 'searchcoll', 'entrancelink', 'caseurl',
+        'remark', 'linktype', 'publishtime', 'newsresource', 'weekendpublish', 'searchcollint',
+        'pcweight', 'wapweight', 'entrlevel', 'recommend', 'sync_status', 'detail_json', 'last_sync_time',
+    ] as $column) {
+        $connection->execute("ALTER TABLE geo_media ADD COLUMN $column TEXT");
+    }
     $db->name('geo_media')->insertAll([
         ['id' => 59479, 'tenant_id' => 0, 'sourceid' => 'single-media', 'resource_type' => 1,
             'name' => '单价媒体', 'costprice' => 322, 'price_ratio' => 1.75,
@@ -239,6 +247,26 @@ namespace {
     }
     checkOrder((int)$db->name('geo_media')->where('id', 59479)->value('flag') === 1,
         'Incomplete sync must preserve the status of unseen media');
+
+    $db->name('geo_media')->where('tenant_id', 0)->update(['sync_status' => 'synced']);
+    $db->name('geo_media')->insertAll([
+        ['id' => 59482, 'tenant_id' => 0, 'sourceid' => 'second-soft', 'resource_type' => 1, 'sync_status' => 'synced', 'flag' => 1],
+        ['id' => 59483, 'tenant_id' => 0, 'sourceid' => 'missing-soft', 'resource_type' => 1, 'sync_status' => 'synced', 'flag' => 1],
+    ]);
+    AigcGeoManuscriptService::$resourcePages = [
+        1 => ['total' => 2, 'list' => [['sourceid' => 'single-media', 'name' => '首页媒体', 'costprice' => 24]]],
+        2 => ['total' => 2, 'list' => [['sourceid' => 'second-soft', 'name' => '第二页媒体', 'costprice' => 30]]],
+    ];
+    $result = \app\common\service\geo\GeoMediaSyncService::syncType(0, 1, true);
+    checkOrder($result['pages'] === 2 && $result['updated'] === 2 && $result['gone'] === 1,
+        'Short upstream pages must be followed until all resources arrive, then reconcile missing media');
+    checkOrder((float)$db->name('geo_media')->where('id', 59482)->value('costprice') === 30.0,
+        'An existing media on a later page must be updated in place');
+    checkOrder($db->name('geo_media')->where('id', 59483)->value('sync_status') === 'gone',
+        'Unseen shared media must be taken down after a complete sync');
+    checkOrder((int)$db->name('geo_media')->where('id', 59481)->value('flag') === 1
+        && (int)$db->name('geo_media')->where('id', 59480)->value('flag') === 1,
+        'Reconciliation must leave tenant legacy rows and other resource types alone');
 
     echo "PASS: media order pricing, reservation, provider balance rejection, retry and idempotent refund\n";
 }
