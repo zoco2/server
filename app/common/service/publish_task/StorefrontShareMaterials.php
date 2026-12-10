@@ -14,7 +14,7 @@ final class StorefrontShareMaterials
     private const SESSION_TTL = 1800;
 
     /** @return array{materials:array,share_session?:string} */
-    public static function prepare(array $context, string $platform, mixed $session): array
+    public static function prepare(array $context, string $platform, mixed $session, mixed $pageClaim = null): array
     {
         $groups = $context['groups'];
         $mediaType = isset($groups['video']) ? 'video' : 'finished_image';
@@ -38,9 +38,7 @@ final class StorefrontShareMaterials
             return ['materials' => $materials, 'share_session' => $session];
         }
 
-        $materials = PublishTaskMaterialService::pickStorefrontMaterials(
-            $context['tenant_id'], $context['user_id'], $platform, $groups
-        );
+        $materials = PublishTaskMaterialService::pickStorefrontMaterials($context, $platform, $pageClaim);
         if ($materials === []) {
             throw new ShareServiceException($mediaType === 'video' ? '该入口的成片组暂无可投稿的视频' : '该入口的成片组暂无可投稿的图片');
         }

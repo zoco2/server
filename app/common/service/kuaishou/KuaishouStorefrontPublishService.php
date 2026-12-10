@@ -22,12 +22,10 @@ final class KuaishouStorefrontPublishService
     private const TABLE = 'storefront_kuaishou_session';
     private const SESSION_TTL = 1800;
 
-    public static function prepare(array $context): array
+    public static function prepare(array $context, array $input = []): array
     {
         $groups = $context['groups'];
-        $materials = PublishTaskMaterialService::pickStorefrontMaterials(
-            $context['tenant_id'], $context['user_id'], 'kuaishou', $groups
-        );
+        $materials = PublishTaskMaterialService::pickStorefrontMaterials($context, 'kuaishou', $input['page_claim'] ?? null);
         if ($materials === []) {
             throw new ShareServiceException(isset($groups['video']) ? '该入口的成片组暂无可投稿的视频' : '该入口的成片组暂无可投稿的图片');
         }
