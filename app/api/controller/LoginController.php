@@ -16,6 +16,8 @@ namespace app\api\controller;
 
 use app\api\validate\{LoginAccountValidate, RegisterValidate, WebScanLoginValidate, WechatLoginValidate};
 use app\api\logic\LoginLogic;
+use app\common\service\tenant\MerchantImpersonationService;
+use DomainException;
 
 /**
  * 登录注册
@@ -25,8 +27,24 @@ use app\api\logic\LoginLogic;
 class LoginController extends BaseApiController
 {
 
-    public array $notNeedLogin = ['register', 'account', 'logout', 'codeUrl', 'oaLogin', 'mnpLogin', 'silentLogin', 'getScanCode', 'scanLogin', 'wechatPcAuthorize', 'wechatPcLogin'];
+    public array $notNeedLogin = ['register', 'account', 'logout', 'codeUrl', 'oaLogin', 'mnpLogin', 'silentLogin', 'getScanCode', 'scanLogin', 'wechatPcAuthorize', 'wechatPcLogin', 'merchantImpersonation'];
 
+
+    public function merchantImpersonation()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请求方式无效');
+        }
+        try {
+            return $this->data(MerchantImpersonationService::exchange(
+                (int)($this->request->tenantId ?? 0),
+                (string)$this->request->post('ticket', ''),
+                (string)$this->request->post('proof', '')
+            ));
+        } catch (DomainException $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
 
     /**
      * @notes 注册账号

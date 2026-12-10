@@ -19,6 +19,8 @@ use app\tenantapi\logic\user\UserLogic;
 use app\tenantapi\validate\user\AdjustUserMoney;
 use app\tenantapi\validate\user\UserValidate;
 use app\common\service\membership\MembershipService;
+use app\common\service\tenant\MerchantImpersonationService;
+use DomainException;
 use Exception;
 
 /**
@@ -28,6 +30,26 @@ use Exception;
  */
 class UserController extends BaseAdminController
 {
+
+    public function impersonate()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请求方式无效');
+        }
+        try {
+            $result = MerchantImpersonationService::issue(
+                $this->tenantId,
+                $this->adminId,
+                (int)$this->request->post('brand_id', 0),
+                (int)$this->request->post('user_id', 0),
+                (string)$this->request->post('redirect', '/ai'),
+                (string)$this->request->post('proof', '')
+            );
+            return $this->data($result);
+        } catch (DomainException $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
 
     /**
      * @notes 用户列表

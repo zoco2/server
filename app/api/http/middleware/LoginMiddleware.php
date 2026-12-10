@@ -19,6 +19,7 @@ namespace app\api\http\middleware;
 use app\common\cache\UserTokenCache;
 use app\common\service\JsonService;
 use app\api\service\UserTokenService;
+use app\common\service\tenant\MerchantImpersonationService;
 use think\facade\Config;
 use Throwable;
 
@@ -73,7 +74,8 @@ class LoginMiddleware
             //获取临近过期自动续期时长
             $beExpireDuration = Config::get('project.user_token.be_expire_duration');
             //token续期
-            if (time() > ($userInfo['expire_time'] - $beExpireDuration)) {
+            if (!MerchantImpersonationService::isToken((string)$token)
+                && time() > ($userInfo['expire_time'] - $beExpireDuration)) {
                 $result = UserTokenService::overtimeToken($token);
                 //续期失败（数据表被删除导致）
                 if (empty($result)) {
