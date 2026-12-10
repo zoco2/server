@@ -48,10 +48,10 @@ class GeoOrderSync extends Command
                     $stat['failed']
                 ));
             }
-            return self::SUCCESS;
+            return 0;
         } catch (\Exception $e) {
             $output->error('同步失败：' . $e->getMessage());
-            return self::FAILURE;
+            return 1;
         }
     }
 }
