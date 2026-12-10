@@ -18,6 +18,7 @@ namespace app\common\cache;
 use app\common\cache\BaseCache;
 use app\common\model\user\User;
 use app\common\model\user\UserSession;
+use app\common\service\tenant\MerchantImpersonationService;
 
 class UserTokenCache extends BaseCache
 {
@@ -37,6 +38,10 @@ class UserTokenCache extends BaseCache
      */
     public function getUserInfo($token)
     {
+        if (MerchantImpersonationService::isToken((string)$token)) {
+            return MerchantImpersonationService::userInfo((string)$token);
+        }
+
         //直接从缓存获取
         $userInfo = $this->get($this->prefix . $token);
         if ($userInfo) {

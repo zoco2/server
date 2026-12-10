@@ -61,7 +61,7 @@ class AuthMiddleware
         if ($templateApproval) {
             $accessUri = $templateUri;
         }
-        $requiresUserEditPermission = in_array($accessUri, ['user.user/add', 'merchant.brand/add', 'merchant.brand/delete'], true);
+        $requiresUserEditPermission = in_array($accessUri, ['user.user/add', 'user.user/impersonate', 'merchant.brand/add', 'merchant.brand/delete'], true);
         if ($requiresUserEditPermission) {
             $accessUri = 'user.user/edit';
         }

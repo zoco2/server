@@ -17,6 +17,7 @@ namespace app\api\service;
 
 use app\common\cache\UserTokenCache;
 use app\common\model\user\UserSession;
+use app\common\service\tenant\MerchantImpersonationService;
 use think\facade\Config;
 
 class UserTokenService
@@ -119,6 +120,9 @@ class UserTokenService
      */
     public static function expireToken($token)
     {
+        if (MerchantImpersonationService::isToken((string)$token)) {
+            return MerchantImpersonationService::revoke((string)$token);
+        }
         $userSession = UserSession::where([])->where('token', '=', $token)
             ->find();
         if (empty($userSession)) {
