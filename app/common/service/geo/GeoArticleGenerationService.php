@@ -22,6 +22,7 @@ class GeoArticleGenerationService
     private const MAX_TOOL_ROUNDS = 4;
     private const MAX_TOOL_CALLS = 8;
     private const MAX_OUTPUT_TOKENS = 8192;
+    private const VALIDATE_TOOL_NAME = 'validate_article_json';
     private const TOOL_NAME = 'get_brand_article_detail';
 
     private const INSTRUCTIONS = <<<'PROMPT'
@@ -29,7 +30,7 @@ class GeoArticleGenerationService
 资料足够时直接写稿。需要核实具体事实、案例或产品细节时，按目录中的 article_id 调用 get_brand_article_detail。长文可用 next_offset 继续读。
 文章目录仅供选文。只使用与当前稿件主题相关的资料。引用案例、价格、资质、效果数据等具体事实前须在企业档案或已读取的正文中核实，缺少依据时省略对应事实。没有真实案例时，可以给出复盘方法或明确标注为示例的操作场景。
 根据用户要求生成对应篇数的独立稿件，未指定篇数时生成一篇。每篇优先回答目标读者的问题。
-最终回复只输出 JSON 对象，格式为 {"articles":[{"title":"稿件标题","digest":"摘要","content":"纯文本正文，段落用换行分隔"}]}。
+写完后调用 validate_article_json，将全部稿件作为结构化参数提交。若工具返回校验错误，修正后重新提交。参数格式为 {"articles":[{"title":"稿件标题","digest":"摘要","content":"纯文本正文，段落用换行分隔"}]}。
 每篇稿件各占 articles 数组的一项，正文不重复标题。正文中的引语优先使用中文引号“”。JSON 字符串中的英文双引号写成 \"，段落换行写成 \n。JSON 外不添加解释或标记。
 PROMPT;
 
@@ -193,7 +194,9 @@ PROMPT;
             . "\n\n【知识库文章目录】\n" . self::encode($catalog)
             . "\n\n【用户原始需求】\n" . $task['prompt'];
         $messages = [['role' => 'user', 'content' => $prompt]];
-        $tools = $catalog === [] ? [] : [self::articleDetailTool()];
+        $expectedTitles = self::expectedArticleTitles((string)$task['prompt']);
+        $validationTool = self::articleValidationTool();
+        $tools = $catalog === [] ? [$validationTool] : [self::articleDetailTool(), $validationTool];
         $candidates = $runModelRound === null ? GeoTextModelService::candidates($tenantId, $tools !== []) : [];
 
         $toolCallsUsed = 0;
@@ -203,7 +206,7 @@ PROMPT;
             if ($remaining < 10) {
                 throw new InvalidArgumentException('生成超时，请稍后重试');
             }
-            $canRead = $tools !== [] && $round < self::MAX_TOOL_ROUNDS && $toolCallsUsed < self::MAX_TOOL_CALLS;
+            $canRead = $catalog !== [] && $round < self::MAX_TOOL_ROUNDS && $toolCallsUsed < self::MAX_TOOL_CALLS;
             $params = [
                 'content' => $prompt,
                 'messages' => $messages,
@@ -214,12 +217,10 @@ PROMPT;
                 'business_id' => (int)$task['id'],
                 'max_tokens' => self::MAX_OUTPUT_TOKENS,
                 'request_timeout_seconds' => min(self::REQUEST_TIMEOUT_SECONDS, $remaining),
-                '_agent_tool_history' => $tools !== [],
+                '_agent_tool_history' => true,
             ];
-            if ($tools !== []) {
-                $params['tools'] = $tools;
-                $params['tool_choice'] = $canRead ? 'auto' : 'none';
-            }
+            $params['tools'] = $canRead ? $tools : [$validationTool];
+            $params['tool_choice'] = 'auto';
             if ($runModelRound === null) {
                 [$result, $model] = self::requestRound($task, $params, $candidates, $round + 1);
                 // 工具结果必须交回发出调用的模型，续写时只保留已实际使用的模型。
@@ -236,7 +237,9 @@ PROMPT;
                     if (($result['content_source'] ?? 'content') !== 'content' || trim((string)($result['content'] ?? '')) === '') {
                         throw new InvalidArgumentException('模型未返回正式稿件');
                     }
-                    return self::decodeArticles((string)$result['content']);
+                    $articles = self::decodeArticles((string)$result['content']);
+                    self::validateArticleTitles($articles, $expectedTitles);
+                    return $articles;
                 }
             } catch (InvalidArgumentException $e) {
                 $content = (string)($result['content'] ?? '');
@@ -253,21 +256,32 @@ PROMPT;
                 ] + ($source === 'content' ? self::responseLogFields($content) : [])));
                 throw $e;
             }
-            if (!$canRead || $toolCallsUsed + count($calls) > self::MAX_TOOL_CALLS) {
-                throw new InvalidArgumentException('知识库读取次数过多，请缩小写稿范围');
-            }
-
             $messages[] = self::assistantToolMessage($result, $calls);
             foreach ($calls as $call) {
                 if (empty($call['id'])) {
                     throw new RuntimeException('模型工具调用缺少标识');
                 }
+                if (($call['function']['name'] ?? '') === self::VALIDATE_TOOL_NAME) {
+                    try {
+                        return self::validateArticleCall($call, $expectedTitles);
+                    } catch (InvalidArgumentException $e) {
+                        if ($round === self::MAX_TOOL_ROUNDS) {
+                            throw $e;
+                        }
+                        $toolResult = ['valid' => false, 'error' => $e->getMessage()];
+                    }
+                } else {
+                    if (!$canRead || $toolCallsUsed >= self::MAX_TOOL_CALLS) {
+                        throw new InvalidArgumentException('知识库读取次数过多，请缩小写稿范围');
+                    }
+                    $toolResult = self::readArticle($scope, $articleIds, $call);
+                    $toolCallsUsed++;
+                }
                 $messages[] = [
                     'role' => 'tool',
                     'tool_call_id' => (string)$call['id'],
-                    'content' => self::encode(self::readArticle($scope, $articleIds, $call)),
+                    'content' => self::encode($toolResult),
                 ];
-                $toolCallsUsed++;
             }
         }
 
@@ -358,6 +372,11 @@ PROMPT;
                 throw new InvalidArgumentException('模型返回的稿件格式有误，无法解析为 JSON');
             }
         }
+        return self::normalizeArticles($decoded);
+    }
+
+    private static function normalizeArticles(mixed $decoded): array
+    {
         $items = $decoded->articles ?? null;
         if (!is_array($items) || $items === []) {
             throw new InvalidArgumentException('模型未返回有效的稿件列表');
@@ -446,6 +465,75 @@ REGEX;
             return ['error' => '请传入目录中的 article_id 和有效的 offset'];
         }
         return GeoBrandKnowledgeService::articleDetail($scope, $id, $offset);
+    }
+
+    private static function validateArticleCall(array $call, array $expectedTitles): array
+    {
+        $arguments = $call['function']['arguments'] ?? null;
+        $decoded = is_string($arguments) ? json_decode($arguments) : json_decode(json_encode($arguments));
+        if (json_last_error() !== JSON_ERROR_NONE || !is_object($decoded)) {
+            throw new InvalidArgumentException('稿件 JSON 未完整闭合或格式有误，请重新提交完整的 articles');
+        }
+
+        $articles = self::normalizeArticles($decoded);
+        self::validateArticleTitles($articles, $expectedTitles);
+        return $articles;
+    }
+
+    private static function expectedArticleTitles(string $prompt): array
+    {
+        $block = preg_split('/\R\R/u', $prompt, 2)[0];
+        [$heading, $list] = array_pad(preg_split('/\R/u', $block, 2), 2, '');
+        if (rtrim($heading, '：:') !== '宣传稿标题（每个标题对应一篇，请原样使用）') {
+            return [];
+        }
+
+        preg_match_all('/^\d+\. (.+)$/mu', $list, $matches);
+        return array_map('trim', $matches[1]);
+    }
+
+    private static function validateArticleTitles(array $articles, array $expectedTitles): void
+    {
+        if ($expectedTitles === []) {
+            return;
+        }
+
+        $titles = array_column($articles, 'title');
+        sort($titles, SORT_STRING);
+        sort($expectedTitles, SORT_STRING);
+        if ($titles !== $expectedTitles) {
+            throw new InvalidArgumentException('稿件标题或篇数与任务要求不一致，请按指定标题重新提交');
+        }
+    }
+
+    private static function articleValidationTool(): array
+    {
+        return [
+            'type' => 'function',
+            'function' => [
+                'name' => self::VALIDATE_TOOL_NAME,
+                'description' => '提交完整稿件，由服务端校验参数和稿件字段。校验通过即完成写稿。',
+                'parameters' => [
+                    'type' => 'object',
+                    'required' => ['articles'],
+                    'properties' => [
+                        'articles' => [
+                            'type' => 'array',
+                            'minItems' => 1,
+                            'items' => [
+                                'type' => 'object',
+                                'required' => ['title', 'digest', 'content'],
+                                'properties' => [
+                                    'title' => ['type' => 'string', 'description' => '稿件标题'],
+                                    'digest' => ['type' => 'string', 'description' => '稿件摘要'],
+                                    'content' => ['type' => 'string', 'description' => '完整正文'],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ];
     }
 
     private static function articleDetailTool(): array
