@@ -81,7 +81,8 @@ class StoreDesignController extends BaseApiController
         try {
             $context = StoreDesignLogic::storefrontPublishContext($storeId, $platform);
             $prepared = StorefrontShareMaterials::prepare(
-                $context, $platform, $this->request->post('share_session', null, null)
+                $context, $platform, $this->request->post('share_session', null, null),
+                $this->request->post('page_claim', null, null)
             );
             $materials = $prepared['materials'];
             $result = match ($platform) {

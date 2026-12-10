@@ -253,13 +253,59 @@ final class PublishTaskMaterialService
     }
 
     /** @return array<string,array{ref:string,title:string,url?:string,text?:string}> */
-    public static function pickStorefrontMaterials(int $tenantId, int $userId, string $platform, array $groupIds): array
+    public static function pickStorefrontMaterials(array $context, string $platform, mixed $pageClaim): array
     {
-        $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
+        if ($pageClaim !== null && (!is_string($pageClaim) || !preg_match('/^[a-f0-9]{32}$/D', $pageClaim))) {
+            throw new InvalidArgumentException('门店领取会话无效，请刷新后重试');
+        }
+        $owner = ['tenant_id' => $context['tenant_id'], 'user_id' => $context['user_id']];
+        $groupIds = $context['groups'];
         $mediaType = self::configuredMediaType($platform, $groupIds);
-        return Db::transaction(static fn(): array => self::pickConfiguredMaterials(
-            $owner, $mediaType, self::lockGroups($owner, $groupIds)
-        ));
+        $claim = hash('sha256', json_encode([$context['store_id'], $groupIds, $pageClaim ?? bin2hex(random_bytes(16))], JSON_THROW_ON_ERROR));
+        $scope = $owner + ['platform' => $platform, 'storefront_claim' => $claim];
+
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                return Db::transaction(static function () use ($owner, $scope, $mediaType, $groupIds): array {
+                    $groups = self::lockGroups($owner, $groupIds);
+                    $saved = Db::name(self::TABLE)->where($scope)->lock(true)->value('materials');
+                    if (is_string($saved)) {
+                        $materials = json_decode($saved, true, flags: JSON_THROW_ON_ERROR);
+                        $fresh = self::resolveStorefrontMedia(
+                            $owner['tenant_id'], $owner['user_id'], $mediaType, $groupIds[$mediaType], $materials[$mediaType]['ref']
+                        );
+                        if ($fresh === null) {
+                            throw new InvalidArgumentException('已领取的成片不可用，请刷新页面后重新领取');
+                        }
+                        $materials[$mediaType]['url'] = $fresh['url'];
+                        return $materials;
+                    }
+                    $materials = self::pickConfiguredMaterials($owner, $mediaType, $groups);
+                    if ($materials === []) {
+                        return [];
+                    }
+                    $snapshot = $materials;
+                    $refs = [];
+                    foreach ($snapshot as $type => &$item) {
+                        $refs[$type . '_ref'] = $item['ref'];
+                        unset($item['url']);
+                    }
+                    unset($item);
+                    Db::name(self::TABLE)->insert($scope + $refs + [
+                        'run_id' => null,
+                        'staff_id' => null,
+                        'materials' => json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+                        'create_time' => time(),
+                    ]);
+                    return $materials;
+                });
+            } catch (PDOException $error) {
+                $driverCode = (int)($error->getData()['PDO Error Info']['Driver Error Code'] ?? 0);
+                if ($attempt >= 2 || !in_array($driverCode, [1062, 1205, 1213], true)) {
+                    throw $error;
+                }
+            }
+        }
     }
 
     private static function pickConfiguredMaterials(array $owner, string $mediaType, array $groups): array
@@ -290,7 +336,8 @@ final class PublishTaskMaterialService
     {
         $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
         $group = self::lockGroups($owner, [$type => $groupId])[$type];
-        if (!$group['active'] || ($group['max_uses'] > 0 && self::atLimit($owner, $type, $ref, $group['max_uses']))) {
+        // 已领取的素材已经占用了次数；这里仅校验素材仍可用。
+        if (!$group['active']) {
             return null;
         }
         $membership = Db::name('work_item')->where($owner + ['type' => $type, 'source_ref' => $ref])
