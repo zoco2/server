@@ -212,13 +212,17 @@ final class KuaishouWebClient
     private static function uploadGateway(mixed $endpoint): array
     {
         if (!is_string($endpoint)
-            || !preg_match('~^(?:(https?)://)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:gifshow|kuaishou)\.com)/?$~iD', trim($endpoint, " \t\r\n"), $matches)
+            || !preg_match('~^(?:(https?)://)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62})/?$~iD', trim($endpoint, " \t\r\n"), $matches)
             || strlen($matches[2]) > 253) {
-            throw new ShareServiceException('快手上传网关地址无效');
+            throw new ShareServiceException('快手返回的上传网关地址格式无效');
         }
         // Bare hosts use the HTTP scheme documented by Kuaishou.
         $scheme = $matches[1] !== '' ? strtolower($matches[1]) : 'http';
-        $gateway = $scheme . '://' . strtolower($matches[2]);
+        $host = strtolower($matches[2]);
+        if (!str_ends_with($host, '.gifshow.com') && !str_ends_with($host, '.kuaishou.com')) {
+            throw new ShareServiceException('快手上传网关域名未受信任');
+        }
+        $gateway = $scheme . '://' . $host;
         try {
             return [$gateway, self::pinnedConnection($gateway)];
         } catch (Throwable) {
