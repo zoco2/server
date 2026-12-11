@@ -70,7 +70,7 @@ final class MiniDramaTemplateReview
             ?? throw new InvalidArgumentException('请选择有效的共享分类'));
 
         $media = self::catalogMediaChanges($tenant, $id, $input);
-        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId, $media): array {
+        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId, $media, $input): array {
             if ($categoryId !== null && self::sharedCategoryRows($tenant)->where('id', $categoryId)->lock(true)->find() === null) {
                 throw new InvalidArgumentException('该分类不属于当前共享范围');
             }
@@ -78,12 +78,7 @@ final class MiniDramaTemplateReview
             $changes = [
                 'name' => $name, 'description' => $description, 'category_id' => $categoryId,
             ];
-            if ($media !== []) {
-                // Apply to the locked row so simultaneous edits to different media do not overwrite each other.
-                $schema = (object)json_decode($template['form_schema_json'], flags: JSON_THROW_ON_ERROR);
-                $schema->catalog_media = (object)array_replace((array)($schema->catalog_media ?? []), $media);
-                $changes['form_schema_json'] = json_encode($schema, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
-            }
+            $changes += MiniDramaCatalogGeneration::changes($template, $input, $media);
             return self::updateCatalogRow($tenant, $template, $changes);
         });
         return self::describeCatalog($row, true);
@@ -441,6 +436,9 @@ final class MiniDramaTemplateReview
         $category = empty($row['category_id']) ? null
             : self::sharedCategoryRows($tenant)->where('id', (int)$row['category_id'])->field('id,name')->find();
         $info = self::templateInfo($row, $tenant === 0 ? 'platform' : 'tenant', $detail, $category['name'] ?? '未分类');
+        if ($detail) {
+            $info['generation_items'] = MiniDramaCatalogGeneration::items($row);
+        }
         return $info + ['category_id' => $category === null ? null : (int)$category['id'], 'enabled' => (int)$row['enabled']]
             + MiniDramaPublishedTemplates::previewCatalog($row, $detail);
     }
