@@ -13,6 +13,7 @@ final class MiniDramaProductRewrite
     private const MAX_EDITS = 80;
     private const MAX_PHRASE_LENGTH = 120;
     private const MAX_OUTPUT_TOKENS = 4_096;
+    private const THINKING_BUDGET = 1_024;
     private const REFERENCE = '@(角色|商品|图片|视频|音频)\h*「([^」\r\n]*)」|\[@([^\]\r\n]+)\]';
     private const PROTECTED = '/' . self::REFERENCE . '|【镜头[^】\r\n]*】|\d+(?:\.\d+)?\h*[-–—~至到]\h*\d+(?:\.\d+)?\h*(?:秒|s)/u';
     private const SYSTEM_PROMPT = <<<'PROMPT'
@@ -100,7 +101,11 @@ PROMPT;
                 $receipt = $client->completeMessages($model, [
                     ['role' => 'system', 'content' => self::SYSTEM_PROMPT],
                     ['role' => 'user', 'content' => $content],
-                ], self::MAX_OUTPUT_TOKENS, true, ['timeout_seconds' => 40]);
+                ], self::MAX_OUTPUT_TOKENS, true, [
+                    'timeout_seconds' => 40,
+                    'enable_thinking' => true,
+                    'thinking_budget' => self::THINKING_BUDGET,
+                ]);
                 if ($receipt['status'] === 'success') {
                     // 上游实报用量独立结算。截断的结果不能作为部分剧本应用。
                     if (($receipt['result']['finish_reason'] ?? '') === 'length') {

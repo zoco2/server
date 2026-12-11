@@ -97,7 +97,8 @@ namespace WpOrg\Requests {
 
         public static function post(string $url, array $headers, string $payload, array $options): Response
         {
-            self::$textRequests[] = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+            $request = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+            self::$textRequests[] = $request;
             $response = new Response();
             $response->status_code = 200;
             $response->headers = new Response\Headers();
@@ -105,7 +106,7 @@ namespace WpOrg\Requests {
             $response->body = json_encode([
                 'choices' => [['finish_reason' => self::$textFinishReason, 'message' => [
                     'content' => self::$textReply ?? json_encode(['edits' => self::$textEdits], JSON_THROW_ON_ERROR),
-                ]]],
+                ] + (($request['enable_thinking'] ?? false) ? ['reasoning_content' => '模型思考占位文本'] : [])]],
                 'usage' => self::$textUsage,
             ], JSON_THROW_ON_ERROR);
             return $response;
@@ -396,6 +397,8 @@ namespace {
         [4, '用茶壶', '用玻璃水杯', 0],
     ];
     $rewritten = MiniDramaProductRewrite::run(1, $rewriteInput);
+    check(Requests::$textRequests[0]['enable_thinking'] === true && Requests::$textRequests[0]['thinking_budget'] === 1_024,
+        'A product rewrite enables bounded thinking on the model request');
     check($rewritten['status'] === 'settled' && $rewritten['reserved_points'] === '10.00' && $rewritten['charged_points'] === '1.00'
         && $rewritten['changes'] === ['shots' => [['key' => 'a',
             'prompt_template' => '0-4秒【镜头 1】@角色「5·主角」拿起玻璃水杯。@商品「7·玻璃水杯」',
