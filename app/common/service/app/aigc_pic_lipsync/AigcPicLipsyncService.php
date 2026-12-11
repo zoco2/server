@@ -95,7 +95,7 @@ class AigcPicLipsyncService
         $snapshot = $prepared['request'];
         $clip = self::autoClipOptions($params, $prepared);
         if ($clip !== null) {
-            $text = self::autoClipRequiredFields($params['auto_clip']);
+            $text = self::normalizeAutoClipText($params['auto_clip']);
             SmartClipService::estimate($tenantId, $clip);
             $snapshot['auto_clip'] = $text + [
                 'style_id' => $clip['style_id'],
@@ -165,12 +165,12 @@ class AigcPicLipsyncService
         if ((string)$task['status'] !== 'failed') throw new Exception('只有失败任务可以重试');
         $params = ['avatar_id' => (int)$task['avatar_id'], 'audio_asset_id' => (int)$task['audio_asset_id'], 'voice_id' => (int)($task['request_snapshot']['voice_id'] ?? 0), 'driver_voice_id' => (int)($task['request_snapshot']['driver_voice_id'] ?? 0), 'title' => (string)$task['title'], 'quality' => (string)$task['quality'], 'mode' => (string)$task['drive_mode'], 'content' => (string)($task['request_snapshot']['content'] ?? ''), 'prompt' => (string)($task['request_snapshot']['prompt'] ?? ''), 'market_product_id' => (int)$task['market_product_id'], 'market_sku_id' => (int)$task['market_sku_id']];
         $clip = $task['request_snapshot']['auto_clip'] ?? null;
-        if (is_array($clip) && isset($clip['title'], $clip['introduce_card'])) {
+        if (is_array($clip)) {
             $params['auto_clip'] = [
                 'style_id' => $clip['style_id'],
                 'estimated_duration' => $clip['duration'],
-                'title' => $clip['title'],
-                'introduce_card' => $clip['introduce_card'],
+                'title' => $clip['title'] ?? '',
+                'introduce_card' => $clip['introduce_card'] ?? [],
             ];
         }
         return self::generate($tenantId, (int)$task['user_id'], $params);
@@ -225,7 +225,7 @@ class AigcPicLipsyncService
         $snapshot = $claimed['request_snapshot'];
         $clip = $snapshot['auto_clip'];
         try {
-            $text = self::autoClipRequiredFields($clip);
+            $text = self::normalizeAutoClipText($clip);
             $videoUrl = FileService::getFileUrlByStorage($source['video_uri'], $source['storage_scope'], $source['storage_engine'], $source['storage_domain']);
             $result = SmartClipService::generate($owner['tenant_id'], $owner['user_id'], [
                 'api' => SmartClipService::API_REALMAN,
@@ -251,9 +251,9 @@ class AigcPicLipsyncService
         $claimed->save(['request_snapshot' => $snapshot]);
     }
 
-    private static function autoClipRequiredFields(array $options): array
+    private static function normalizeAutoClipText(array $options): array
     {
-        $title = self::requireAutoClipText($options['title'] ?? null, '剪辑标题');
+        $title = self::trimAutoClipText($options['title'] ?? null);
         if (mb_strlen($title) > 120) {
             throw new InvalidArgumentException('剪辑标题不能超过120字');
         }
@@ -261,20 +261,16 @@ class AigcPicLipsyncService
         $card = is_array($options['introduce_card'] ?? null) ? $options['introduce_card'] : [];
         return [
             'title' => $title,
-            'introduce_card' => [
-                'name' => self::requireAutoClipText($card['name'] ?? null, '身份名称'),
-                'description' => self::requireAutoClipText($card['description'] ?? null, '身份描述'),
-            ],
+            'introduce_card' => array_filter([
+                'name' => self::trimAutoClipText($card['name'] ?? null),
+                'description' => self::trimAutoClipText($card['description'] ?? null),
+            ], static fn (string $value): bool => $value !== ''),
         ];
     }
 
-    private static function requireAutoClipText(mixed $value, string $label): string
+    private static function trimAutoClipText(mixed $value): string
     {
-        $text = is_string($value) ? trim($value) : '';
-        if ($text === '') {
-            throw new InvalidArgumentException('请填写' . $label);
-        }
-        return $text;
+        return is_string($value) ? trim($value) : '';
     }
 
     private static function autoClipOptions(array $params, array $prepared): ?array
