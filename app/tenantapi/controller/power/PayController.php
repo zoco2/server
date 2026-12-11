@@ -35,7 +35,7 @@ class PayController extends BaseAdminController
         if (false === $order) {
             return $this->fail(PaymentLogic::getError(), $params);
         }
-        $redirectUrl = (string)$this->request->post('redirect', '/power_mall');
+        $redirectUrl = '/admin/power-mall/records?order_id=' . $params['order_id'];
         $result = PaymentLogic::pay($params['pay_way'], $params['from'], $order, UserTerminalEnum::PC, $redirectUrl);
         if (false === $result) {
             return $this->fail(PaymentLogic::getError(), $params);
