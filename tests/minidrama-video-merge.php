@@ -568,6 +568,13 @@ namespace {
     $withoutIndex = MiniDramaProductRewrite::run(1, array_replace($repeatInput, ['request_id' => 'swap-unique-phrase']));
     check($withoutIndex['changes']['script_text'] === '@角色「5·主角」拿起茶壶，又拿起玻璃水杯。哈哈哈。',
         'A unique short phrase can omit its occurrence number');
+    Requests::$textReply = '{"edits":[["1","又拿起茶壶","又拿起玻璃水杯"],["1","'
+        . str_repeat('长', 121) . '","过长"]}';
+    $recovered = MiniDramaProductRewrite::run(1, array_replace($repeatInput, ['request_id' => 'swap-missing-bracket']));
+    Requests::$textReply = null;
+    check($recovered['changes'] === $withoutIndex['changes']
+        && $recovered['reason'] === 'partial_rewrite_result' && $recovered['skipped_edits'] === 1,
+        'A missing edits bracket and quoted row IDs can be recovered without accepting overlong edits');
     foreach ([
         'ambiguous' => [1, '茶壶', '玻璃水杯'],
         'overlapping-matches' => [1, '哈哈', '微笑'],
