@@ -230,6 +230,21 @@ class SmartClipService
         return $data;
     }
 
+    public static function taskIdForSource(int $tenantId, int $userId, string $appCode, int $resultId, string $styleId): int
+    {
+        if ($resultId <= 0) {
+            return 0;
+        }
+        return (int)SmartClipTask::where([
+            'tenant_id' => $tenantId,
+            'user_id' => $userId,
+            'source_app' => $appCode,
+            'source_result_id' => $resultId,
+            'style_id' => $styleId,
+            'delete_time' => 0,
+        ])->order('id', 'desc')->value('id');
+    }
+
     public static function platformTaskLists(array $params = []): array
     {
         $tenantId = (int)($params['tenant_id'] ?? 0);
@@ -804,6 +819,8 @@ class SmartClipService
             ->where('clip_type', $payload['api'])
             ->where('style_id', $payload['styleId'])
             ->where('title', $payload['title'])
+            ->where('source_app', $payload['source_app'])
+            ->where('source_result_id', $payload['source_result_id'])
             ->where('create_time', '>=', time() - self::DUPLICATE_WINDOW_SECONDS)
             ->whereNotIn('status', ['failed', 'canceled'])
             ->order('id', 'desc')
