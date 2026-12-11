@@ -8,6 +8,7 @@ use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\ai\WorkermanAiTaskGroup;
 use app\common\service\model_hub\ModelHubSeedCardJobService;
 use app\common\service\geo\GeoDiagnosisService;
+use app\common\service\geo\GeoOrderService;
 use app\common\service\mq\LightMqService;
 use app\common\service\publish_task\PublishTaskDispatcher;
 use app\common\service\smart_edit\SmartEditService;
@@ -110,6 +111,14 @@ class Workerman extends Command
             $stat = GeoDiagnosisService::syncDue();
             if ($stat['failed'] > 0) {
                 Worker::log(sprintf('[geo-diag-poller] failed to sync %d of %d batches', $stat['failed'], $stat['checked']));
+            }
+        }, 60);
+
+        self::registerTaskWorker('geo-order-poller', static function (): void {
+            $stat = GeoOrderService::pollDue();
+            if ($stat['queried'] > 0 || $stat['failed'] > 0) {
+                Worker::log(sprintf('[geo-order-poller] queried=%d changed=%d failed=%d',
+                    $stat['queried'], $stat['changed'], $stat['failed']));
             }
         }, 60);
 
