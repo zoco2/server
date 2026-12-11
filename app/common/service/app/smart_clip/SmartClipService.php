@@ -20,6 +20,7 @@ class SmartClipService
     public const API_REALMAN = 'realman_broadcast';
     public const API_MATERIAL = 'broadcast_mixcut';
     public const API_NEWS = 'news_mixcut';
+    public const SOURCE_AUTO_PIC_LIPSYNC = 'aigc_pic_lipsync_auto_clip';
 
     private const DUPLICATE_WINDOW_SECONDS = 6;
     private const MAX_DURATION = 300;
@@ -813,18 +814,21 @@ class SmartClipService
 
     private static function findRecentDuplicateTask(int $tenantId, int $userId, array $payload): ?SmartClipTask
     {
-        $row = SmartClipTask::where('tenant_id', $tenantId)
+        $query = SmartClipTask::where('tenant_id', $tenantId)
             ->where('user_id', $userId)
             ->where('delete_time', 0)
             ->where('clip_type', $payload['api'])
             ->where('style_id', $payload['styleId'])
             ->where('title', $payload['title'])
-            ->where('source_app', $payload['source_app'])
-            ->where('source_result_id', $payload['source_result_id'])
             ->where('create_time', '>=', time() - self::DUPLICATE_WINDOW_SECONDS)
-            ->whereNotIn('status', ['failed', 'canceled'])
-            ->order('id', 'desc')
-            ->findOrEmpty();
+            ->whereNotIn('status', ['failed', 'canceled']);
+        if ($payload['source_app'] === self::SOURCE_AUTO_PIC_LIPSYNC) {
+            $query->where('source_app', self::SOURCE_AUTO_PIC_LIPSYNC)
+                ->where('source_result_id', $payload['source_result_id']);
+        } else {
+            $query->where('source_app', '<>', self::SOURCE_AUTO_PIC_LIPSYNC);
+        }
+        $row = $query->order('id', 'desc')->findOrEmpty();
         return $row->isEmpty() ? null : $row;
     }
 

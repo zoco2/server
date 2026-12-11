@@ -223,7 +223,7 @@ class AigcPicLipsyncService
                 'title' => (string)$task['title'],
                 'videoUrl' => $videoUrl,
                 'duration' => $clip['duration'],
-                'source_app' => self::APP_CODE,
+                'source_app' => SmartClipService::SOURCE_AUTO_PIC_LIPSYNC,
                 'source_result_id' => (int)$source['id'],
             ]);
             $clip['task_id'] = (int)$result['task_id'];
@@ -353,7 +353,13 @@ class AigcPicLipsyncService
         $clipTaskId = (int)($clip['task_id'] ?? 0);
         try {
             if ($clipTaskId === 0 && $clip['state'] === 'submitting') {
-                $clipTaskId = SmartClipService::taskIdForSource($tenantId, (int)$row['user_id'], self::APP_CODE, (int)($clip['source_result_id'] ?? 0), $clip['style_id']);
+                $clipTaskId = SmartClipService::taskIdForSource(
+                    $tenantId,
+                    (int)$row['user_id'],
+                    SmartClipService::SOURCE_AUTO_PIC_LIPSYNC,
+                    (int)($clip['source_result_id'] ?? 0),
+                    $clip['style_id']
+                );
                 if ($clipTaskId === 0 && time() - (int)($clip['submit_time'] ?? 0) >= self::AUTO_CLIP_SUBMIT_TIMEOUT) {
                     $clip['state'] = 'unavailable';
                     $clip['error'] = '暂未取得剪辑任务，已保留原片';
