@@ -244,6 +244,49 @@ $columns = 'id INTEGER PRIMARY KEY, type INTEGER, source INTEGER, uri TEXT, name
     storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, delete_time INTEGER';
 $db->execute('CREATE TABLE la_file (' . $columns . ')');
 $db->execute('CREATE TABLE la_tenant_file (' . $columns . ', tenant_id INTEGER)');
+foreach ([0 => 1, 7 => 3] as $scope => $templateId) {
+    $db->startTrans();
+    try {
+        $schema = ['fields' => [], 'legacy_template' => [
+            'material_slots' => [
+                ['kind' => 'role', 'name' => '角色', 'image_indices' => [0]],
+                ['kind' => 'product', 'name' => '商品', 'image_indices' => [1]],
+            ],
+            'reference_images' => [[], [], []],
+        ]];
+        $stored = [['key' => 'first', 'name' => '第一镜', 'duration_ms' => 4000,
+            'role_ids' => [9], 'model_options' => ['custom' => ['value' => 1]]]];
+        $db->name('minidrama_template')->where('id', $templateId)->update([
+            'form_schema_json' => json_encode($schema, JSON_THROW_ON_ERROR),
+            'shots_json' => json_encode($stored, JSON_THROW_ON_ERROR),
+        ]);
+        $payload = $changes + [
+            'shot_edits' => [['key' => 'first', 'prompt_template' => '镜头推进',
+                'model' => 'video-1', 'provider' => 'test', 'size' => '720p']],
+            'generation_edits' => array_map(static fn(string $key): array => [
+                'key' => $key, 'model' => 'image-1', 'prompt_template' => '生成参考',
+            ], ['role:1', 'product:2', 'material:3']),
+        ];
+        Review::catalogSave($scope, $templateId, $payload);
+        $detail = Review::catalogDetail($scope, $templateId);
+        check($detail['shots'][0]['prompt_template'] === '镜头推进'
+            && $detail['shots'][0]['model'] === 'video-1'
+            && $detail['shots'][0]['model_options'] === ['provider' => 'test', 'size' => '720p'],
+            '分镜模型和提示词在详情中回显');
+        check(array_column($detail['generation_items'], 'model') === array_fill(0, 3, 'image-1')
+            && array_column($detail['generation_items'], 'prompt_template') === array_fill(0, 3, '生成参考'),
+            '角色、商品和素材配置在详情中回显');
+        $saved = json_decode($db->name('minidrama_template')->where('id', $templateId)->value('shots_json'), true);
+        check($saved[0]['role_ids'] === [9] && $saved[0]['model_options']['custom'] === ['value' => 1],
+            '局部更新保留绑定和其他模型选项');
+        $payload['generation_edits'][0]['key'] = 'role:999';
+        rejected(fn() => Review::catalogSave($scope, $templateId, $payload), '模板条目已变化，请重新打开后编辑');
+    } finally {
+        $db->rollback();
+    }
+}
+echo "PASS: 双端分镜、角色、商品和参考素材模型与提示词编辑\n";
+
 $prefix = 'uploads/minidrama-catalog-fixture-' . bin2hex(random_bytes(8));
 $files = [
     'cover.png' => base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=') . random_bytes(16),
