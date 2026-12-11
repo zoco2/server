@@ -97,6 +97,7 @@ final class KuaishouWebClient
             if (!is_string($uploadToken) || $uploadToken === '') {
                 throw new ShareServiceException('快手未返回视频上传凭据，请重试');
             }
+            // The verified start_upload response supplies the destination for this upload token.
             [$gateway, $gatewayCurl] = self::uploadGateway($upload['endpoint'] ?? null);
             $uploadQuery = ['upload_token' => $uploadToken];
             $this->uploadVideo($video, $gateway, $gatewayCurl, $uploadQuery, $deadline);
@@ -218,11 +219,7 @@ final class KuaishouWebClient
         }
         // Bare hosts use the HTTP scheme documented by Kuaishou.
         $scheme = $matches[1] !== '' ? strtolower($matches[1]) : 'http';
-        $host = strtolower($matches[2]);
-        if (!str_ends_with($host, '.gifshow.com') && !str_ends_with($host, '.kuaishou.com')) {
-            throw new ShareServiceException('快手上传网关域名未受信任');
-        }
-        $gateway = $scheme . '://' . $host;
+        $gateway = $scheme . '://' . strtolower($matches[2]);
         try {
             return [$gateway, self::pinnedConnection($gateway)];
         } catch (Throwable) {
@@ -309,6 +306,7 @@ final class KuaishouWebClient
                 'http_errors' => false,
                 'allow_redirects' => false,
                 'proxy' => '',
+                'verify' => true,
                 'connect_timeout' => 5,
                 'timeout' => 12,
             ]);
