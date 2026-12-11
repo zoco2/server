@@ -211,12 +211,14 @@ final class KuaishouWebClient
 
     private static function uploadGateway(mixed $endpoint): array
     {
-        if (!is_string($endpoint) || strlen($endpoint) > 253
-            || !preg_match('/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:gifshow|kuaishou)\.com$/iD', $endpoint)) {
+        if (!is_string($endpoint)
+            || !preg_match('~^(?:(https?)://)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:gifshow|kuaishou)\.com)/?$~iD', trim($endpoint, " \t\r\n"), $matches)
+            || strlen($matches[2]) > 253) {
             throw new ShareServiceException('快手上传网关地址无效');
         }
-        // The upload gateway is documented as HTTP. Only its short-lived upload token goes here.
-        $gateway = 'http://' . strtolower($endpoint);
+        // Bare hosts use the HTTP scheme documented by Kuaishou.
+        $scheme = $matches[1] !== '' ? strtolower($matches[1]) : 'http';
+        $gateway = $scheme . '://' . strtolower($matches[2]);
         try {
             return [$gateway, self::pinnedConnection($gateway)];
         } catch (Throwable) {
