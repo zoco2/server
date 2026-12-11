@@ -146,6 +146,57 @@ try {
     same(1, count($history), 'refresh deadline checked even when cache file still exists');
     same('fresh-token', $cached->get()['access_token'], 'direct response fields accepted');
 
+    $recoveryPath = $root . '/signature-recovery';
+    $recoveryDriver = fileCache($recoveryPath);
+    $recoveryDriver->set($cacheKey, ['access_token' => 'rejected-token', 'expires_at_ms' => $expiry,
+        'refresh_at_ms' => $expiry - 120000], 3600);
+    $page = 'https://shop.example.com/pc/storefront/42?tenant_id=1';
+    $rejected = response(['code' => -2003, 'success' => false, 'msg' => '签名校验失败']);
+    $history = [];
+    $service = fixture($recoveryPath, [$rejected, token('replacement-token')], $history);
+    $share = $service->createShare($video, $page, 'Fixture Android User Agent');
+    same(2, count($history), 'confirmed rejection checks and refreshes once');
+    same('https://edith.xiaohongshu.com/api/sns/v1/ext/check/token', (string)$history[0]['request']->getUri(), 'verify at official endpoint');
+    same('https://shop.example.com', $history[0]['request']->getHeaderLine('Origin'), 'storefront origin');
+    $proof = json_decode((string)$history[0]['request']->getBody(), true);
+    $metadata = json_decode(base64_decode($proof['data'], true), true);
+    same($page, $metadata['pageUrl'], 'share proof uses the current storefront');
+    same($video['video'], $metadata['video'], 'share proof uses the same video');
+    same('Android', $metadata['appPlatform'], 'share proof uses the browser platform');
+    same(XiaohongshuH5ShareService::signature('test-key', $proof['nonce'], $proof['timestamp'], 'rejected-token'),
+        $proof['signature'], 'independent proof uses cached token');
+    same('https://edith.xiaohongshu.com/api/sns/v1/ext/access/token', (string)$history[1]['request']->getUri(), 'refresh uses configured application');
+    $verify = $share['verifyConfig'];
+    same(XiaohongshuH5ShareService::signature('test-key', $verify['nonce'], $verify['timestamp'], 'replacement-token'),
+        $verify['signature'], 'browser receives signature from replacement token');
+
+    $history = [];
+    $service = fixture($recoveryPath, [response(['code' => 0, 'success' => true])], $history);
+    $service->createShare($video, $page);
+    same(1, count($history), 'a valid cached token is not refreshed');
+
+    $history = [];
+    $service = fixture($recoveryPath, [$rejected], $history);
+    fails(fn () => $service->createShare($video, $page), '仍未通过签名校验');
+    same(1, count($history), 'a just-issued token is not rotated again');
+
+    $history = [];
+    $service = fixture($recoveryPath, [response(['code' => -2004, 'success' => false])], $history);
+    fails(fn () => $service->createShare($video, $page), '未接受本次投稿');
+    same(1, count($history), 'an unrelated upstream error cannot force refresh');
+
+    $history = [];
+    $competingRefresh = static function () use ($recoveryDriver, $cacheKey, $expiry, $rejected): Response {
+        $recoveryDriver->set($cacheKey, ['access_token' => 'concurrent-token', 'expires_at_ms' => $expiry,
+            'refresh_at_ms' => $expiry - 120000], 3600);
+        return $rejected;
+    };
+    $share = fixture($recoveryPath, [$competingRefresh], $history)->createShare($video, $page);
+    $verify = $share['verifyConfig'];
+    same(XiaohongshuH5ShareService::signature('test-key', $verify['nonce'], $verify['timestamp'], 'concurrent-token'),
+        $verify['signature'], 'recovery reuses a token refreshed during the check');
+    same(1, count($history), 'concurrent recovery does not rotate the new token');
+
     $shortExpiry = XiaohongshuTokenCache::nowMs() + 20000;
     $history = [];
     fixture($root . '/short', [token('short-token', $shortExpiry)], $history)->createShare($image);
