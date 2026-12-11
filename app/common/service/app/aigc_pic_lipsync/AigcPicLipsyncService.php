@@ -9,6 +9,7 @@ use app\common\model\ai\AiConsumptionLog;
 use app\common\service\FileService;
 use app\common\service\app\AppAccessService;
 use app\common\service\app\AppDisplayConfigService;
+use app\common\service\app\smart_clip\SmartClipService;
 use app\common\service\power\MarketApplicationApiRuntimeService;
 use app\common\service\power\MarketPicLipsyncAppRuntimeService;
 use app\common\model\app\image_human\ImageHumanAvatar;
@@ -17,12 +18,16 @@ use app\common\model\app\aigc_music\AigcMusicAsset;
 use app\common\service\app\aigc_music\AigcMusicAssetService;
 use app\common\service\MediaDurationService;
 use Exception;
+use think\facade\Db;
+use think\facade\Log;
 
 class AigcPicLipsyncService
 {
     public const APP_CODE = 'aigc_pic_lipsync';
     public const UPSTREAM_APP_CODE = 'pic_lipsync';
     public const UPSTREAM_API_CODE = 'submit';
+
+    private const AUTO_CLIP_SUBMIT_TIMEOUT = 180;
 
     public static function config(int $tenantId): array
     {
@@ -41,6 +46,7 @@ class AigcPicLipsyncService
         $data['quality_modes'] = ['fast', 'standard', 'max'];
         $data['input_label'] = '人物图片与驱动音频或参考音色';
         $data['max_videos'] = 1;
+        $data['supports_auto_clip'] = true;
         $data['api_path'] = '/api/v1/apps/' . self::UPSTREAM_APP_CODE . '/' . self::UPSTREAM_API_CODE;
         $data['dependencies'] = self::dependencies($data['options']);
         if ($row->isEmpty()) {
@@ -65,7 +71,12 @@ class AigcPicLipsyncService
         self::assertAvailable($tenantId);
         $prepared = self::prepare($tenantId, $params, false, (int)($params['_user_id'] ?? 0));
         $quote = MarketPicLipsyncAppRuntimeService::quote($tenantId, $prepared['selection'], $prepared['duration']);
-        return array_merge($quote, ['quantity' => $prepared['duration'], 'input_seconds' => $prepared['duration'], 'quality' => $prepared['request']['quality'], 'display_points' => (float)$quote['user_charge_points']]);
+        $result = array_merge($quote, ['quantity' => $prepared['duration'], 'input_seconds' => $prepared['duration'], 'quality' => $prepared['request']['quality'], 'display_points' => (float)$quote['user_charge_points']]);
+        $clip = self::autoClipOptions($params, $prepared);
+        if ($clip !== null) {
+            $result['auto_clip_estimate'] = SmartClipService::estimate($tenantId, $clip);
+        }
+        return $result;
     }
 
     public static function generate(int $tenantId, int $userId, array $params): array
@@ -79,7 +90,13 @@ class AigcPicLipsyncService
         }
         $prepared = self::prepare($tenantId, $params, true, $userId);
         $quote = MarketPicLipsyncAppRuntimeService::quote($tenantId, $prepared['selection'], $prepared['duration']);
-        try { $task = AigcPicLipsyncTask::create(['tenant_id' => $tenantId, 'user_id' => $userId, 'app_task_id' => 0, 'consumption_id' => 0, 'provider_task_id' => '', 'market_product_id' => (int)$quote['market_product_id'], 'market_sku_id' => (int)$quote['market_sku_id'], 'pricing_snapshot' => $quote['market_snapshot'], 'source_url' => $prepared['request']['image_url'], 'avatar_id' => $prepared['avatar_id'], 'audio_asset_id' => $prepared['audio_asset_id'], 'title' => mb_substr(trim((string)($params['title'] ?? '图片数字人作品')), 0, 160), 'quality' => $prepared['request']['quality'], 'drive_mode' => $prepared['request']['mode'], 'input_seconds' => $prepared['duration'], 'request_key' => $requestKey ?: null, 'request_snapshot' => $prepared['request'], 'status' => 'pending', 'error' => '', 'tenant_cost_points' => (float)$quote['tenant_cost_points'], 'user_charge_points' => (float)$quote['user_charge_points'], 'create_time' => time(), 'update_time' => time(), 'finish_time' => 0, 'delete_time' => 0]);
+        $snapshot = $prepared['request'];
+        $clip = self::autoClipOptions($params, $prepared);
+        if ($clip !== null) {
+            SmartClipService::estimate($tenantId, $clip);
+            $snapshot['auto_clip'] = ['style_id' => $clip['style_id'], 'duration' => $clip['duration'], 'state' => 'pending'];
+        }
+        try { $task = AigcPicLipsyncTask::create(['tenant_id' => $tenantId, 'user_id' => $userId, 'app_task_id' => 0, 'consumption_id' => 0, 'provider_task_id' => '', 'market_product_id' => (int)$quote['market_product_id'], 'market_sku_id' => (int)$quote['market_sku_id'], 'pricing_snapshot' => $quote['market_snapshot'], 'source_url' => $prepared['request']['image_url'], 'avatar_id' => $prepared['avatar_id'], 'audio_asset_id' => $prepared['audio_asset_id'], 'title' => mb_substr(trim((string)($params['title'] ?? '图片数字人作品')), 0, 160), 'quality' => $prepared['request']['quality'], 'drive_mode' => $prepared['request']['mode'], 'input_seconds' => $prepared['duration'], 'request_key' => $requestKey ?: null, 'request_snapshot' => $snapshot, 'status' => 'pending', 'error' => '', 'tenant_cost_points' => (float)$quote['tenant_cost_points'], 'user_charge_points' => (float)$quote['user_charge_points'], 'create_time' => time(), 'update_time' => time(), 'finish_time' => 0, 'delete_time' => 0]);
         } catch (\Throwable $e) {
             if ($requestKey !== '') {
                 $existing = AigcPicLipsyncTask::where(['tenant_id' => $tenantId, 'user_id' => $userId, 'request_key' => $requestKey])->findOrEmpty();
@@ -94,6 +111,9 @@ class AigcPicLipsyncService
             $result = MarketPicLipsyncAppRuntimeService::submit((int)$reserve['consumption_id'], $prepared['request']);
             $task->save(['provider_task_id' => (string)($result['provider_task_id'] ?? ''), 'status' => (string)($result['status'] ?? 'running'), 'update_time' => time()]);
             self::syncConsumption((int)$task['id']);
+            if ($clip !== null) {
+                $task->refresh();
+            }
             return self::response($task, $quote);
         } catch (\Throwable $e) {
             if ((int)$task['consumption_id'] > 0) { try { MarketPicLipsyncAppRuntimeService::fail((int)$task['consumption_id'], $e->getMessage(), 'submit_failed'); } catch (\Throwable) {} }
@@ -136,7 +156,15 @@ class AigcPicLipsyncService
         $task = AigcPicLipsyncTask::where(['tenant_id' => $tenantId, 'id' => $taskId, 'delete_time' => 0])->findOrEmpty();
         if ($task->isEmpty()) throw new Exception('任务不存在');
         if ((string)$task['status'] !== 'failed') throw new Exception('只有失败任务可以重试');
-        return self::generate($tenantId, (int)$task['user_id'], ['avatar_id' => (int)$task['avatar_id'], 'audio_asset_id' => (int)$task['audio_asset_id'], 'voice_id' => (int)($task['request_snapshot']['voice_id'] ?? 0), 'driver_voice_id' => (int)($task['request_snapshot']['driver_voice_id'] ?? 0), 'title' => (string)$task['title'], 'quality' => (string)$task['quality'], 'mode' => (string)$task['drive_mode'], 'content' => (string)($task['request_snapshot']['content'] ?? ''), 'prompt' => (string)($task['request_snapshot']['prompt'] ?? ''), 'market_product_id' => (int)$task['market_product_id'], 'market_sku_id' => (int)$task['market_sku_id']]);
+        $params = ['avatar_id' => (int)$task['avatar_id'], 'audio_asset_id' => (int)$task['audio_asset_id'], 'voice_id' => (int)($task['request_snapshot']['voice_id'] ?? 0), 'driver_voice_id' => (int)($task['request_snapshot']['driver_voice_id'] ?? 0), 'title' => (string)$task['title'], 'quality' => (string)$task['quality'], 'mode' => (string)$task['drive_mode'], 'content' => (string)($task['request_snapshot']['content'] ?? ''), 'prompt' => (string)($task['request_snapshot']['prompt'] ?? ''), 'market_product_id' => (int)$task['market_product_id'], 'market_sku_id' => (int)$task['market_sku_id']];
+        $clip = $task['request_snapshot']['auto_clip'] ?? null;
+        if (is_array($clip)) {
+            $params['auto_clip'] = [
+                'style_id' => $clip['style_id'],
+                'estimated_duration' => $clip['duration'],
+            ];
+        }
+        return self::generate($tenantId, (int)$task['user_id'], $params);
     }
     public static function deleteTask(int $tenantId, int $taskId, int $userId = 0): void { $query = AigcPicLipsyncTask::where(['tenant_id' => $tenantId, 'id' => $taskId, 'delete_time' => 0]); if ($userId > 0) $query->where('user_id', $userId); $task = $query->findOrEmpty(); if ($task->isEmpty()) throw new Exception('任务不存在'); if ((int)$task['consumption_id'] > 0 && in_array((string)$task['status'], ['pending', 'running'], true)) { MarketPicLipsyncAppRuntimeService::cancel((int)$task['consumption_id']); } $task->save(['delete_time' => time(), 'update_time' => time()]); AigcPicLipsyncResult::where(['tenant_id' => $tenantId, 'task_id' => $taskId])->update(['delete_time' => time()]); }
     public static function deleteResult(int $tenantId, int $resultId, int $userId = 0): void { $query = AigcPicLipsyncResult::where(['tenant_id' => $tenantId, 'id' => $resultId, 'delete_time' => 0]); if ($userId > 0) $query->where('user_id', $userId); $result = $query->findOrEmpty(); if ($result->isEmpty()) throw new Exception('作品不存在'); $result->save(['delete_time' => time()]); }
@@ -150,7 +178,83 @@ class AigcPicLipsyncService
         if ((string)$consumption['run_status'] === 'success' && $videos !== []) {
             foreach ($videos as $video) { if (!is_array($video) || trim((string)($video['video_uri'] ?? '')) === '') continue; $exists = AigcPicLipsyncResult::where(['tenant_id' => (int)$task['tenant_id'], 'task_id' => $taskId, 'video_uri' => (string)$video['video_uri'], 'delete_time' => 0])->findOrEmpty(); if ($exists->isEmpty()) AigcPicLipsyncResult::create(['tenant_id' => (int)$task['tenant_id'], 'task_id' => $taskId, 'user_id' => (int)$task['user_id'], 'video_uri' => (string)$video['video_uri'], 'storage_scope' => (string)($video['storage_scope'] ?? 'tenant'), 'storage_engine' => (string)($video['storage_engine'] ?? 'local'), 'storage_domain' => (string)($video['storage_domain'] ?? ''), 'width' => (int)($video['width'] ?? 0), 'height' => (int)($video['height'] ?? 0), 'create_time' => time(), 'update_time' => time(), 'delete_time' => 0]); }
             $task->save(['actual_tenant_cost' => (float)$consumption['actual_tenant_cost'], 'actual_user_price' => (float)$consumption['actual_user_price'], 'status' => 'success', 'error' => '', 'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(), 'update_time' => time()]);
+            self::submitAutoClip($task);
         } elseif (in_array((string)$consumption['run_status'], ['failed', 'canceled', 'cancelled'], true) || (string)$consumption['billing_status'] === 'refunded') $task->save(['status' => (string)$consumption['run_status'] === 'canceled' ? 'canceled' : 'failed', 'error' => (string)($consumption['error_message'] ?? '图片数字人任务失败'), 'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(), 'update_time' => time()]);
+    }
+
+    private static function submitAutoClip(AigcPicLipsyncTask $task): void
+    {
+        if (($task['request_snapshot']['auto_clip']['state'] ?? '') !== 'pending') {
+            return;
+        }
+
+        $owner = ['tenant_id' => (int)$task['tenant_id'], 'user_id' => (int)$task['user_id']];
+        $source = AigcPicLipsyncResult::where($owner + ['task_id' => (int)$task['id'], 'delete_time' => 0])->order('id', 'asc')->findOrEmpty();
+        if ($source->isEmpty()) {
+            return;
+        }
+
+        $claimed = Db::transaction(static function () use ($owner, $task, $source): ?AigcPicLipsyncTask {
+            $row = AigcPicLipsyncTask::where($owner + ['id' => (int)$task['id'], 'delete_time' => 0])->lock(true)->findOrEmpty();
+            if ($row->isEmpty()) {
+                return null;
+            }
+            $snapshot = $row['request_snapshot'];
+            if (($snapshot['auto_clip']['state'] ?? '') !== 'pending') {
+                return null;
+            }
+            $snapshot['auto_clip']['state'] = 'submitting';
+            $snapshot['auto_clip']['source_result_id'] = (int)$source['id'];
+            $snapshot['auto_clip']['submit_time'] = time();
+            $row->save(['request_snapshot' => $snapshot]);
+            return $row;
+        });
+        if ($claimed === null) {
+            return;
+        }
+
+        $snapshot = $claimed['request_snapshot'];
+        $clip = $snapshot['auto_clip'];
+        try {
+            $videoUrl = FileService::getFileUrlByStorage($source['video_uri'], $source['storage_scope'], $source['storage_engine'], $source['storage_domain']);
+            $result = SmartClipService::generate($owner['tenant_id'], $owner['user_id'], [
+                'api' => SmartClipService::API_REALMAN,
+                'styleId' => $clip['style_id'],
+                'title' => (string)$task['title'],
+                'videoUrl' => $videoUrl,
+                'duration' => $clip['duration'],
+                'source_app' => SmartClipService::SOURCE_AUTO_PIC_LIPSYNC,
+                'source_result_id' => (int)$source['id'],
+            ]);
+            $clip['task_id'] = (int)$result['task_id'];
+            $clip['state'] = 'submitted';
+        } catch (\Throwable $e) {
+            $clip['state'] = 'failed';
+            $clip['error'] = '自动剪辑提交失败';
+            Log::error('图片数字人自动剪辑失败 ' . $task['id'] . ' ' . get_class($e));
+        }
+        $snapshot['auto_clip'] = $clip;
+        $claimed->save(['request_snapshot' => $snapshot]);
+    }
+
+    private static function autoClipOptions(array $params, array $prepared): ?array
+    {
+        $clip = $params['auto_clip'] ?? null;
+        if ($clip === null) {
+            return null;
+        }
+        if (!is_array($clip) || !is_string($clip['style_id'] ?? null)) {
+            throw new Exception('自动剪辑配置无效');
+        }
+
+        // 文案驱动时，参考音频时长用于数字人计费，剪辑估价使用文案的预计口播时长。
+        $duration = $prepared['request']['mode'] === 'audio'
+            ? $prepared['duration']
+            : ($clip['estimated_duration'] ?? 0);
+        if (!is_numeric($duration) || !is_finite((float)$duration)) {
+            throw new Exception('自动剪辑时长无效');
+        }
+        return ['api' => SmartClipService::API_REALMAN, 'style_id' => trim($clip['style_id']), 'duration' => (float)$duration];
     }
 
     private static function prepare(int $tenantId, array $params, bool $required, int $userId): array
@@ -221,8 +325,88 @@ class AigcPicLipsyncService
     private static function assertAvailable(int $tenantId): void { if (AppAccessService::assertTenantAvailable($tenantId, self::APP_CODE) !== null) throw new Exception('图片数字人应用未开通或未上架'); $config = self::config($tenantId); if ((int)$config['status'] !== 1 || (int)$config['platform_status'] !== 1) throw new Exception('图片数字人应用已停用'); if (empty($config['options'])) throw new Exception('暂无上架的图片数字人应用 API'); }
     private static function dependencies(array $options): array { return ['items' => [['app_code' => 'power_market', 'name' => '图片数字人应用 API', 'required_for' => '图片数字人', 'installed' => true, 'tenant_enabled' => true, 'channel_ready' => $options !== [], 'ready' => $options !== [], 'message' => $options !== [] ? '可用' : '暂无上架的图片数字人应用 API']], 'ready' => $options !== []]; }
 
-    private static function formatTask(array $row, int $tenantId): array { $results = AigcPicLipsyncResult::where(['tenant_id' => $tenantId, 'task_id' => (int)$row['id'], 'delete_time' => 0])->order('id', 'asc')->select()->toArray(); foreach ($results as &$result) { $result['video_url'] = FileService::getFileUrlByStorage($result['video_uri'], $result['storage_scope'] ?? '', $result['storage_engine'] ?? '', $result['storage_domain'] ?? ''); $result['download_url'] = $result['video_url']; } unset($result); $row['task_id'] = (int)$row['id']; $row['results'] = $results; $row['video_url'] = (string)($results[0]['video_url'] ?? ''); $row['status_label'] = match ((string)($row['status'] ?? '')) { 'success' => '已完成', 'failed' => '失败', 'canceled' => '已取消', 'pending' => '排队中', default => '处理中' }; return $row; }
-    private static function response(AigcPicLipsyncTask $task, array $quote): array { return ['task_id' => (int)$task['id'], 'status' => (string)$task['status'], 'error' => (string)($task['error'] ?? ''), 'results' => self::formatTask($task->toArray(), (int)$task['tenant_id'])['results'], 'estimate' => array_merge($quote, ['quantity' => (float)$task['input_seconds'], 'input_seconds' => (float)$task['input_seconds'], 'display_points' => (float)$quote['user_charge_points']])]; }
+    private static function formatTask(array $row, int $tenantId): array
+    {
+        $results = AigcPicLipsyncResult::where(['tenant_id' => $tenantId, 'task_id' => (int)$row['id'], 'delete_time' => 0])
+            ->order('id', 'asc')->select()->toArray();
+        foreach ($results as &$result) {
+            $result['video_url'] = FileService::getFileUrlByStorage($result['video_uri'], $result['storage_scope'] ?? '', $result['storage_engine'] ?? '', $result['storage_domain'] ?? '');
+            $result['download_url'] = $result['video_url'];
+        }
+        unset($result);
+        $row['task_id'] = (int)$row['id'];
+        $row['results'] = $results;
+        $row['video_url'] = (string)($results[0]['video_url'] ?? '');
+        $row['status_label'] = match ((string)($row['status'] ?? '')) {
+            'success' => '已完成',
+            'failed' => '失败',
+            'canceled' => '已取消',
+            'pending' => '排队中',
+            default => '处理中',
+        };
+
+        $clip = $row['request_snapshot']['auto_clip'] ?? null;
+        if (!is_array($clip)) {
+            return $row;
+        }
+        $row['original_video_url'] = $row['video_url'];
+        $clipTaskId = (int)($clip['task_id'] ?? 0);
+        try {
+            if ($clipTaskId === 0 && $clip['state'] === 'submitting') {
+                $clipTaskId = SmartClipService::taskIdForSource(
+                    $tenantId,
+                    (int)$row['user_id'],
+                    SmartClipService::SOURCE_AUTO_PIC_LIPSYNC,
+                    (int)($clip['source_result_id'] ?? 0),
+                    $clip['style_id']
+                );
+                if ($clipTaskId === 0 && time() - (int)($clip['submit_time'] ?? 0) >= self::AUTO_CLIP_SUBMIT_TIMEOUT) {
+                    $clip['state'] = 'unavailable';
+                    $clip['error'] = '暂未取得剪辑任务，已保留原片';
+                }
+            }
+            if ($clipTaskId > 0) {
+                $detail = SmartClipService::taskDetail($tenantId, $clipTaskId, (int)$row['user_id']);
+                $clip['task_id'] = $clipTaskId;
+                $clip['state'] = $detail['status'];
+                $clipResult = $detail['results'][0] ?? [];
+                if ($clip['state'] === 'success' && !empty($clipResult['video_url']) && isset($row['results'][0])) {
+                    $mediaFields = array_flip(['video_uri', 'video_url', 'storage_scope', 'storage_engine', 'storage_domain', 'width', 'height']);
+                    $row['results'][0] = array_replace($row['results'][0], array_intersect_key($clipResult, $mediaFields), ['download_url' => $clipResult['video_url']]);
+                    $row['video_url'] = $clipResult['video_url'];
+                }
+                if ($clip['state'] === 'failed') {
+                    $clip['error'] = (string)(($detail['error'] ?? '') ?: '自动剪辑失败');
+                }
+            }
+        } catch (\Throwable $e) {
+            $clip['state'] = 'unavailable';
+            $clip['error'] = '暂未取得剪辑结果，已保留原片';
+        }
+        if ($row['status'] === 'success' && in_array($clip['state'], ['pending', 'submitting', 'running', 'submitted', 'pending_confirmation'], true)) {
+            $row['status'] = 'running';
+            $row['status_label'] = 'AI 剪辑中';
+        }
+        $row['auto_clip'] = $clip;
+        return $row;
+    }
+
+    private static function response(AigcPicLipsyncTask $task, array $quote): array
+    {
+        $row = self::formatTask($task->toArray(), (int)$task['tenant_id']);
+        $response = [
+            'task_id' => (int)$task['id'],
+            'status' => (string)$row['status'],
+            'error' => (string)($task['error'] ?? ''),
+            'results' => $row['results'],
+            'estimate' => array_merge($quote, ['quantity' => (float)$task['input_seconds'], 'input_seconds' => (float)$task['input_seconds'], 'display_points' => (float)$quote['user_charge_points']]),
+        ];
+        if (isset($row['auto_clip'])) {
+            $response += array_intersect_key($row, array_flip(['auto_clip', 'video_url', 'original_video_url', 'status_label']));
+        }
+        return $response;
+    }
+
     private static function defaults(): array { return ['status' => 1, 'config_json' => []]; }
     private static function validUrl(string $url): bool { $parts = parse_url($url); return is_array($parts) && in_array(strtolower((string)($parts['scheme'] ?? '')), ['http', 'https'], true) && trim((string)($parts['host'] ?? '')) !== ''; }
     private static function timestampValue(mixed $value): int { if (is_numeric($value)) return (int)$value; $timestamp = strtotime((string)$value); return $timestamp === false ? 0 : $timestamp; }
