@@ -294,6 +294,7 @@ class PaymentLogic extends BaseLogic
                         'pay_way' => PayEnum::getPayDesc($order['pay_way']),
                         'pay_status' => PayEnum::getPayStatusDesc($order['pay_status']),
                         'pay_time' => $payTime,
+                        'pay_status_code' => (int)$order['pay_status'],
                         'package_name' => $order['package_name'] ?? '',
                         'package_type' => $order['package_type'] ?? '',
                         'points' => $order['points'] ?? '0.00',

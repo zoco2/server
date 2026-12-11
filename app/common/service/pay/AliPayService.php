@@ -130,7 +130,7 @@ class AliPayService extends BasePayService
             $options->alipayRootCertPath = $aliRootCertPath;
         }
         //回调地址
-        $options->notifyUrl = (string)url('pay/aliNotify', [], false, true);
+        $options->notifyUrl = (string)url('/api/pay/aliNotify', [], false, true);
         return $options;
     }
 
