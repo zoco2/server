@@ -81,8 +81,14 @@ class TenantPowerMallService
                 if ($package->isEmpty()) {
                     throw new RuntimeException('算力套餐不存在');
                 }
+                if ($data['type'] === self::PACKAGE_MEMBER && $package['type'] !== self::PACKAGE_MEMBER) {
+                    throw new RuntimeException('仅支持创建算力套餐');
+                }
                 $package->save($data);
                 return $package;
+            }
+            if ($data['type'] !== self::PACKAGE_POINTS) {
+                throw new RuntimeException('仅支持创建算力套餐');
             }
             $data['create_time'] = time();
             return TenantPowerPackage::create($data);
@@ -107,6 +113,7 @@ class TenantPowerMallService
     public static function enabledPackages(): array
     {
         $lists = TenantPowerPackage::where('status', self::STATUS_ENABLED)
+            ->where('type', self::PACKAGE_POINTS)
             ->order(['sort' => 'desc', 'id' => 'desc'])
             ->select()
             ->toArray();
@@ -168,7 +175,11 @@ class TenantPowerMallService
 
     public static function createOrder(int $tenantId, int $adminId, int $terminal, int $packageId): array
     {
-        $package = TenantPowerPackage::where(['id' => $packageId, 'status' => self::STATUS_ENABLED])->findOrEmpty();
+        $package = TenantPowerPackage::where([
+            'id' => $packageId,
+            'status' => self::STATUS_ENABLED,
+            'type' => self::PACKAGE_POINTS,
+        ])->findOrEmpty();
         if ($package->isEmpty()) {
             throw new RuntimeException('算力套餐不存在或已下架');
         }
