@@ -81,6 +81,7 @@ namespace WpOrg\Requests {
         public static array $textRequests = [];
         public static array $textEdits = [];
         public static ?string $textReply = null;
+        public static array $toolArguments = [];
         public static string $textFinishReason = 'stop';
         public static array $textUsage = ['prompt_tokens' => 900, 'completion_tokens' => 100, 'total_tokens' => 1000];
 
@@ -103,9 +104,17 @@ namespace WpOrg\Requests {
             $response->status_code = 200;
             $response->headers = new Response\Headers();
             $response->headers['X-Model-Hub-Usage-Source'] = 'upstream';
+            $edits = array_map(static fn(array $edit): array => [
+                'line' => $edit[0], 'before' => $edit[1], 'after' => $edit[2],
+            ] + (isset($edit[3]) ? ['occurrence' => $edit[3]] : []), self::$textEdits);
+            $arguments = self::$toolArguments !== [] ? array_shift(self::$toolArguments)
+                : (self::$textReply ?? json_encode(['edits' => $edits], JSON_THROW_ON_ERROR));
             $response->body = json_encode([
                 'choices' => [['finish_reason' => self::$textFinishReason, 'message' => [
-                    'content' => self::$textReply ?? json_encode(['edits' => self::$textEdits], JSON_THROW_ON_ERROR),
+                    'content' => null,
+                    'tool_calls' => [['type' => 'function', 'function' => [
+                        'name' => 'submit_product_rewrite', 'arguments' => $arguments,
+                    ]]],
                 ] + (($request['enable_thinking'] ?? false) ? ['reasoning_content' => '模型思考占位文本'] : [])]],
                 'usage' => self::$textUsage,
             ], JSON_THROW_ON_ERROR);
@@ -397,8 +406,9 @@ namespace {
         [4, '用茶壶', '用玻璃水杯', 0],
     ];
     $rewritten = MiniDramaProductRewrite::run(1, $rewriteInput);
-    check(Requests::$textRequests[0]['enable_thinking'] === true && Requests::$textRequests[0]['thinking_budget'] === 1_024,
-        'A product rewrite enables bounded thinking on the model request');
+    check(Requests::$textRequests[0]['tool_choice'] === 'required'
+        && Requests::$textRequests[0]['tools'][0]['function']['name'] === 'submit_product_rewrite',
+        'A product rewrite requires the structured submission function');
     check($rewritten['status'] === 'settled' && $rewritten['reserved_points'] === '10.00' && $rewritten['charged_points'] === '1.00'
         && $rewritten['changes'] === ['shots' => [['key' => 'a',
             'prompt_template' => '0-4秒【镜头 1】@角色「5·主角」拿起玻璃水杯。@商品「7·玻璃水杯」',
@@ -414,8 +424,8 @@ namespace {
 
     Requests::$textEdits[] = [3, '主角', '另一个人', 0];
     $invalid = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, ['request_id' => 'swap-2']));
-    check($invalid['changes'] === $rewritten['changes'] && $invalid['reason'] === 'partial_rewrite_result'
-        && $invalid['skipped_edits'] === 1, 'An edit inside a role reference cannot discard otherwise usable changes');
+    check($invalid['changes'] === null && $invalid['reason'] === 'invalid_rewrite_result',
+        'An edit inside a role reference prevents the entire submission from being previewed');
     Requests::$textEdits = [];
     $firstProduct = MiniDramaProductRewrite::run(1, array_replace($rewriteInput, [
         'request_id' => 'swap-3', 'old_product_id' => null, 'project_id' => null, 'shots' => [],
@@ -571,13 +581,24 @@ namespace {
     $withoutIndex = MiniDramaProductRewrite::run(1, array_replace($repeatInput, ['request_id' => 'swap-unique-phrase']));
     check($withoutIndex['changes']['script_text'] === '@角色「5·主角」拿起茶壶，又拿起玻璃水杯。哈哈哈。',
         'A unique short phrase can omit its occurrence number');
-    Requests::$textReply = '{"edits":[["1","又拿起茶壶","又拿起玻璃水杯"],["1","'
-        . str_repeat('长', 121) . '","过长"]}';
-    $recovered = MiniDramaProductRewrite::run(1, array_replace($repeatInput, ['request_id' => 'swap-missing-bracket']));
-    Requests::$textReply = null;
-    check($recovered['changes'] === $withoutIndex['changes']
-        && $recovered['reason'] === 'partial_rewrite_result' && $recovered['skipped_edits'] === 1,
-        'A missing edits bracket and quoted row IDs can be recovered without accepting overlong edits');
+    $quotedInput = array_replace($repeatInput, [
+        'request_id' => 'swap-unescaped-quote',
+        'script_text' => '红色猪蹄礼盒形象。画面切至"美拓秘制猪蹄"店门口。热吃软糯，凉吃Q弹！',
+    ]);
+    $quotedArguments = json_encode(['edits' => [
+        ['line' => 1, 'before' => '红色猪蹄礼盒形象', 'after' => '牛肉干礼盒形象'],
+        ['line' => 1, 'before' => '画面切至"美拓秘制猪蹄"店门口', 'after' => '画面切至"美拓牛肉干"店门口'],
+        ['line' => 1, 'before' => '热吃软糯，凉吃Q弹！', 'after' => '试试这款牛肉干！'],
+    ]], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    Requests::$toolArguments = ['{"edits":[', $quotedArguments];
+    $beforeRetry = count(Requests::$textRequests);
+    $quoted = MiniDramaProductRewrite::run(1, $quotedInput);
+    check($quoted['status'] === 'settled' && $quoted['charged_points'] === '5.85'
+        && $quoted['changes']['script_text'] === '牛肉干礼盒形象。画面切至"美拓牛肉干"店门口。试试这款牛肉干！'
+        && count(Requests::$textRequests) === $beforeRetry + 2
+        && str_contains(Requests::$textRequests[$beforeRetry + 1]['messages'][2]['content'], '有效的编辑数组'),
+        'Malformed tool arguments trigger a correction and only fully validated edits are previewed');
+
     foreach ([
         'ambiguous' => [1, '茶壶', '玻璃水杯'],
         'overlapping-matches' => [1, '哈哈', '微笑'],
@@ -604,10 +625,14 @@ namespace {
         [4, '收尾喝茶', '收尾喝水'], [4, '喝茶', '饮水'], [99, '未知', '错误'],
     ];
     $anchored = MiniDramaProductRewrite::run(1, $anchorInput);
-    check($anchored['status'] === 'settled' && $anchored['reason'] === 'partial_rewrite_result' && $anchored['skipped_edits'] === 4
-        && $anchored['changes']['script_text'] === "参考 @商品「7·玻璃水杯」 和 @商品「7·玻璃水杯」 水杯展示。\n[@主角]拿着@商品「7·玻璃水杯」展示。\n给 @角色「5·主角」 一壶茶。\n收尾喝茶。"
+    check($anchored['status'] === 'settled' && $anchored['reason'] === 'invalid_rewrite_result'
+        && $anchored['changes'] === null
         && MiniDramaProductRewrite::run(1, $anchorInput + ['lookup_only' => true]) === $anchored,
-        'Context anchors survive verified product swaps, while unsafe and conflicting edits are skipped once');
+        'Invalid anchor changes reject the full submission and lookups do not retry it');
+    Requests::$textEdits = [$headerEdit, $headerEdit, [2, '[@主角]拿着[@茶壶]走近', '[@主角]拿着[@玻璃水杯]展示']];
+    $fixedAnchors = MiniDramaProductRewrite::run(1, array_replace($anchorInput, ['request_id' => 'swap-fixed-anchors']));
+    check($fixedAnchors['changes']['script_text'] === "参考 @商品「7·玻璃水杯」 和 @商品「7·玻璃水杯」 水杯展示。\n[@主角]拿着@商品「7·玻璃水杯」展示。\n给 @角色「5·主角」 一壶茶。\n收尾喝茶。",
+        'Valid context anchors survive verified product swaps');
 
     $truncatedInput = array_replace($mirroredInput, ['request_id' => 'swap-truncated']);
     $beforeCalls = count(Requests::$textRequests);
@@ -616,9 +641,9 @@ namespace {
     Requests::$textUsage = ['prompt_tokens' => 2603, 'completion_tokens' => 2048, 'total_tokens' => 4651];
     $truncated = MiniDramaProductRewrite::run(1, $truncatedInput);
     check($truncated['reason'] === 'rewrite_output_truncated' && $truncated['changes'] === null
-        && $truncated['status'] === 'settled' && $truncated['charged_points'] === '4.65'
+        && $truncated['status'] === 'settled' && $truncated['charged_points'] === '13.95'
         && MiniDramaProductRewrite::run(1, $truncatedInput + ['lookup_only' => true]) === $truncated
-        && count(Requests::$textRequests) === $beforeCalls + 1,
+        && count(Requests::$textRequests) === $beforeCalls + 3,
         'A length-stopped response produces no partial patch, settles reported usage and replays without another request');
 
     echo "MiniDrama video merge integration passed\n";
