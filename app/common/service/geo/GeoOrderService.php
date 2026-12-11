@@ -18,7 +18,7 @@ use UnexpectedValueException;
 /**
  * GEO 投稿：推送海讯社 / 回查状态 / 确认发布 / 提交修改意见。
  *
- * 海讯社没有回调，状态只能靠 geo:order-sync 轮询 queryON。
+ * 海讯社没有回调，Workerman 和 geo:order-sync 通过 queryON 同步状态。
  * 建单 price 必须与海讯最新价完全相等，否则直接 priceError 拒稿，
  * 所以本地记录的 cost_price 只用于比对，推送前会先刷新一次资源状态。
  */
@@ -265,7 +265,6 @@ class GeoOrderService
     public static function syncDue(int $limit = 100): array
     {
         $stat = ['pushed' => 0, 'queried' => 0, 'changed' => 0, 'failed' => 0];
-        $now = time();
 
         // 待推送的先推上去（用户下单时推送失败的兜底）。
         $pending = GeoOrder::where('status', GeoOrder::STATUS_LOCAL)->limit($limit)->select();
@@ -278,16 +277,24 @@ class GeoOrderService
             }
         }
 
-        // 再轮询在途订单，按 last_query_time 节流。
+        $polled = self::pollDue($limit);
+        $polled['pushed'] = $stat['pushed'];
+        $polled['failed'] += $stat['failed'];
+        return $polled;
+    }
+
+    public static function pollDue(int $limit = 100): array
+    {
+        $stat = ['pushed' => 0, 'queried' => 0, 'changed' => 0, 'failed' => 0];
         $orders = GeoOrder::whereIn('status', GeoOrder::POLL_STATUS)
-            ->where('last_query_time', '<=', $now - self::QUERY_INTERVAL)
+            ->where('last_query_time', '<=', time() - self::QUERY_INTERVAL)
             ->order('last_query_time', 'asc')
             ->limit($limit)
             ->select();
         foreach ($orders as $order) {
             $before = (int)$order['status'];
             try {
-                self::sync($order);
+                $order = self::sync($order);
                 $stat['queried']++;
                 if ((int)$order['status'] !== $before) {
                     $stat['changed']++;
