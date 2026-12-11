@@ -80,14 +80,22 @@ class StoreDesignController extends BaseApiController
 
         try {
             $context = StoreDesignLogic::storefrontPublishContext($storeId, $platform);
+            $shareSession = $this->request->post('share_session', null, null);
             $prepared = StorefrontShareMaterials::prepare(
-                $context, $platform, $this->request->post('share_session', null, null),
+                $context, $platform, $shareSession,
                 $this->request->post('page_claim', null, null)
             );
             $materials = $prepared['materials'];
+            $recoveryPage = null;
+            if ($platform === 'xiaohongshu' && $shareSession !== null
+                && $this->request->post('retry_signature', false, null) === true) {
+                $recoveryPage = (string)($this->request->header('referer') ?: $this->request->header('origin'));
+            }
             $result = match ($platform) {
                 'douyin' => ['schema' => (new DouyinH5ShareService())->createShare(PublishTaskShareContent::douyin($materials))['schema']],
-                'xiaohongshu' => (new XiaohongshuH5ShareService())->createShare(PublishTaskShareContent::xiaohongshu($materials)),
+                'xiaohongshu' => (new XiaohongshuH5ShareService())->createShare(
+                    PublishTaskShareContent::xiaohongshu($materials), $recoveryPage, (string)$this->request->header('user-agent')
+                ),
                 'kuaishou' => array_intersect_key($materials, ['video' => true]),
             };
             return $this->data($result + $prepared)->header(['Cache-Control' => 'private, no-store']);
