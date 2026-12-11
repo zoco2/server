@@ -19,7 +19,6 @@ use Throwable;
 
 final class KuaishouTaskPublishService
 {
-    public const CALLBACK_PATH = '/kuaishou/oauth/callback';
     private const ASSIGNMENTS = 'publish_task_material_assignment';
     private const SESSION_TTL = 600;
 
@@ -29,28 +28,22 @@ final class KuaishouTaskPublishService
         $video = PublishTaskService::kuaishouVideo($token);
         self::assertPending($video);
         $tenant = Tenant::where('id', $video['tenant_id'])->findOrEmpty();
-        $host = $tenant->isEmpty() ? '' : TenantUrlService::normalizeHost(
-            TenantUrlService::links($tenant->getData())['subdomain']['pc']
-        );
-        if (!$host || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
-            || $host !== TenantUrlService::normalizeHost(request()->domain())) {
+        $host = $tenant->isEmpty() ? '' : TenantUrlService::pcHostForRequest($tenant->getData());
+        if ($host === '') {
             throw new ShareServiceException('请使用通知中的租户域名打开任务后重试');
         }
 
         $config = PlatformShareConfigService::runtime('kuaishou');
-        $returnUrl = 'https://' . $host . '/page/publish-task/' . rawurlencode($token);
-        $callbackOrigin = self::callbackOrigin();
-        $redirect = $callbackOrigin === '' ? $returnUrl : $callbackOrigin . self::CALLBACK_PATH;
-        $state = self::store('state', hash('sha256', $token), $config['app_id'],
-            $callbackOrigin === '' ? [] : ['return_url' => $returnUrl]);
+        $redirect = 'https://' . $host . '/page/publish-task/' . rawurlencode($token);
+        $state = self::store('state', hash('sha256', $token), $config['app_id'], []);
         $client = new KuaishouWebClient($config['app_id'], $config['app_secret']);
         return ['authorize_url' => $client->authorizeUrl($redirect, $state)];
     }
 
-    /** Relay the provider callback to the task's verified tenant origin. */
+    /** Complete authorizations that were already sent to the shared callback. */
     public static function callbackTarget(array $input, string $host): string
     {
-        $origin = self::callbackOrigin();
+        $origin = self::legacyCallbackOrigin();
         if ($origin === '' || $host !== parse_url($origin, PHP_URL_HOST)) {
             throw new InvalidArgumentException('快手回调域名无效');
         }
@@ -162,7 +155,7 @@ final class KuaishouTaskPublishService
             + ['platform' => 'kuaishou'];
     }
 
-    public static function callbackOrigin(): string
+    private static function legacyCallbackOrigin(): string
     {
         $origin = strtolower(rtrim(trim((string)env('kuaishou.oauth_callback_origin', '')), '/'));
         if ($origin !== '' && (!preg_match('#^https://[a-z0-9.-]+$#D', $origin)

@@ -137,6 +137,20 @@ class TenantUrlService
         return $host;
     }
 
+    public static function pcHostForRequest(array $tenant): string
+    {
+        $host = self::normalizeHost(request()->domain());
+        if (!filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)) {
+            return '';
+        }
+        $links = self::links($tenant);
+        $tenantHosts = [
+            self::normalizeHost($links['subdomain']['pc']),
+            self::normalizeHost($links['current']['pc']),
+        ];
+        return in_array($host, $tenantHosts, true) ? $host : '';
+    }
+
     /**
      * Return the platform hosts configured for platform administration.
      * Reserve these hosts and their subdomains against tenant alias binding.

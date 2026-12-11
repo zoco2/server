@@ -9,7 +9,7 @@ namespace think\facade {
 
         public static function name(string $table): SessionQuery
         {
-            if ($table !== 'storefront_kuaishou_session') {
+            if (!in_array($table, ['storefront_kuaishou_session', 'publish_task_material_assignment'], true)) {
                 throw new \LogicException('Unexpected table ' . $table);
             }
             return new SessionQuery();
@@ -27,6 +27,7 @@ namespace think\facade {
 
         public function master(): self { return $this; }
         public function limit(int $limit): self { return $this; }
+        public function field(string $fields): self { return $this; }
 
         public function where(array|string $field, mixed ...$values): self
         {
@@ -92,7 +93,21 @@ namespace think\facade {
 
     final class Cache
     {
-        public static function get(string $key): mixed { return null; }
+        public static array $values = [];
+        public static function get(string $key): mixed { return self::$values[$key] ?? null; }
+        public static function set(string $key, array $record, int $seconds): bool
+        {
+            self::$values[$key] = $record;
+            return true;
+        }
+    }
+
+    final class Config
+    {
+        public static function get(string $key): string
+        {
+            return $key === 'project.http_host' ? 'example' : '';
+        }
     }
 }
 
@@ -102,15 +117,17 @@ namespace app\common\model\tenant {
         public static function where(string $key, int $id): self { return new self(); }
         public function findOrEmpty(): self { return $this; }
         public function isEmpty(): bool { return false; }
-        public function getData(): array { return ['host' => 'tenant.example']; }
+        public function getData(): array
+        {
+            return ['id' => 1, 'sn' => 'tenant', 'access_mode' => 'alias', 'domain_alias_enable' => 0];
+        }
     }
 }
 
 namespace app\common\service\tenant {
-    final class TenantUrlService
+    final class TenantDomainAliasService
     {
-        public static function links(array $data): array { return ['subdomain' => ['pc' => $data['host']]]; }
-        public static function normalizeHost(string $value): string { return parse_url($value, PHP_URL_HOST) ?: $value; }
+        public static function getPrimaryAlias(array $tenant): string { return 'shop.example.net'; }
     }
 }
 
@@ -123,11 +140,12 @@ namespace app\common\service\publish_task {
         public const TOPIC = ['ref' => 'merchant_topic:1', 'title' => '#门店标签', 'text' => '门店标签'];
         public static bool $available = true;
 
-        public static function pickStorefrontMaterials(int $tenant, int $owner, string $platform, array $groups): array
+        public static function pickStorefrontMaterials(array $context, string $platform, mixed $pageClaim): array
         {
-            if ([$tenant, $owner, $platform] !== [1, 2, 'kuaishou']) {
+            if ([$context['tenant_id'], $context['user_id'], $platform] !== [1, 2, 'kuaishou']) {
                 throw new \LogicException('Picker received an unbound storefront');
             }
+            $groups = $context['groups'];
             if ($groups === ['finished_image' => 0]) {
                 return ['finished_image' => self::IMAGE];
             }
@@ -143,6 +161,14 @@ namespace app\common\service\publish_task {
                 throw new \LogicException('Video lookup received an unbound storefront group');
             }
             return self::$available && $ref === self::VIDEO['ref'] ? self::VIDEO : null;
+        }
+    }
+
+    final class PublishTaskService
+    {
+        public static function kuaishouVideo(string $token): array
+        {
+            return ['tenant_id' => 1, 'user_id' => 2, 'run_id' => 4, 'staff_id' => 5];
         }
     }
 }
@@ -202,10 +228,12 @@ namespace {
     use app\common\service\publish_task\KuaishouTaskPublishService as Task;
     use app\common\service\publish_task\PublishTaskMaterialService as Materials;
     use app\common\service\share\ShareServiceException;
+    use think\facade\Cache;
     use think\facade\Db;
 
     foreach ([
         'share/ShareServiceException.php',
+        'tenant/TenantUrlService.php',
         'kuaishou/KuaishouPublishUncertain.php',
         'publish_task/PublishTaskShareContent.php',
         'publish_task/KuaishouTaskPublishService.php',
@@ -217,7 +245,7 @@ namespace {
     function request(): object
     {
         return new class {
-            public function domain(): string { return 'https://tenant.example'; }
+            public function domain(): string { return $GLOBALS['requestDomain'] ?? 'https://tenant.example'; }
         };
     }
 
@@ -244,7 +272,7 @@ namespace {
         throw new RuntimeException('Expected failure: ' . $message);
     }
 
-    function start(array $context): array
+    function start(array $context, string $host = 'tenant.example'): array
     {
         $prepared = Storefront::prepare($context);
         same(Materials::VIDEO, $prepared['video'], 'prepared video comes from the configured group');
@@ -254,7 +282,7 @@ namespace {
         $session = ['publish_session' => $prepared['publish_session']];
         $authorization = Storefront::authorize($context, $session);
         parse_str(parse_url($authorization['authorize_url'], PHP_URL_QUERY), $query);
-        same('https://callback.example/kuaishou/oauth/callback', $query['redirect'], 'shared registered callback');
+        same('https://' . $host . '/pc/storefront/42?tenant_id=1', $query['redirect'], 'authorization returns directly to the originating tenant');
         return $session + ['state' => $query['state'], 'code' => 'fixture-code'];
     }
 
@@ -270,11 +298,18 @@ namespace {
     fails(static fn() => Storefront::account($photoContext, $callback), '当前配置为图片投稿');
     $boundStore = ['store_id' => 99] + $context;
     fails(static fn() => Storefront::authorize($boundStore, $callback), '发布会话已失效');
+    $GLOBALS['requestDomain'] = 'https://unrelated.example';
+    fails(static fn() => Storefront::authorize($context, $callback), '请使用门店所属的租户域名');
+    unset($GLOBALS['requestDomain']);
+    same('', Db::$rows[0]['return_url'], 'new storefront state has no relay target');
+    fails(static fn() => Task::callbackTarget($callback, 'callback.example'), '快手授权已失效');
+    Db::$rows[0]['return_url'] = 'https://tenant.example/pc/storefront/42?tenant_id=1';
     same(
         'https://tenant.example/pc/storefront/42?tenant_id=1&state=' . $callback['state'] . '&code=fixture-code',
         Task::callbackTarget($callback, 'callback.example'),
-        'OAuth returns to the original store and preserves tenant query'
+        'a legacy in-flight callback preserves the original storefront and tenant query'
     );
+    Db::$rows[0]['return_url'] = '';
     fails(static fn() => Storefront::account($context, ['state' => str_repeat('f', 48)] + $callback), '快手授权已失效');
     same(0, Client::$accountCalls, 'bad state must not redeem the code');
 
@@ -298,13 +333,22 @@ namespace {
         'provider receives the authorized account, server-selected video and matching caption once');
     same('', Db::$rows[0]['credential'], 'accepted publication erases the credential');
 
-    $callback = start($context);
+    $GLOBALS['requestDomain'] = 'https://shop.example.net';
+    $callback = start($context, 'shop.example.net');
     $account = Storefront::account($context, $callback);
     $publish = ['publish_session' => $callback['publish_session'], 'publish_ticket' => $account['publish_ticket'], 'confirm' => true];
     Client::$uncertain = true;
     fails(static fn() => Storefront::publish($context, $publish), '未返回明确结果');
     fails(static fn() => Storefront::publish($context, $publish), '结果待确认');
     same(2, count(Client::$publishCalls), 'uncertain provider result blocks retry');
+
+    Db::$rows = [['tenant_id' => 1, 'user_id' => 2, 'run_id' => 4, 'staff_id' => 5, 'platform' => 'kuaishou',
+        'kuaishou_publish_status' => '', 'kuaishou_photo_id' => '']];
+    $authorization = Task::authorize(['token' => 'task+token']);
+    parse_str(parse_url($authorization['authorize_url'], PHP_URL_QUERY), $params);
+    same('https://shop.example.net/page/publish-task/task%2Btoken', $params['redirect'], 'task authorization also uses the bound tenant alias');
+    $stateRecord = Cache::$values['publish_task:kuaishou:state:' . $params['state']];
+    same(false, array_key_exists('return_url', $stateRecord), 'new task state has no relay target');
 
     echo "PASS storefront Kuaishou account authorization, material binding and confirmed publish\n";
 }

@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace app\common\service\kuaishou;
 
 use app\common\model\tenant\Tenant;
-use app\common\service\publish_task\KuaishouTaskPublishService;
 use app\common\service\publish_task\PublishTaskMaterialService;
 use app\common\service\publish_task\PublishTaskShareContent;
 use app\common\service\share\PlatformShareConfigService;
@@ -51,24 +50,19 @@ final class KuaishouStorefrontPublishService
     {
         $row = self::session($context, $input);
         $tenant = Tenant::where('id', $context['tenant_id'])->findOrEmpty();
-        $host = $tenant->isEmpty() ? '' : TenantUrlService::normalizeHost(
-            TenantUrlService::links($tenant->getData())['subdomain']['pc']
-        );
-        if (!$host || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
-            || $host !== TenantUrlService::normalizeHost(request()->domain())) {
+        $host = $tenant->isEmpty() ? '' : TenantUrlService::pcHostForRequest($tenant->getData());
+        if ($host === '') {
             throw new ShareServiceException('请使用门店所属的租户域名打开后重试');
         }
 
         [$config, $client] = self::client();
-        $returnUrl = 'https://' . $host . '/pc/storefront/' . $context['store_id'] . '?tenant_id=' . $context['tenant_id'];
-        $callback = KuaishouTaskPublishService::callbackOrigin();
-        $redirect = $callback === '' ? $returnUrl : $callback . KuaishouTaskPublishService::CALLBACK_PATH;
+        $redirect = 'https://' . $host . '/pc/storefront/' . $context['store_id'] . '?tenant_id=' . $context['tenant_id'];
         $state = bin2hex(random_bytes(24));
         $updated = self::query($context, $row)->whereIn('status', ['prepared', 'awaiting', 'authorized'])
             ->update([
                 'status' => 'awaiting',
                 'oauth_state_hash' => hash('sha256', $state),
-                'return_url' => $returnUrl,
+                'return_url' => '',
                 'app_id' => $config['app_id'],
                 'ticket_hash' => '',
                 'credential' => '',
@@ -81,7 +75,7 @@ final class KuaishouStorefrontPublishService
         return ['authorize_url' => $client->authorizeUrl($redirect, $state)];
     }
 
-    /** The shared callback can return only to the verified tenant host stored during authorization. */
+    /** Only authorization attempts issued before the switch stored a relay target. */
     public static function callbackReturnUrl(string $state): ?string
     {
         if (!preg_match('/^[a-f0-9]{48}$/D', $state)) {
