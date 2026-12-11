@@ -57,9 +57,11 @@ class SmartEditMaterialService
     {
         $prefix = trim((string)($config['output_prefix'] ?? '')) ?: 'smart-edit-output';
         $uri = trim($prefix, '/') . '/' . date('Ym') . '/' . $taskNo . '.mp4';
+        // IMS 的 oss-object 输出目标要求使用 Bucket 的 OSS 公网域名。
+        $ossDomain = sprintf('https://%s.oss-%s.aliyuncs.com', $config['bucket'], $config['region']);
         return [
             'uri' => $uri,
-            'url' => SmartEditImsConfigService::joinUrl((string)$config['domain'], $uri),
+            'url' => SmartEditImsConfigService::joinUrl($ossDomain, $uri),
         ];
     }
 }
