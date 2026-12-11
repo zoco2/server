@@ -48,7 +48,7 @@ Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结
 
 快手视频任务复用平台的快手应用配置。员工在任务页领取素材后授权快手账号，回到任务页核对账号、视频和文案，勾选确认同步后提交。快手受理后异步处理，最终状态可在快手作品列表查看。图片任务继续使用系统分享。
 
-部署时执行 `upgrade/20261205_kuaishou_task_publish.sql` 并部署配套的 PC 任务页。快手网站应用需开通 `user_info` 和 `user_video_publish`。多个租户域共用网站应用时，在 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN` 设置快手开放平台登记的 HTTPS 域，回调路径为 `/kuaishou/oauth/callback`。此入口将浏览器送回发起授权的租户任务页。未配置回调域时，单域部署可以使用租户域名下的 HTTPS `/page/publish-task/{token}`；该域名须与快手网站应用设置匹配。多实例部署需要共用授权缓存。服务器需提供 FFmpeg 以从视频提取封面。
+部署时执行 `upgrade/20261205_kuaishou_task_publish.sql` 并部署配套的 PC 任务页。快手网站应用需开通 `user_info` 和 `user_video_publish`。授权直接返回发起授权的租户域名下的 HTTPS `/page/publish-task/{token}`。该域名须获快手网站应用允许。原 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN` 仅用于完成升级前已经发起、尚未过期的授权。多实例部署需要共用授权缓存。服务器需提供 FFmpeg 以从视频提取封面。
 
 同一员工同一轮任务只允许一次已受理的提交。遇到快手未返回明确结果的情况，先到快手作品列表核对，避免重复发布。相关文档见 [网站应用授权](https://open.kuaishou.com/platformDocs/develop/web-app) 和 [创建视频](https://open.kuaishou.com/platformDocs/openAbility/contentManagement/createAVideo)。
 
@@ -58,6 +58,6 @@ Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结
 
 抖音与小红书通过 `POST /api/merchant.storeDesign/videoShare` 领取素材，并在 `data.materials` 中返回预览所用的媒体、文案和话题。签名过期时，提交同一个 `share_session` 可重新签名并沿用该份素材。多实例部署使用共用缓存。抖音按任务发布的规则填入标题和话题。小红书 SDK 接收媒体，文案和话题由顾客复制后在 App 内填写。
 
-部署时执行 `upgrade/20261205_storefront_kuaishou_session.sql`，并部署配套 PC。门店沿用上述快手网站应用、权限和 FFmpeg。推荐在快手开放平台登记共用的 HTTPS 回调 `/kuaishou/oauth/callback`，并复用已配置的 `[KUAISHOU] OAUTH_CALLBACK_ORIGIN`。单域直接回跳时，快手应用须允许门店页的 HTTPS 回跳地址。
+部署时执行 `upgrade/20261205_storefront_kuaishou_session.sql`，并部署配套 PC。门店沿用上述快手网站应用、权限和 FFmpeg。授权直接返回发起授权的租户域名下的 HTTPS `/pc/storefront/{store_id}?tenant_id={tenant_id}`。该域名须获快手网站应用允许。
 
 快手视频沿用网页登录授权。用户核对已选视频、标题和话题并确认后，Server 提交同一份素材。发布会话与员工任务分开，绑定租户、门店、成片组和固定素材，快手受理后保留作品 ID 供同一会话重试查询。快手图片与任务页一致，使用系统分享或打开素材后在 App 内发布。
