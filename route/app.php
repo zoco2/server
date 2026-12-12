@@ -15,7 +15,7 @@ use app\api\logic\merchant\StoreDesignLogic;
 use app\common\model\tenant\Tenant;
 use app\common\service\tenant\TenantContractService;
 
-Route::get('plate/:code/storefront', function (string $code) {
+Route::get('platform/plate/:code/storefront', function (string $code) {
     $binding = NfcCodeService::publicBinding($code);
     $tenantId = (int)($binding['tenant_id'] ?? 0);
     $storeId = (int)($binding['store_id'] ?? 0);
@@ -29,7 +29,7 @@ Route::get('plate/:code/storefront', function (string $code) {
     ], $page ? 200 : 404)->header(['Cache-Control' => 'no-store']);
 })->completeMatch();
 
-Route::get('plate/:code', function (string $code) {
+Route::get('platform/plate/:code', function (string $code) {
     $binding = NfcCodeService::publicBinding($code);
     $bound = $binding === null ? null : (int)$binding['store_id'] > 0;
     if ($bound && is_file($entry = app()->getRootPath() . 'public/platform/plate.html')) {
