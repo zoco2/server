@@ -156,7 +156,18 @@ class InfiniteCanvasController extends BaseApiController
     {
         return $this->respond(function () {
             $call = CanvasVideoService::ownedCall($this->integer('task_id', 1, PHP_INT_MAX), $this->userId, $this->videoTarget(requireSavedNode: false));
-            return CanvasVideoService::describe(ModelHubVideoService::refresh($call));
+            $call = ModelHubVideoService::refresh($call);
+            $task = CanvasVideoService::describe($call);
+            if ($task['content_available']) {
+                $videoId = (string)$call['result']['gateway_video_id'];
+                try {
+                    $link = ModelHubVideoClient::configured()->playbackUrls([$videoId])[$videoId] ?? null;
+                    $task['playback_url'] = $link['url'] ?? null;
+                } catch (\Exception $e) {
+                    \think\facade\Log::warning('Infinite canvas playback URL unavailable: ' . get_class($e));
+                }
+            }
+            return $task;
         }, video: true);
     }
 
@@ -167,9 +178,26 @@ class InfiniteCanvasController extends BaseApiController
             if (!CanvasVideoService::describe($call)['content_available']) {
                 return $this->fail('视频尚未完成')->code(409);
             }
-            $media = ModelHubVideoClient::configured()->content((string)$call['result']['gateway_video_id']);
-            return response($media['body'], 200, [
-                'Content-Type' => $media['type'],
+            $path = tempnam(sys_get_temp_dir(), 'canvas-video-');
+            if ($path === false) {
+                throw new \RuntimeException('无法创建视频临时文件');
+            }
+            register_shutdown_function(static function () use ($path): void {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            });
+            try {
+                $type = ModelHubVideoClient::configured()->downloadForMerge((string)$call['result']['gateway_video_id'], $path);
+            } catch (\Throwable $e) {
+                unlink($path);
+                throw $e;
+            }
+            return new \app\common\service\open_platform\OpenStreamResponse(static function () use ($path): void {
+                readfile($path);
+            }, [
+                'Content-Type' => $type,
+                'Content-Length' => (string)filesize($path),
                 'X-Content-Type-Options' => 'nosniff',
                 'Cache-Control' => 'private, no-store',
             ]);
