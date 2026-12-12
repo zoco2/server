@@ -55,6 +55,7 @@ final class MiniDramaCatalogGeneration
     {
         $changes = [];
         if (array_key_exists('shot_edits', $input)) {
+            $isPlatformTemplate = (int)$row['tenant_id'] === 0;
             $shots = json_decode($row['shots_json'], flags: JSON_THROW_ON_ERROR);
             $byKey = [];
             foreach ((array)$shots as $index => $shot) {
@@ -65,6 +66,21 @@ final class MiniDramaCatalogGeneration
             foreach (self::patches($input['shot_edits'], $byKey) as $key => $edit) {
                 $shot = $byKey[$key];
                 $shot->prompt_template = self::text($edit['prompt_template'] ?? null, 65535);
+                if ($isPlatformTemplate && array_key_exists('duration_ms', $edit)) {
+                    $duration = MiniDramaLibrary::id($edit['duration_ms']);
+                    if ($duration === null || $duration > 4294967295) {
+                        throw new InvalidArgumentException('分镜时长必须是有效的正毫秒数');
+                    }
+                    $shot->duration_ms = $duration;
+                }
+                if ($isPlatformTemplate && array_key_exists('reference_file_ids', $edit)) {
+                    $plan = MiniDramaPublishedTemplates::metadata(new MiniDramaTemplate($row));
+                    $ids = MiniDramaReferenceMaterials::normalizeIds($edit['reference_file_ids']);
+                    if ($plan === null || array_diff($ids, array_keys($plan['references'])) !== []) {
+                        throw new InvalidArgumentException('请选择模板已关联的参考素材');
+                    }
+                    $shot->reference_file_ids = $ids;
+                }
                 if (!array_key_exists('model', $edit)) {
                     continue;
                 }

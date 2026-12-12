@@ -438,6 +438,11 @@ final class MiniDramaTemplateReview
         $info = self::templateInfo($row, $tenant === 0 ? 'platform' : 'tenant', $detail, $category['name'] ?? '未分类');
         if ($detail) {
             $info['generation_items'] = MiniDramaCatalogGeneration::items($row);
+            if ($tenant === 0) {
+                $template = new MiniDramaTemplate($row);
+                $info['shots'] = MiniDramaTemplates::shotDefaults($template, true);
+                $info['can_bind_references'] = MiniDramaPublishedTemplates::metadata($template) !== null;
+            }
         }
         return $info + ['category_id' => $category === null ? null : (int)$category['id'], 'enabled' => (int)$row['enabled']]
             + MiniDramaPublishedTemplates::previewCatalog($row, $detail);
