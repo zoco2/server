@@ -122,6 +122,9 @@ class Workerman extends Command
             }
         }, 60);
 
+        self::registerTaskWorker('video-font-template-poller',
+            [\app\common\service\smart_edit\VideoEditService::class, 'pollTemplates'], 15);
+
         Worker::runAll();
         return 0;
     }
