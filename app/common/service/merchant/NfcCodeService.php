@@ -87,7 +87,7 @@ final class NfcCodeService
                         NfcCode::query()->strict(true)->insertAll($chunk);
                     }
                 });
-                return ['batch_no' => $batchNo, 'quantity' => $count, 'tenant_id' => $tenantId];
+                return ['batch_no' => $batchNo, 'quantity' => $count, 'tenant_id' => $tenantId, 'codes' => $codes];
             } catch (PDOException $error) {
                 // 查库与插入之间存在并发窗口：1062 表示唯一键冲突，1213 表示死锁。
                 // 事务已回滚，仅对这两类可重试异常重新生成，最多尝试五次。
@@ -471,6 +471,16 @@ final class NfcCodeService
      * @param string $code 待检测的编号，不在此方法中改写输入
      * @return bool 是否为完整的六位数字字母混合编号
      */
+    public static function publicBinding(string $code): ?array
+    {
+        if (!self::validCode($code)) {
+            return null;
+        }
+        $card = NfcCode::withoutGlobalScope(['tenantId'])->where('code', $code)
+            ->field('tenant_id,store_id')->find();
+        return $card?->toArray();
+    }
+
     private static function validCode(string $code): bool
     {
         return preg_match('/\A(?=[A-Z0-9]*[0-9])(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6}\z/', $code) === 1;

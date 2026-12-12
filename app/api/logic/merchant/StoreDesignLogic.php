@@ -188,10 +188,10 @@ class StoreDesignLogic extends BaseLogic
     }
 
     /** 读取当前租户营业门店已保存的装修，只返回顾客端使用的字段。 */
-    public static function storefront(int $id): array
+    public static function storefront(int $id, ?int $plateTenantId = null): array
     {
         try {
-            [$store, $config, $files] = self::publishedStorefront($id, 'name,logo_url');
+            [$store, $config, $files] = self::publishedStorefront($id, 'name,logo_url', $plateTenantId);
             $front = $config['storefront'];
 
             $catalog = array_column(array_merge(...array_column(self::catalog(), 'items')), null, 'code');
@@ -290,16 +290,20 @@ class StoreDesignLogic extends BaseLogic
         ];
     }
 
-    private static function publishedStorefront(int $id, string $fields): array
+    private static function publishedStorefront(int $id, string $fields, ?int $plateTenantId = null): array
     {
-        if ((int)(request()->tenantId ?? 0) <= 0) {
+        if (($plateTenantId ?? (int)(request()->tenantId ?? 0)) <= 0) {
             throw new Invalid('门店页面暂不可用');
         }
-        $store = MerchantStore::where('id', $id)->where('status', 1)->field('user_id,' . $fields)->findOrEmpty();
+        $storeQuery = $plateTenantId === null ? MerchantStore::query()
+            : MerchantStore::withoutGlobalScope(['tenantId'])->where('tenant_id', $plateTenantId);
+        $store = $storeQuery->where('id', $id)->where('status', 1)->field('user_id,' . $fields)->findOrEmpty();
         if ($store->isEmpty()) {
             throw new Invalid('门店页面暂不可用');
         }
-        $saved = MerchantStoreDesign::where('user_id', (int)$store['user_id'])->where('store_id', $id)->where('revision', '>', 0)
+        $designQuery = $plateTenantId === null ? MerchantStoreDesign::query()
+            : MerchantStoreDesign::withoutGlobalScope(['tenantId'])->where('tenant_id', $plateTenantId);
+        $saved = $designQuery->where('user_id', (int)$store['user_id'])->where('store_id', $id)->where('revision', '>', 0)
             ->field('config,files')->findOrEmpty();
         if ($saved->isEmpty()) {
             throw new Invalid('门店页面暂不可用');
