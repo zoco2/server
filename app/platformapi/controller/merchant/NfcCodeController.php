@@ -27,7 +27,11 @@ class NfcCodeController extends BaseAdminController
     public function lists()
     {
         try {
-            return $this->data(NfcCodeService::adminLists($this->request->get()));
+            $result = NfcCodeService::adminLists($this->request->get());
+            foreach ($result['lists'] as &$row) {
+                $row['public_url'] = $this->publicUrl($row['code']);
+            }
+            return $this->data($result);
         } catch (DomainException $error) {
             return $this->fail($error->getMessage());
         }
@@ -60,7 +64,13 @@ class NfcCodeController extends BaseAdminController
                 }
             }
             // 平台请求层会解包响应中的 data，前端可直接读取 batch_no 和 quantity。
-            return $this->success('生成成功', NfcCodeService::generate($this->adminId, $this->request->post('quantity'), $tenantId));
+            $result = NfcCodeService::generate($this->adminId, $this->request->post('quantity'), $tenantId);
+            $result['links'] = array_map(fn (string $code): array => [
+                'code' => $code,
+                'public_url' => $this->publicUrl($code),
+            ], $result['codes']);
+            unset($result['codes']);
+            return $this->success('生成成功', $result);
         } catch (DomainException $error) {
             return $this->fail($error->getMessage());
         }
@@ -97,5 +107,11 @@ class NfcCodeController extends BaseAdminController
         } catch (DomainException $error) {
             return $this->fail($error->getMessage());
         }
+    }
+
+    private function publicUrl(string $code): string
+    {
+        $origin = trim((string)env('NFC_PUBLIC_ORIGIN', ''));
+        return rtrim($origin ?: $this->request->domain(), '/') . '/plate/' . $code;
     }
 }

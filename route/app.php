@@ -10,6 +10,44 @@
 // +----------------------------------------------------------------------
 use think\facade\Console;
 use think\facade\Route;
+use app\common\service\merchant\NfcCodeService;
+use app\api\logic\merchant\StoreDesignLogic;
+use app\common\model\tenant\Tenant;
+use app\common\service\tenant\TenantContractService;
+
+Route::get('plate/:code/storefront', function (string $code) {
+    $binding = NfcCodeService::publicBinding($code);
+    $tenantId = (int)($binding['tenant_id'] ?? 0);
+    $storeId = (int)($binding['store_id'] ?? 0);
+    $tenant = ($tenantId > 0 && $storeId > 0) ? Tenant::find($tenantId) : null;
+    $page = ($tenant && TenantContractService::enforceTenantActive($tenant))
+        ? StoreDesignLogic::storefront($storeId, $tenantId)
+        : [];
+    return json([
+        'storefront' => $page ?: null,
+        'store_url' => $page ? '/pc/storefront/' . $storeId . '?tenant_id=' . $tenantId : null,
+    ], $page ? 200 : 404)->header(['Cache-Control' => 'no-store']);
+})->completeMatch();
+
+Route::get('plate/:code', function (string $code) {
+    $binding = NfcCodeService::publicBinding($code);
+    $bound = $binding === null ? null : (int)$binding['store_id'] > 0;
+    if ($bound && is_file($entry = app()->getRootPath() . 'public/platform/plate.html')) {
+        return response(file_get_contents($entry))->header(['Cache-Control' => 'no-store']);
+    }
+    $message = match ($bound) {
+        null => '码牌不存在',
+        false => '没有绑定商家',
+        true => '码牌已绑定商家',
+    };
+    $html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        . '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        . '<title>码牌</title><style>body{margin:0;min-height:100dvh;display:grid;place-items:center;'
+        . 'font-family:system-ui,sans-serif;color:#171717;background:#f5f7fa}h1{font-size:1.25rem}</style>'
+        . '</head><body><main><h1>' . $message . '</h1></main></body></html>';
+
+    return response($html, $bound === null ? 404 : 200)->header(['Cache-Control' => 'no-store']);
+})->completeMatch();
 
 Route::get('kuaishou/oauth/callback', function () {
     $headers = ['Cache-Control' => 'no-store', 'Referrer-Policy' => 'no-referrer'];

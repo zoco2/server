@@ -78,6 +78,9 @@ class LikeAdminAllowMiddleware
         // resolution, otherwise the configured platform host is rendered as a
         // tenant-domain 404 before the relay route can run.
         $normalizedPath = trim($request->pathinfo(), '/');
+        if ($request->isGet() && preg_match('#^plate/[A-Z0-9]{6}(?:/storefront)?$#D', $normalizedPath)) {
+            return $next($request);
+        }
         if ($normalizedPath === 'kuaishou/oauth/callback' && $request->isGet()) {
             return $next($request);
         }
