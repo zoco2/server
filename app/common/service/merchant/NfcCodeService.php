@@ -174,7 +174,7 @@ final class NfcCodeService
             // 克隆查询分别执行总数和分页，保证统计不带分页限制并复用同一组筛选条件。
             'count' => (clone $query)->count(),
             // 主键倒序展示最新记录，分配时间和归属供平台核对分配结果。
-            'lists' => $query->field('id,code,batch_no,created_admin_id,create_time,tenant_id,tenant_assigned_at')
+            'lists' => $query->field('id,code,batch_no,created_admin_id,create_time,tenant_id,tenant_assigned_at,store_id,update_time')
                 ->order('id', 'desc')->page($page, $size)->select()->toArray(),
             'page_no' => $page,
             'page_size' => $size,
@@ -183,8 +183,32 @@ final class NfcCodeService
         // 已删除租户不再提供名称，但保留库存上的租户 ID，防止历史归属丢失。
         $tenantIds = array_values(array_unique(array_filter(array_column($result['lists'], 'tenant_id'))));
         $names = $tenantIds === [] ? [] : Tenant::whereIn('id', $tenantIds)->column('name', 'id');
+        $storeIds = array_unique(array_filter(array_column($result['lists'], 'store_id')));
+        $stores = $storeIds === [] ? [] : MerchantStore::withoutGlobalScope(['tenantId'])
+            ->withTrashed()->whereIn('tenant_id', $tenantIds)->whereIn('id', $storeIds)
+            ->column('tenant_id,name,user_id', 'id');
+        $userIds = array_unique(array_filter(array_column($stores, 'user_id')));
+        $users = $userIds === [] ? [] : User::withoutGlobalScope(['tenantId'])
+            ->whereIn('tenant_id', $tenantIds)->whereIn('id', $userIds)
+            ->column('tenant_id,nickname,account', 'id');
+
         foreach ($result['lists'] as &$row) {
             $row['tenant_name'] = $names[$row['tenant_id']] ?? '';
+            $store = $stores[$row['store_id']] ?? null;
+            if ($store !== null && (int)$store['tenant_id'] !== (int)$row['tenant_id']) {
+                $store = null;
+            }
+            $userId = $store['user_id'] ?? null;
+            $user = $users[$userId] ?? null;
+            if ($user !== null && (int)$user['tenant_id'] !== (int)$row['tenant_id']) {
+                $user = null;
+            }
+            $row['is_bound'] = (int)$row['store_id'] > 0;
+            $row['store_name'] = $store['name'] ?? null;
+            $row['bound_user_id'] = $userId;
+            $row['bound_user_name'] = ($user['nickname'] ?? '') ?: ($user['account'] ?? null);
+            $row['activated_at'] = $row['is_bound'] ? (int)$row['update_time'] : null;
+            unset($row['update_time']);
         }
         unset($row);
         return $result;
