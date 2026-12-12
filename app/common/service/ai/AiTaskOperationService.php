@@ -13,6 +13,7 @@ use app\common\model\ai\AiTaskResultAsset;
 use app\common\model\file\TenantFile;
 use app\common\service\storage\Driver as StorageDriver;
 use app\common\service\storage\StorageConfigService;
+use app\common\service\app\aigc_llm\agent\AgentSpeechTool;
 use think\facade\Db;
 
 /**
@@ -199,7 +200,8 @@ class AiTaskOperationService
 
     private static function decision(array $target, string $action): array
     {
-        if (($target['app_code'] ?? '') === 'aigc_llm' && in_array($target['action_code'] ?? '', ['agent_transcribe','agent_speech'], true)) {
+        if (AgentSpeechTool::ownsRecord($target['app_code'] ?? '', $target['action_code'] ?? '')
+            || (($target['app_code'] ?? '') === 'aigc_llm' && ($target['action_code'] ?? '') === 'agent_transcribe')) {
             return in_array($action, [self::ACTION_QUERY,self::ACTION_RETRY_QUERY,self::ACTION_COMPLETE_BY_QUERY], true)
                 ? ['allowed'=>true,'reason'=>''] : ['allowed'=>false,'reason'=>'语音任务仅支持回执核对，不能强制失败、重复提交或删除待核对账务'];
         }
@@ -226,8 +228,8 @@ class AiTaskOperationService
 
     private static function queueQuery(array $target, string $action): void
     {
-        if (($target['app_code'] ?? '') === 'aigc_llm' && ($target['action_code'] ?? '') === 'agent_speech') {
-            $result=\app\common\service\app\aigc_llm\agent\AgentSpeechTool::reconcile((int)$target['consumption_id'],(int)$target['tenant_id']);
+        if (AgentSpeechTool::ownsRecord($target['app_code'] ?? '', $target['action_code'] ?? '')) {
+            $result=AgentSpeechTool::reconcile((int)$target['consumption_id'],(int)$target['tenant_id']);
             if (!$result['resolved']) throw new \RuntimeException('配音回执不足或保存尚未完成，请核对上游记录；不会重新生成');
             return;
         }

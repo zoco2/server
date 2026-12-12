@@ -116,10 +116,32 @@ namespace {
     check(T::classify(['complete'=>true,'http_status'=>500,'body'=>'{"code":0}'])===null,'HTTP 500 must not refund');
     check(T::classify(['complete'=>true,'http_status'=>200,'body'=>'{"code":1,"data":{}}'])===null,'Missing output must not complete');
     $decision=new \ReflectionMethod(\app\common\service\ai\AiTaskOperationService::class,'decision');
-    foreach(['agent_speech','agent_transcribe'] as $actionCode){
-        $target=['app_code'=>'aigc_llm','action_code'=>$actionCode,'upstream_task_id'=>'','billing_status'=>'reserved','run_status'=>'needs_review'];
+    foreach([['aigc_llm','agent_speech'],['aigc_llm','agent_transcribe'],['aigc_canvas','canvas_speech']] as [$appCode,$actionCode]){
+        $target=['app_code'=>$appCode,'action_code'=>$actionCode,'upstream_task_id'=>'','billing_status'=>'reserved','run_status'=>'needs_review'];
         foreach(['query','retry_query','complete_by_query'] as $action)check($decision->invoke(null,$target,$action)['allowed'],'Receipt query blocked without upstream ID');
         foreach(['fail','recover','delete','retry_transfer'] as $action)check(!$decision->invoke(null,$target,$action)['allowed'],'Unsafe generic operation accepted');
     }
-    echo "Speech passed: real rollback billing, frozen character quote, success/refund/review, duplicate recovery, storage recovery, asset metadata, tenant isolation, no model fallback\n";
+    fixture(function()use($prefs){
+        $prepared=T::prepare(['id'=>0,'tenant_id'=>1,'preferences'=>$prefs],['text'=>'你好，欢迎回来。']);
+        $prepared['params']['quote_id']=hash('sha256','confirmed-canvas-quote');
+        $key='canvas-test-'.bin2hex(random_bytes(12));
+        check(T::canvasReceipt(1,1,$key)===null,'Unexpected prior canvas request');
+        $first=T::submitCanvas(1,1,$prepared,$key);
+        $balance=balance();
+        $second=T::submitCanvas(1,1,$prepared,$key);
+        check(F::$calls===1 && $first['task_id']===$second['task_id'] && balance()===$balance,'Duplicate narration charged twice');
+        check((int)T::canvasReceipt(1,1,$key)['id']===$first['task_id'],'Lost receipt cannot be recovered');
+        check(T::canvasReceipt(1,2,$key)===null && T::canvasReceipt(2,1,$key)===null,'Receipt crossed account scope');
+        $view=T::query(1,1,$first['task_id'],true);
+        check($view['status']==='success' && $view['results'][0]['audio_uri']==='uploads/fixture/speech.mp3','Missing permanent canvas result');
+        foreach([[1,2,true],[2,1,true],[1,1,false]] as [$tenant,$user,$canvas]){
+            try{T::query($tenant,$user,$first['task_id'],$canvas);throw new \LogicException('Foreign task visible');}
+            catch(\InvalidArgumentException){}
+        }
+        $prepared['params']['quote_id']=hash('sha256','different');
+        try{T::submitCanvas(1,1,$prepared,$key);throw new \LogicException('Same key accepted different quote');}
+        catch(\InvalidArgumentException){}
+        check(F::$calls===1 && balance()===$balance,'Read/check triggered another charge');
+    });
+    echo "Speech passed: real rollback billing, frozen character quote, success/refund/review, duplicate recovery, storage recovery, asset metadata, tenant isolation, canvas request recovery, no model fallback\n";
 }
