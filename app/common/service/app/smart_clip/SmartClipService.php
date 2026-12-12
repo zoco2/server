@@ -21,6 +21,7 @@ class SmartClipService
     public const API_MATERIAL = 'broadcast_mixcut';
     public const API_NEWS = 'news_mixcut';
     public const SOURCE_AUTO_PIC_LIPSYNC = 'aigc_pic_lipsync_auto_clip';
+    public const SOURCE_VIDEO_EDIT_FONT_TEMPLATE = 'video_edit_font_template';
 
     private const DUPLICATE_WINDOW_SECONDS = 6;
     private const MAX_DURATION = 300;
@@ -822,11 +823,12 @@ class SmartClipService
             ->where('title', $payload['title'])
             ->where('create_time', '>=', time() - self::DUPLICATE_WINDOW_SECONDS)
             ->whereNotIn('status', ['failed', 'canceled']);
-        if ($payload['source_app'] === self::SOURCE_AUTO_PIC_LIPSYNC) {
-            $query->where('source_app', self::SOURCE_AUTO_PIC_LIPSYNC)
+        $taskSources = [self::SOURCE_AUTO_PIC_LIPSYNC, self::SOURCE_VIDEO_EDIT_FONT_TEMPLATE];
+        if (in_array($payload['source_app'], $taskSources, true)) {
+            $query->where('source_app', $payload['source_app'])
                 ->where('source_result_id', $payload['source_result_id']);
         } else {
-            $query->where('source_app', '<>', self::SOURCE_AUTO_PIC_LIPSYNC);
+            $query->whereNotIn('source_app', $taskSources);
         }
         $row = $query->order('id', 'desc')->findOrEmpty();
         return $row->isEmpty() ? null : $row;

@@ -5,12 +5,16 @@ declare(strict_types=1);
 namespace app\common\service\smart_edit;
 
 use app\common\model\smart_edit\SmartEditTask;
+use app\common\service\app\smart_clip\SmartClipService;
 use app\common\service\open_platform\OpenSafeHttp;
 use InvalidArgumentException;
+use think\facade\Db;
 use think\facade\Log;
 
 final class VideoEditService
 {
+    private const TEMPLATE_MODE = 'AI_FONT_TEMPLATE';
+
     public static function submit(int $tenant, int $user, array $input): array
     {
         $videos = $input['videos'] ?? null;
@@ -18,8 +22,8 @@ final class VideoEditService
             throw new InvalidArgumentException('请选择 1 至 ' . SmartEditService::MAX_CLIPS . ' 段视频');
         }
         $subtitleMode = $input['subtitle_mode'] ?? '';
-        if (!in_array($subtitleMode, ['', 'AI_ASR'], true)) {
-            throw new InvalidArgumentException('subtitle_mode 只支持 AI_ASR');
+        if (!in_array($subtitleMode, ['', 'AI_ASR', self::TEMPLATE_MODE], true)) {
+            throw new InvalidArgumentException('不支持的字幕模式');
         }
         $ratio = $input['aspect_ratio'] ?? SmartEditService::DEFAULT_ASPECT_RATIO;
         if (!is_string($ratio) || !isset(SmartEditService::OUTPUT_SIZES[$ratio])) {
@@ -41,20 +45,151 @@ final class VideoEditService
 
         $style = $subtitleMode === 'AI_ASR' ? self::subtitleStyle($input) : [];
         $clips = self::clips($videos);
+        $template = [];
+        if ($subtitleMode === self::TEMPLATE_MODE) {
+            $templateId = $input['subtitle_template_id'] ?? null;
+            if (!is_string($templateId) || trim($templateId) === '' || strlen($templateId) > 128) {
+                throw new InvalidArgumentException('请选择 AI 字体模板');
+            }
+            $template = ['font_template' => ['id' => trim($templateId), 'state' => 'waiting']];
+            if (count($clips) === 1 && $clips[0]['in'] === 0.0 && $clips[0]['out'] === 0.0
+                && !isset($input['aspect_ratio'])) {
+                $duration = SmartClipService::estimateInputDuration(['duration' => $input['video_duration'] ?? 0]);
+                $task = SmartEditTask::create([
+                    'tenant_id' => $tenant, 'user_id' => $user, 'title' => trim($title),
+                    'task_no' => bin2hex(random_bytes(16)), 'edit_type' => 'font_template',
+                    'provider' => 'smart_clip', 'status' => SmartEditTask::STATUS_PROCESSING,
+                    'params_json' => $template + ['reference_id' => $referenceId, 'source_video_url' => $clips[0]['url']],
+                    'duration' => $duration, 'create_time' => time(), 'update_time' => time(),
+                ]);
+                return self::describe($task->toArray() + ['output_url' => '']);
+            }
+        }
         $task = SmartEditService::submitSingleTask($tenant, $user, [
             'title' => trim($title),
             'aspect_ratio' => $ratio,
-            'subtitle_mode' => $subtitleMode,
+            'subtitle_mode' => $subtitleMode === self::TEMPLATE_MODE ? '' : $subtitleMode,
             'auto_subtitle_style' => $style,
             'reference_id' => $referenceId,
-        ], $clips, ['expected_unit_points' => $expectedPoints]);
+        ] + $template, $clips, [
+            'expected_unit_points' => $expectedPoints,
+            'work_group_id' => $input['work_group_id'] ?? 0,
+        ]);
 
-        return self::describe($task);
+        $result = self::describe($task);
+        if ($template !== [] && $result['status'] === 'success') {
+            $result['status'] = 'processing';
+            $result['video_url'] = '';
+        }
+        return $result;
+    }
+
+    public static function pollTemplates(): void
+    {
+        $tasks = SmartEditTask::where(static function ($query): void {
+            $query->where('status', SmartEditTask::STATUS_SUCCESS)
+                ->whereOr(static function ($direct): void {
+                    $direct->where('edit_type', 'font_template')->where('status', SmartEditTask::STATUS_PROCESSING);
+                });
+        })->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(params_json) THEN params_json END, '$.font_template.state')) IN ('waiting', 'submitting', 'submitted')")
+            ->where('next_poll_time', '<=', time())
+            ->order('next_poll_time', 'asc')->order('id', 'asc')
+            ->limit(10)->select();
+        foreach ($tasks as $task) {
+            $task->save(['next_poll_time' => time() + 30]);
+            try {
+                self::templateStatus((int)$task['tenant_id'], (int)$task['user_id'], (int)$task['id'], true);
+            } catch (\Exception $e) {
+                Log::warning('[video_edit] 字体模板轮询失败 task=' . $task['id'] . ' ' . get_class($e));
+            }
+        }
     }
 
     public static function status(int $tenant, int $user, int $id): array
     {
-        return self::describe(SmartEditService::detail($tenant, $user, $id));
+        return self::templateStatus($tenant, $user, $id, false);
+    }
+
+    private static function templateStatus(int $tenant, int $user, int $id, bool $advance): array
+    {
+        $task = SmartEditService::detail($tenant, $user, $id);
+        $result = self::describe($task);
+        $params = $task['params_json'];
+        $template = $params['font_template'] ?? null;
+        if ($template === null || in_array($result['status'], ['failed', 'canceled'], true)) {
+            return $result;
+        }
+        $sourceUrl = $params['source_video_url'] ?? $result['video_url'];
+        $result['video_url'] = '';
+        $result['status'] = 'processing';
+        $result['stage'] = $sourceUrl === '' ? 'merging' : 'applying_template';
+        $clipId = (int)($template['task_id'] ?? 0);
+        if ($clipId === 0) {
+            $clipId = SmartClipService::taskIdForSource($tenant, $user, SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, $id, $template['id']);
+        }
+        if ($advance && $sourceUrl !== '' && $clipId === 0 && self::claimTemplate($tenant, $user, $id)) {
+            try {
+                $clip = SmartClipService::generate($tenant, $user, [
+                    'api' => SmartClipService::API_REALMAN, 'styleId' => $template['id'],
+                    'title' => $task['title'], 'videoUrl' => $sourceUrl, 'duration' => (float)$task['duration'],
+                    'source_app' => SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, 'source_result_id' => $id,
+                ]);
+                $clipId = (int)$clip['task_id'];
+                self::saveTemplate($tenant, $user, $id, ['state' => 'submitted', 'task_id' => $clipId]);
+            } catch (\Throwable $error) {
+                Log::warning('[video_edit] 字体模板提交失败 task=' . $id . ' ' . get_class($error));
+                self::saveTemplate($tenant, $user, $id, ['state' => 'failed']);
+                $template['state'] = 'failed';
+            }
+        }
+        if ($clipId !== 0) {
+            $clip = SmartClipService::taskDetail($tenant, $clipId, $user);
+            $url = (string)($clip['results'][0]['video_url'] ?? '');
+            if ($clip['status'] === 'success' && $url !== '') {
+                $result['status'] = 'success';
+                $result['video_url'] = $url;
+                $result['charged_points'] += (float)($clip['user_charge_points'] ?? 0);
+                if ($template['state'] !== 'completed') {
+                    self::saveTemplate($tenant, $user, $id, ['state' => 'completed', 'task_id' => $clipId]);
+                }
+            } elseif (in_array($clip['status'], ['failed', 'canceled'], true)) {
+                $result['status'] = 'failed';
+                $result['error_message'] = (string)($clip['error'] ?? '字体模板处理失败');
+                if ($template['state'] !== 'failed') {
+                    self::saveTemplate($tenant, $user, $id, ['state' => 'failed', 'task_id' => $clipId]);
+                }
+            }
+        } elseif ($template['state'] === 'failed' || ($template['started_at'] ?? PHP_INT_MAX) < time() - 300) {
+            $result['status'] = 'failed';
+            $result['error_message'] = '字体模板提交失败，请检查任务记录';
+            if ($template['state'] !== 'failed') {
+                self::saveTemplate($tenant, $user, $id, ['state' => 'failed']);
+            }
+        }
+        return $result;
+    }
+
+    private static function claimTemplate(int $tenant, int $user, int $id): bool
+    {
+        return Db::transaction(static function () use ($tenant, $user, $id): bool {
+            $row = SmartEditTask::where(['tenant_id' => $tenant, 'user_id' => $user, 'id' => $id])->lock(true)->findOrFail();
+            $params = $row['params_json'];
+            if (($params['font_template']['state'] ?? '') !== 'waiting') {
+                return false;
+            }
+            $params['font_template']['state'] = 'submitting';
+            $params['font_template']['started_at'] = time();
+            $row->save(['params_json' => $params]);
+            return true;
+        });
+    }
+
+    private static function saveTemplate(int $tenant, int $user, int $id, array $state): void
+    {
+        $row = SmartEditService::findOwned($tenant, $user, $id);
+        $params = $row['params_json'];
+        $params['font_template'] = $state + $params['font_template'];
+        $row->save(['params_json' => $params]);
     }
 
     public static function subtitleStyle(array $input): array
@@ -132,7 +267,8 @@ final class VideoEditService
         return [
             'id' => (int)$task['id'],
             'status' => (string)$task['status'],
-            'subtitle_mode' => ($task['params_json']['subtitle_mode'] ?? '') ?: null,
+            'subtitle_mode' => isset($task['params_json']['font_template'])
+                ? self::TEMPLATE_MODE : (($task['params_json']['subtitle_mode'] ?? '') ?: null),
             'reference_id' => $task['params_json']['reference_id'] ?? null,
             'video_url' => $url,
             'unit_points' => (int)($task['params_json']['unit_points'] ?? 0),
