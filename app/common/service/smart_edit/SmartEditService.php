@@ -961,6 +961,13 @@ class SmartEditService
             throw new Exception('字幕' . $index . '文案不能超过 ' . self::MAX_SUBTITLE_TEXT_LENGTH . ' 个字');
         }
         $result = ['text' => $text];
+        $effect = $config['effect'] ?? 'none';
+        if (!is_string($effect) || !in_array($effect, ['none', 'type', 'pop', 'fadein', 'zoomin', 'shake'], true)) {
+            throw new Exception('字幕' . $index . '特效不受支持');
+        }
+        if ($effect !== 'none') {
+            $result['effect'] = $effect;
+        }
 
         $fontSize = self::numberOrNull($config['font_size'] ?? null);
         if ($fontSize !== null) {
@@ -1819,6 +1826,20 @@ class SmartEditService
             // 与标题保持一致：TopCenter 以「上边界中点」为锚点，X=0 时文字整体居中
             'Alignment' => (string)($item['alignment'] ?? 'TopCenter'),
         ];
+        $effect = $item['effect'] ?? 'none';
+        $entrance = match ($effect) {
+            'type' => 'typewriter1_in',
+            'pop' => 'spring_in',
+            'fadein' => 'fade_in',
+            'zoomin' => 'zoomout_in',
+            default => null,
+        };
+        if ($entrance !== null) {
+            $clip['AaiMotionInEffect'] = $entrance;
+            $clip['AaiMotionIn'] = round(min(0.5, $timelineOut - $timelineIn), 4);
+        } elseif ($effect === 'shake') {
+            $clip['AaiMotionLoopEffect'] = 'shake_display';
+        }
         $font = trim((string)($item['font'] ?? ''));
         if ($font !== '') {
             $clip['Font'] = $font;
