@@ -184,8 +184,8 @@ final class NfcCodeService
         $tenantIds = array_values(array_unique(array_filter(array_column($result['lists'], 'tenant_id'))));
         $names = $tenantIds === [] ? [] : Tenant::whereIn('id', $tenantIds)->column('name', 'id');
         $storeIds = array_unique(array_filter(array_column($result['lists'], 'store_id')));
-        $stores = $storeIds === [] ? [] : MerchantStore::withTrashed()
-            ->withoutGlobalScope(['tenantId'])->whereIn('tenant_id', $tenantIds)->whereIn('id', $storeIds)
+        $stores = $storeIds === [] ? [] : MerchantStore::withoutGlobalScope(['tenantId'])
+            ->withTrashed()->whereIn('tenant_id', $tenantIds)->whereIn('id', $storeIds)
             ->column('tenant_id,name,user_id', 'id');
         $userIds = array_unique(array_filter(array_column($stores, 'user_id')));
         $users = $userIds === [] ? [] : User::withoutGlobalScope(['tenantId'])
