@@ -9,6 +9,7 @@ use app\common\model\merchant\NfcCode;
 use app\common\model\merchant\MerchantStore;
 use app\common\model\tenant\Tenant;
 use app\common\model\user\User;
+use app\common\service\tenant\TenantUrlService;
 use DomainException;
 use think\db\exception\PDOException;
 
@@ -30,6 +31,21 @@ final class NfcCodeService
 
     /** 查询与插入每次最多处理 250 条，避免构造过大的 IN 条件或插入语句。 */
     private const QUERY_CHUNK_SIZE = 250;
+
+    /** 平台库存与商家已绑定码牌共用公开地址，商家请求不能用租户域名兜底。 */
+    public static function publicUrl(string $code): string
+    {
+        $origin = rtrim(trim((string)env('NFC_PUBLIC_ORIGIN', '')), '/');
+        if ($origin === '') {
+            $host = TenantUrlService::platformHosts()[0] ?? '';
+            if ($host !== '') {
+                $origin = 'https://' . $host;
+            } elseif (AdminTerminalEnum::isPlatform()) {
+                $origin = request()->domain();
+            }
+        }
+        return $origin === '' ? '' : $origin . self::PUBLIC_PAGE_PATH . '?code=' . rawurlencode($code);
+    }
 
     /**
      * 为一次平台操作生成一批码牌，任一写入分块失败都会回滚整批。
@@ -355,7 +371,7 @@ final class NfcCodeService
      *
      * @param int $userId 当前登录用户，来自认证上下文，不从请求体读取
      * @param array $input store_id 为本人门店，code 为六位码牌编号
-     * @return array{id: int, code: string, store_id: int, activated_at: int}
+     * @return array{id: int, code: string, store_id: int, activated_at: int, public_url: string}
      * @throws DomainException 未登录、无门店权限、码牌不可用或已绑定其他门店
      */
     public static function activate(int $userId, array $input): array
@@ -450,6 +466,7 @@ final class NfcCodeService
             'code' => (string)$row['code'],
             'store_id' => (int)$row['store_id'],
             'activated_at' => (int)$row['update_time'],
+            'public_url' => self::publicUrl((string)$row['code']),
         ];
     }
 

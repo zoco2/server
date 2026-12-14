@@ -14,6 +14,10 @@ require __DIR__ . '/generate-with-tenant.php';
 
 request()->source = AdminTerminalEnum::PLATFORM;
 request()->tenantId = null;
+app()->env->set('NFC_PUBLIC_ORIGIN', '');
+app()->config->set(['http_host' => 'platform.example,admin.example'], 'project');
+$platformUrl = NfcCodeService::publicUrl('TEN401');
+same('https://platform.example/platformapi/merchant.plate/page?code=TEN401', $platformUrl, 'Plate URL exists before binding');
 Tenant::query()->insert(['id' => 5, 'name' => '共享表租户', 'sn' => 'shared', 'tactics' => 0, 'disable' => 0, 'delete_time' => null]);
 
 // 门店使用项目原有模型策略，库存始终为平台生成的同一张表。
@@ -40,6 +44,7 @@ NfcCode::query()->insertAll($rows);
 request()->source = AdminTerminalEnum::USER;
 request()->tenantId = 4;
 request()->userId = 10;
+request()->withServer(['HTTP_HOST' => 'tenant-alias.example', 'HTTPS' => 'on']);
 same(0, NfcCodeService::storeLists(10, ['store_id' => 1])['count'], 'Own store initially has no bound codes');
 
 // 用户只可给自己的未删除门店绑定当前租户已经获得的码牌。
@@ -59,7 +64,8 @@ $first = NfcCodeService::activate(10, ['store_id' => 1, 'code' => ' ten401 ']);
 same('TEN401', $first['code'], 'Code is normalized');
 same(1, $first['store_id'], 'Code binds to requested own store');
 same(true, $first['activated_at'] > 1, 'Binding reports an updated timestamp');
-same(['id', 'code', 'store_id', 'activated_at'], array_keys($first), 'Only user-facing code fields are returned');
+same(['id', 'code', 'store_id', 'activated_at', 'public_url'], array_keys($first), 'Only user-facing code fields are returned');
+same($platformUrl, $first['public_url'], 'Binding preserves the platform URL on a custom tenant domain');
 
 // 模拟此前已完成的绑定时间，再次提交相同请求必须返回原结果而不覆盖时间。
 NfcCode::where('code', 'TEN401')->update(['update_time' => 100]);
@@ -73,6 +79,13 @@ NfcCodeService::activate(10, ['store_id' => 1, 'code' => 'TEN402']);
 $list = NfcCodeService::storeLists(10, ['store_id' => 1, 'page_no' => 2, 'page_size' => 1]);
 same(2, $list['count'], 'One store can bind multiple codes');
 same(['TEN401'], array_column($list['lists'], 'code'), 'Binding list is paginated by descending ID');
+same($platformUrl, $list['lists'][0]['public_url'], 'The merchant QR matches the original platform URL');
+app()->env->set('NFC_PUBLIC_ORIGIN', 'https://plates.example/');
+same([
+    'https://plates.example/platformapi/merchant.plate/page?code=TEN402',
+    'https://plates.example/platformapi/merchant.plate/page?code=TEN401',
+], array_column(NfcCodeService::storeLists(10, ['store_id' => 1])['lists'], 'public_url'), 'Distinct public URLs for two plates at the same store');
+app()->env->set('NFC_PUBLIC_ORIGIN', '');
 same(0, NfcCodeService::storeLists(10, ['store_id' => 2])['count'], 'Other owned store has a separate binding list');
 rejected(fn () => NfcCodeService::storeLists(11, ['store_id' => 1]), 'Another user read a private store list');
 rejected(fn () => NfcCodeService::storeLists(10, ['store_id' => 1, 'page_no' => 0]), 'Invalid page accepted');
@@ -138,5 +151,7 @@ request()->source = AdminTerminalEnum::USER;
 request()->tenantId = null;
 same(0, NfcCode::count(), 'Missing tenant context cannot read allocated codes');
 rejected(fn () => NfcCodeService::storeLists(10, ['store_id' => 1]), 'Missing tenant context accepted');
+app()->config->set(['http_host' => ''], 'project');
+same('', NfcCodeService::publicUrl('TEN401'), 'Never fall back to a tenant alias when platform configuration is missing');
 
 echo "PASS NFC store binding, tenant lists, current store ownership and tenant isolation\n";

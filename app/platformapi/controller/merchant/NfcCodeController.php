@@ -29,7 +29,7 @@ class NfcCodeController extends BaseAdminController
         try {
             $result = NfcCodeService::adminLists($this->request->get());
             foreach ($result['lists'] as &$row) {
-                $row['public_url'] = $this->publicUrl($row['code']);
+                $row['public_url'] = NfcCodeService::publicUrl($row['code']);
             }
             return $this->data($result);
         } catch (DomainException $error) {
@@ -67,7 +67,7 @@ class NfcCodeController extends BaseAdminController
             $result = NfcCodeService::generate($this->adminId, $this->request->post('quantity'), $tenantId);
             $result['links'] = array_map(fn (string $code): array => [
                 'code' => $code,
-                'public_url' => $this->publicUrl($code),
+                'public_url' => NfcCodeService::publicUrl($code),
             ], $result['codes']);
             unset($result['codes']);
             return $this->success('生成成功', $result);
@@ -107,11 +107,5 @@ class NfcCodeController extends BaseAdminController
         } catch (DomainException $error) {
             return $this->fail($error->getMessage());
         }
-    }
-
-    private function publicUrl(string $code): string
-    {
-        $origin = trim((string)env('NFC_PUBLIC_ORIGIN', ''));
-        return rtrim($origin ?: $this->request->domain(), '/') . NfcCodeService::PUBLIC_PAGE_PATH . '?code=' . $code;
     }
 }
