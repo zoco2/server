@@ -30,7 +30,10 @@ use app\common\service\billing\PackageProvisionService;
 use app\tenantapi\logic\article\ArticleLogic;
 use app\tenantapi\logic\decorate\DecorateDataLogic;
 use app\tenantapi\logic\notice\NoticeLogic;
+use think\event\HttpEnd;
 use think\facade\Db;
+use think\facade\Event;
+use think\facade\Log;
 
 /**
  * 用户控制器
@@ -69,7 +72,7 @@ class TenantController extends BaseAdminController
     }
 
     /**
-     * @notes 新增租户信息 同步初始化对应租户信息
+     * @notes 新增租户信息
      * @return \think\response\Json
      * @author yfdong
      * @date 2024/09/07 12:23
@@ -105,27 +108,34 @@ class TenantController extends BaseAdminController
                 // 创建默认装修数据
                 DecorateDataLogic::initialization($tenant['id']);
             }
-            DefaultAppService::syncTenantDefaults(
-                (int)$tenant['id'],
-                (string)$tenant['sn'],
-                isset($params['tactics']) && (string)$params['tactics'] === '1'
-            );
-            PackageProvisionService::syncTenant(
-                (int)$tenant['id'],
-                (string)$tenant['sn'],
-                isset($params['tactics']) && (string)$params['tactics'] === '1'
-            );
-            TenantLogic::syncCustomStorageMenu((int)$tenant['id'], (int)($params['allow_custom_storage'] ?? 0) === 1);
+            $tenantId = (int)$tenant['id'];
+            TenantLogic::syncCustomStorageMenu($tenantId, (int)($params['allow_custom_storage'] ?? 0) === 1);
             // 提交事务
             DB::commit();
-            // 返回成功
-            return $this->success('新增成功', [], 1, 1);
         } catch (\Exception $e) {
             // 回滚事务
             DB::rollBack();
             // 处理异常并返回错误信息
             return $this->fail('新增失败：' . $e->getMessage());
         }
+
+        // PHP-FPM 在 HttpEnd 前已发送响应，创建请求无需等待这两项同步。
+        $tenantSn = (string)$tenant['sn'];
+        $isSplitTable = (int)$tenant['tactics'] === 1;
+        Event::listen(HttpEnd::class, static function () use ($tenantId, $tenantSn, $isSplitTable): void {
+            foreach ([
+                '默认应用和菜单' => static fn() => DefaultAppService::syncTenantDefaults($tenantId, $tenantSn, $isSplitTable),
+                '套餐和财务菜单' => static fn() => PackageProvisionService::syncTenant($tenantId, $tenantSn, $isSplitTable),
+            ] as $name => $sync) {
+                try {
+                    Db::transaction($sync);
+                } catch (\Throwable $e) {
+                    Log::error("租户 {$tenantId} 同步{$name}失败：" . $e->getMessage());
+                }
+            }
+        }, true);
+
+        return $this->success('新增成功', [], 1, 1);
     }
 
     /**
