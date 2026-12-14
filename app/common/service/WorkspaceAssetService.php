@@ -226,8 +226,15 @@ final class WorkspaceAssetService
         $query = TenantFile::where(['tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user]);
         $query->whereIn('upload_origin', $includeFinished ? ['local', 'finished'] : ['local']);
         self::scopeVisibleUploads($query);
+        self::scopeUploadFolder($query, $user, $cid);
+        $rows = $query->order('id', 'desc')->page(max(1, $page), 100)->select()->toArray();
+        return ['lists' => array_map(fn($row) => self::presentUpload($row), $rows), 'has_more' => count($rows) === 100];
+    }
+
+    private static function scopeUploadFolder($query, int $user, mixed $cid): void
+    {
         if ($cid !== null && $cid !== '') {
-            if (!is_numeric($cid) || (int)$cid < 0) {
+            if (filter_var($cid, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
                 throw new InvalidArgumentException('分组参数无效');
             }
             $cid = (int)$cid;
@@ -240,8 +247,89 @@ final class WorkspaceAssetService
                 $query->whereIn('cid', UserFileCate::branchIds($user, $cid));
             }
         }
-        $rows = $query->order('id', 'desc')->page(max(1, $page), 100)->select()->toArray();
-        return ['lists' => array_map(fn($row) => self::presentUpload($row), $rows), 'has_more' => count($rows) === 100];
+    }
+
+    /** 素材库、回收站和选择器共用分页。只为本页素材生成访问地址。 */
+    public static function materialPage(int $tenant, int $user, array $params): array
+    {
+        self::identity($tenant, $user);
+        $page = filter_var($params['page_no'] ?? 1, FILTER_VALIDATE_INT);
+        $size = filter_var($params['page_size'] ?? 20, FILTER_VALIDATE_INT);
+        $type = filter_var($params['type'] ?? null, FILTER_VALIDATE_INT);
+        $view = $params['view'] ?? 'library';
+        $sort = $params['sort'] ?? 'recent';
+        $label = $params['label'] ?? '';
+        $keyword = $params['keyword'] ?? '';
+        $usage = $params['usage'] ?? '';
+        $favorite = in_array($params['favorite'] ?? '', [1, '1'], true);
+        if ($page < 1 || $size < 1 || $size > 100 || !in_array($type, [10, 20, 30, 40], true)
+            || !in_array($view, ['library', 'trash', 'picker'], true) || !in_array($sort, ['recent', 'name'], true)
+            || !in_array($usage, ['', 'used', 'unused', 'frequent'], true) || !is_string($label) || !is_string($keyword)) {
+            throw new InvalidArgumentException('素材分页或筛选参数无效');
+        }
+        $keyword = trim($keyword);
+        $owner = ['tenant_id' => $tenant, 'user_id' => $user];
+        // 每个账号的 asset_ref 唯一。仅关联上传素材的状态，不读取其他应用的补齐记录。
+        $states = Db::name(self::TABLE)->where($owner)
+            ->field('asset_ref,hidden_at,trashed_at,label,favorite')->buildSql();
+        // 先由模型解析租户分表，避免统计和翻页重复应用分表后缀。
+        $fields = 'id,cid,type,name,uri,create_time,storage_scope,storage_engine,storage_domain';
+        $files = TenantFile::withTrashed()->field($fields . ',delete_time')
+            ->where(['source' => FileEnum::SOURCE_USER, 'source_id' => $user, 'upload_origin' => 'local']);
+        self::scopeVisibleUploads($files);
+        $query = Db::table([$files->buildSql() => 'f'])
+            ->leftJoin([$states => 's'], "s.asset_ref = CONCAT('upload:result:', id)")
+            ->whereRaw('COALESCE(s.hidden_at, 0) = 0');
+
+        // 兼容仅记录了 trashed_at、未同步文件软删除时间的历史素材。
+        $active = 'delete_time IS NULL AND COALESCE(s.trashed_at, 0) = 0';
+        $deleted = 's.trashed_at > 0';
+        $result = [];
+        $count = null;
+        if ($view === 'library') {
+            $counts = [10 => 0, 20 => 0, 30 => 0, 40 => 0];
+            $trashCount = 0;
+            $summary = (clone $query)->fieldRaw("type, SUM(CASE WHEN {$active} THEN 1 ELSE 0 END) AS available,
+                SUM(CASE WHEN {$deleted} THEN 1 ELSE 0 END) AS trashed")->group('type')->select();
+            foreach ($summary as $row) {
+                $counts[(int)$row['type']] = (int)$row['available'];
+                if ((int)$row['type'] === $type) $trashCount = (int)$row['trashed'];
+            }
+            $result = ['type_counts' => $counts, 'trash_count' => $trashCount];
+            if (($params['cid'] ?? '') === '' && $keyword === '' && $label === '' && !$favorite && $usage === '') {
+                $count = $counts[$type];
+            }
+        }
+
+        $query->whereRaw($view === 'trash' ? $deleted : $active);
+        // 选择视频时也可选历史 webm，普通文件不进入选择器。
+        $query->whereIn('type', $view === 'picker' && $type === 20 ? [20, 30] : [$type]);
+        if ($view === 'picker') $query->where('uri', '<>', '');
+        self::scopeUploadFolder($query, $user, $params['cid'] ?? null);
+        if ($keyword !== '') {
+            $literal = strtr($keyword, ['!' => '!!', '%' => '!%', '_' => '!_']);
+            $query->whereRaw("name LIKE ? ESCAPE '!'", ['%' . $literal . '%']);
+        }
+        if ($label !== '') $query->where('s.label', $label);
+        if ($favorite) $query->where('s.favorite', 1);
+        if ($usage !== '') {
+            $used = Db::name('material_usage')->where($owner)->field('asset_ref');
+            if ($usage === 'frequent') $used->group('asset_ref')->having('COUNT(*) >= 10');
+            $operator = $usage === 'unused' ? 'NOT IN' : 'IN';
+            $query->whereRaw("CONCAT('upload:result:', id) {$operator} " . $used->buildSql());
+        }
+        $count ??= (clone $query)->count();
+        $page = min($page, max(1, (int)ceil($count / $size)));
+        $order = $sort === 'name' ? ['name' => 'asc', 'id' => 'desc'] : ['create_time' => 'desc', 'id' => 'desc'];
+        $rows = $query->field($fields . ',s.label,s.favorite')
+            ->order($order)->page($page, $size)->select()->toArray();
+        return $result + [
+            'lists' => array_map(static fn($row) => self::presentUpload($row) + [
+                'label' => (string)$row['label'], 'favorite' => (int)$row['favorite'],
+            ], $rows),
+            'count' => $count, 'page_no' => $page, 'page_size' => $size, 'has_more' => $page * $size < $count,
+            'labels' => WorkspaceAssetLabelService::read($tenant, $user),
+        ];
     }
 
     public static function storeFinishedUpload(int $tenant, int $user, string $kind, mixed $group, callable $upload): array
