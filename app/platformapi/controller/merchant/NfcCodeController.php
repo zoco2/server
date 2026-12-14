@@ -112,6 +112,6 @@ class NfcCodeController extends BaseAdminController
     private function publicUrl(string $code): string
     {
         $origin = trim((string)env('NFC_PUBLIC_ORIGIN', ''));
-        return rtrim($origin ?: $this->request->domain(), '/') . '/platformapi/merchant.plate/page?code=' . $code;
+        return rtrim($origin ?: $this->request->domain(), '/') . NfcCodeService::PUBLIC_PAGE_PATH . '?code=' . $code;
     }
 }

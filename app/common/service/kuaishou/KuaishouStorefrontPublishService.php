@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\common\service\kuaishou;
 
 use app\common\model\tenant\Tenant;
+use app\common\service\merchant\NfcCodeService;
 use app\common\service\publish_task\PublishTaskMaterialService;
 use app\common\service\publish_task\PublishTaskShareContent;
 use app\common\service\share\PlatformShareConfigService;
@@ -49,14 +50,11 @@ final class KuaishouStorefrontPublishService
     public static function authorize(array $context, array $input): array
     {
         $row = self::session($context, $input);
-        $tenant = Tenant::where('id', $context['tenant_id'])->findOrEmpty();
-        $host = $tenant->isEmpty() ? '' : TenantUrlService::pcHostForRequest($tenant->getData());
-        if ($host === '') {
-            throw new ShareServiceException('请使用门店所属的租户域名打开后重试');
-        }
-
+        $plateCode = $input['plate_code'] ?? null;
+        $redirect = $plateCode === null
+            ? self::storefrontRedirect($context)
+            : self::plateRedirect($context, $plateCode);
         [$config, $client] = self::client();
-        $redirect = 'https://' . $host . '/pc/storefront/' . $context['store_id'] . '?tenant_id=' . $context['tenant_id'];
         $state = bin2hex(random_bytes(24));
         $updated = self::query($context, $row)->whereIn('status', ['prepared', 'awaiting', 'authorized'])
             ->update([
@@ -73,6 +71,38 @@ final class KuaishouStorefrontPublishService
         }
 
         return ['authorize_url' => $client->authorizeUrl($redirect, $state)];
+    }
+
+    private static function storefrontRedirect(array $context): string
+    {
+        $tenant = Tenant::where('id', $context['tenant_id'])->findOrEmpty();
+        $host = $tenant->isEmpty() ? '' : TenantUrlService::pcHostForRequest($tenant->getData());
+        if ($host === '') {
+            throw new ShareServiceException('请使用门店所属的租户域名打开后重试');
+        }
+
+        return 'https://' . $host . '/pc/storefront/' . $context['store_id'] . '?tenant_id=' . $context['tenant_id'];
+    }
+
+    private static function plateRedirect(array $context, mixed $plateCode): string
+    {
+        $binding = is_string($plateCode) ? NfcCodeService::publicBinding($plateCode) : null;
+        if ($binding === null
+            || (int)$binding['tenant_id'] !== (int)$context['tenant_id']
+            || (int)$binding['store_id'] !== (int)$context['store_id']) {
+            throw new ShareServiceException('码牌绑定信息无效，请重新打开码牌页面');
+        }
+
+        $origin = strtolower(rtrim(trim((string)env('NFC_PUBLIC_ORIGIN', '')), '/'));
+        if ($origin === '') {
+            $origin = 'https://' . (TenantUrlService::platformHosts()[0] ?? '');
+        }
+        if (!preg_match('#^https://[a-z0-9.-]+$#D', $origin)
+            || !filter_var(substr($origin, 8), FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)) {
+            throw new ShareServiceException('平台码牌授权需要有效的 HTTPS 域名');
+        }
+
+        return $origin . NfcCodeService::PUBLIC_PAGE_PATH . '?plate_code=' . rawurlencode($plateCode);
     }
 
     /** Only authorization attempts issued before the switch stored a relay target. */

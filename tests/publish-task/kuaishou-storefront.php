@@ -124,6 +124,23 @@ namespace app\common\model\tenant {
     }
 }
 
+namespace app\common\service\merchant {
+    final class NfcCodeService
+    {
+        public const PUBLIC_PAGE_PATH = '/platformapi/merchant.plate/page';
+
+        public static function publicBinding(string $code): ?array
+        {
+            return match ($code) {
+                'QXR32I' => ['tenant_id' => 1, 'store_id' => 42],
+                'W88NE2' => ['tenant_id' => 1, 'store_id' => 25],
+                'TEN2A1' => ['tenant_id' => 2, 'store_id' => 42],
+                default => null,
+            };
+        }
+    }
+}
+
 namespace app\common\service\tenant {
     final class TenantDomainAliasService
     {
@@ -251,7 +268,11 @@ namespace {
 
     function env(string $key, mixed $default = null): mixed
     {
-        return $key === 'kuaishou.oauth_callback_origin' ? 'https://callback.example' : $default;
+        return match ($key) {
+            'kuaishou.oauth_callback_origin' => 'https://callback.example',
+            'NFC_PUBLIC_ORIGIN' => $GLOBALS['plateOrigin'] ?? $default,
+            default => $default,
+        };
     }
 
     function same(mixed $expected, mixed $actual, string $case): void
@@ -341,6 +362,32 @@ namespace {
     fails(static fn() => Storefront::publish($context, $publish), '未返回明确结果');
     fails(static fn() => Storefront::publish($context, $publish), '结果待确认');
     same(2, count(Client::$publishCalls), 'uncertain provider result blocks retry');
+
+    $GLOBALS['requestDomain'] = 'https://tenant.example';
+    $session = ['publish_session' => Storefront::prepare($context)['publish_session']];
+    foreach (['W88NE2', 'TEN2A1', 'MISS01'] as $otherPlate) {
+        fails(static fn() => Storefront::authorize($context, $session + ['plate_code' => $otherPlate]), '码牌绑定信息无效');
+    }
+    $authorization = Storefront::authorize($context, $session + ['plate_code' => 'QXR32I']);
+    parse_str(parse_url($authorization['authorize_url'], PHP_URL_QUERY), $params);
+    same(
+        'https://example/platformapi/merchant.plate/page?plate_code=QXR32I',
+        $params['redirect'],
+        'plate authorization defaults to the configured platform host'
+    );
+    $GLOBALS['plateOrigin'] = 'https://platform.example/';
+    $authorization = Storefront::authorize($context, $session + ['plate_code' => 'QXR32I']);
+    parse_str(parse_url($authorization['authorize_url'], PHP_URL_QUERY), $params);
+    same(
+        'https://platform.example/platformapi/merchant.plate/page?plate_code=QXR32I',
+        $params['redirect'],
+        'plate authorization returns directly to the platform public page, with a separate plate parameter'
+    );
+    $plateCallback = $session + ['state' => $params['state'], 'code' => 'fixture-code'];
+    fails(static fn() => Task::callbackTarget($plateCallback, 'callback.example'), '快手授权已失效');
+    same('验收快手账号', Storefront::account($context, $plateCallback)['account_name'], 'plate authorization uses the original tenant session');
+    unset($GLOBALS['plateOrigin']);
+    $GLOBALS['requestDomain'] = 'https://shop.example.net';
 
     Db::$rows = [['tenant_id' => 1, 'user_id' => 2, 'run_id' => 4, 'staff_id' => 5, 'platform' => 'kuaishou',
         'kuaishou_publish_status' => '', 'kuaishou_photo_id' => '']];

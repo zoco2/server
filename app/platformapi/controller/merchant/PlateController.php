@@ -18,12 +18,18 @@ class PlateController extends BaseAdminController
         if (!$this->request->isGet()) {
             return response('', 405)->header(['Allow' => 'GET']);
         }
-        $code = $this->request->get('code');
+        // 快手回传的 code 是授权码。回调地址用 plate_code 保留码牌身份。
+        $callbackPlateCode = $this->request->get('plate_code');
+        $code = $callbackPlateCode ?? $this->request->get('code');
         $code = is_string($code) ? $code : '';
         $binding = NfcCodeService::publicBinding($code);
         $bound = $binding === null ? null : (int)$binding['store_id'] > 0;
+        $headers = ['Cache-Control' => 'no-store'];
+        if ($callbackPlateCode !== null) {
+            $headers['Referrer-Policy'] = 'no-referrer';
+        }
         if ($bound && is_file($entry = app()->getRootPath() . 'public/platform/plate.html')) {
-            return response(file_get_contents($entry))->header(['Cache-Control' => 'no-store']);
+            return response(file_get_contents($entry))->header($headers);
         }
         $message = match ($bound) {
             null => '码牌不存在',
@@ -36,7 +42,7 @@ class PlateController extends BaseAdminController
             . 'font-family:system-ui,sans-serif;color:#171717;background:#f5f7fa}h1{font-size:1.25rem}</style>'
             . '</head><body><main><h1>' . $message . '</h1></main></body></html>';
 
-        return response($html, $bound === null ? 404 : 200)->header(['Cache-Control' => 'no-store']);
+        return response($html, $bound === null ? 404 : 200)->header($headers);
     }
 
     public function storefront()

@@ -20,6 +20,8 @@ use think\db\exception\PDOException;
  */
 final class NfcCodeService
 {
+    public const PUBLIC_PAGE_PATH = '/platformapi/merchant.plate/page';
+
     /** 统一使用大写，避免人工录入时大小写混淆；每个编号还必须同时含数字和字母。 */
     private const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
