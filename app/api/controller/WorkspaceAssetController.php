@@ -37,7 +37,20 @@ class WorkspaceAssetController extends BaseApiController
     }
 
     public function state() { return $this->respond(fn($t, $u) => WorkspaceAssetService::read($t, $u)); }
-    public function uploads() { return $this->respond(fn($t, $u) => WorkspaceAssetService::uploads($t, $u, min(10000, max(1, (int)$this->request->get('page_no', 1))), $this->request->get('cid'), (string)$this->request->get('include_finished') === '1')); }
+    public function uploads()
+    {
+        return $this->respond(function ($tenant, $user) {
+            $params = $this->request->get();
+            if (isset($params['type'])) {
+                return WorkspaceAssetService::materialPage($tenant, $user, $params);
+            }
+            // 成片库仍按原协议混合读取上传记录。
+            return WorkspaceAssetService::uploads(
+                $tenant, $user, min(10000, max(1, (int)($params['page_no'] ?? 1))),
+                $params['cid'] ?? null, (string)($params['include_finished'] ?? '') === '1'
+            );
+        });
+    }
     public function finishedUploads()
     {
         return $this->respond(fn($t, $u) => WorkspaceAssetService::finishedUploads(
