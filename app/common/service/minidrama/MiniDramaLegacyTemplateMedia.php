@@ -50,6 +50,49 @@ final class MiniDramaLegacyTemplateMedia
         $row = $this->tenant === 0
             ? self::platformRecord((int)($locator['platform_file_id'] ?? 0), $type)
             : $this->files($type)->where('id', (int)($locator['file_id'] ?? 0))->find();
+        return $this->fileUrl($row, $signedUrlTtlSeconds);
+    }
+
+    /** 同一批模板按原租户、原文件所有者和类型分组，沿用单条预览的文件权限及路径校验。 */
+    public static function galleryUrls(array $templates): array
+    {
+        $groups = [];
+        foreach ($templates as $template) {
+            $metadata = $template->legacyTemplate();
+            if (!$metadata) {
+                continue;
+            }
+            $tenant = (int)$template['tenant_id'];
+            $owner = $tenant === 0 ? 0 : (int)($metadata['source_owner'] ?? 0);
+            $overrides = $template->catalogMedia();
+            foreach (['cover' => FileEnum::IMAGE_TYPE, 'example_video' => FileEnum::VIDEO_TYPE] as $key => $type) {
+                $locator = $metadata[$key] ?? null;
+                $id = (int)($locator[$tenant === 0 ? 'platform_file_id' : 'file_id'] ?? 0);
+                if ($id > 0 && !isset($locator['static_path']) && !array_key_exists($key, $overrides)) {
+                    $group = "$tenant:$owner:$type";
+                    $groups[$group] ??= ['media' => new self($tenant, $owner), 'type' => $type, 'field' => $key . '_url'];
+                    $groups[$group]['targets'][$id][] = (int)$template['id'];
+                }
+            }
+        }
+        $urls = [];
+        foreach ($groups as ['media' => $media, 'type' => $type, 'field' => $field, 'targets' => $targets]) {
+            $platform = $media->tenant === 0;
+            $query = $platform ? self::platformFiles($type) : $media->files($type);
+            $files = array_column($query->whereIn('id', array_keys($targets))->select()->all(), null, 'id');
+            foreach ($targets as $id => $templateIds) {
+                $row = $files[$id] ?? null;
+                $url = $media->fileUrl($platform ? self::validPlatformFile($row) : $row);
+                foreach ($templateIds as $templateId) {
+                    $urls[$templateId][$field] = $url;
+                }
+            }
+        }
+        return $urls;
+    }
+
+    private function fileUrl(?array $row, ?int $signedUrlTtlSeconds = null): string
+    {
         if (!$row) {
             return '';
         }
@@ -89,8 +132,17 @@ final class MiniDramaLegacyTemplateMedia
         if ($id <= 0) {
             return null;
         }
-        $row = Db::name('file')->where(['id' => $id, 'type' => $type, 'source' => FileEnum::SOURCE_ADMIN,
-            'storage_scope' => 'platform'])->whereRaw('(delete_time IS NULL OR delete_time=0)')->find();
+        return self::validPlatformFile(self::platformFiles($type)->where('id', $id)->find());
+    }
+
+    private static function platformFiles(int $type): Query
+    {
+        return Db::name('file')->where(['type' => $type, 'source' => FileEnum::SOURCE_ADMIN,
+            'storage_scope' => 'platform'])->whereRaw('(delete_time IS NULL OR delete_time=0)');
+    }
+
+    private static function validPlatformFile(?array $row): ?array
+    {
         $uri = (string)($row['uri'] ?? '');
         if (!str_starts_with($uri, 'uploads/') || preg_match('#(^|/)\.{1,2}(/|$)|[\\\\%\x00-\x20]#', $uri)
             || !in_array((string)($row['storage_engine'] ?? ''), ['local', 'aliyun', 'qcloud', 'qiniu'], true)) {

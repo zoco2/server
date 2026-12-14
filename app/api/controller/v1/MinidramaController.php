@@ -78,8 +78,20 @@ final class MinidramaController extends BaseApiController
 
     public function templates(): Json
     {
-        return $this->run(false, static fn(int $user): array =>
-            MiniDramaTemplates::list($user) + ['supports_inline_shots' => true, 'supports_template_projects' => true, 'supports_template_delete' => true]);
+        return $this->run(false, function (int $user): array {
+            $result = $this->request->get('view') === 'gallery'
+                ? MiniDramaTemplates::gallery($user, $this->request->get())
+                : MiniDramaTemplates::list($user);
+            return $result + ['supports_inline_shots' => true, 'supports_template_projects' => true, 'supports_template_delete' => true];
+        });
+    }
+
+    public function templateDetail(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $id = MiniDramaLibrary::id($this->request->get('id')) ?? throw new InvalidArgumentException('请选择模板');
+            return MiniDramaTemplates::detail($user, $id);
+        });
     }
 
     public function saveTemplate(): Json

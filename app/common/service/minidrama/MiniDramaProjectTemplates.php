@@ -95,6 +95,44 @@ final class MiniDramaProjectTemplates
     public static function mediaUrl(int $user, int $type, ?int $id, bool $smartEdit = false): string
     {
         $file = $id === null ? null : self::mediaFile($user, $type, $id);
+        return self::fileUrl($file, $smartEdit);
+    }
+
+    /** 仅解析当前用户个人模板的文件。缺失、类型不符的文件保留空地址。 */
+    public static function galleryUrls(int $user, array $templates): array
+    {
+        $targets = [];
+        $urls = [];
+        foreach ($templates as $template) {
+            $native = self::ownedMetadata($user, $template);
+            $templateId = (int)$template['id'];
+            foreach (['cover' => FileEnum::IMAGE_TYPE, 'example_video' => FileEnum::VIDEO_TYPE] as $key => $type) {
+                if (!array_key_exists($key . '_file_id', $native)) {
+                    continue;
+                }
+                $urls[$templateId][$key . '_url'] = '';
+                $id = (int)$native[$key . '_file_id'];
+                if ($id > 0) {
+                    $smartEdit = $key === 'example_video' && ($native['example_video_storage'] ?? '') === 'smart_edit';
+                    $targets[$id][$type][] = [$templateId, $key . '_url', $smartEdit];
+                }
+            }
+        }
+        if (!$targets) {
+            return $urls;
+        }
+        $files = TenantFile::where(['source' => FileEnum::SOURCE_USER, 'source_id' => $user])
+            ->whereIn('id', array_keys($targets))->select();
+        foreach ($files as $file) {
+            foreach ($targets[(int)$file['id']][(int)$file['type']] ?? [] as [$templateId, $field, $smartEdit]) {
+                $urls[$templateId][$field] = self::fileUrl($file, $smartEdit);
+            }
+        }
+        return $urls;
+    }
+
+    private static function fileUrl(?TenantFile $file, bool $smartEdit): string
+    {
         if ($file === null) {
             return '';
         }

@@ -7,6 +7,7 @@ namespace app\common\service\minidrama;
 use app\common\enum\FileEnum;
 use app\common\model\minidrama\MiniDramaTemplate;
 use app\common\model\minidrama\MiniDramaTemplateCategory;
+use app\common\service\storage\StorageConfigService;
 use InvalidArgumentException;
 use think\db\Query;
 use think\db\exception\PDOException;
@@ -14,6 +15,8 @@ use think\facade\Db;
 
 final class MiniDramaTemplates
 {
+    private const GALLERY_PAGE_SIZE = 50;
+
     public static function list(int $user): array
     {
         $templates = self::readableTemplates($user)->order('update_time', 'desc')->order('id', 'desc')->select();
@@ -29,6 +32,82 @@ final class MiniDramaTemplates
             }
             $approvals = MiniDramaTemplateApprovals::latest($user, $ownedIds);
         }
+        [$categories, $categoriesById] = self::categories($user);
+        $items = [];
+        foreach ($templates as $template) {
+            $category = self::categoryFor($template, $categoriesById);
+            $items[] = self::describe($user, $template, $category) + ['approval' => $approvals[(int)$template['id']] ?? null];
+        }
+        return ['items' => $items, 'categories' => $categories, 'supports_template_approval' => $supportsApproval];
+    }
+
+    /** 首页只解析本页封面、示例和时长。编辑器和模板管理仍使用完整列表。 */
+    public static function gallery(int $user, array $input): array
+    {
+        $keyword = trim(self::text($input['keyword'] ?? '', 100, '关键词'));
+        $category = self::text($input['category'] ?? '', 80, '模板分类');
+        $cursor = self::text($input['cursor'] ?? '', 40, '分页标记');
+        $query = self::readableTemplates($user)->leftJoin('minidrama_template_category c',
+            'c.id = t.category_id AND c.tenant_id = t.tenant_id AND (t.tenant_id = 0 OR c.user_id = t.user_id)');
+        $response = [];
+        if ($cursor === '') {
+            [$response['categories']] = self::categories($user);
+            $response['has_uncategorized'] = (clone $query)->whereNull('c.id')->value('t.id') !== null;
+            $recent = self::text($input['recent_ids'] ?? '', 220, '最近使用');
+            if ($recent !== '') {
+                $ids = array_map(MiniDramaLibrary::id(...), array_slice(explode(',', $recent), 0, 10));
+                $response['recent'] = self::readableTemplates($user)->whereIn('id', $ids)->field('id,name')->select()->toArray();
+            }
+        } else {
+            if (!preg_match('/\A([0-9]{1,10}):([1-9][0-9]{0,18})\z/', $cursor, $parts)) {
+                throw new InvalidArgumentException('分页标记无效');
+            }
+            $query->whereRaw('(t.update_time < ? OR (t.update_time = ? AND t.id < ?))',
+                [(int)$parts[1], (int)$parts[1], (int)$parts[2]]);
+        }
+        if ($category === 'uncategorized') {
+            $query->whereNull('c.id');
+        } elseif ($category === 'hongguo_hot') {
+            $query->whereIn('c.name', ['红果短剧热榜', '红果热榜']);
+        } elseif ($category !== '') {
+            $query->where('c.name', str_starts_with($category, 'category:') ? substr($category, 9) : $category);
+        }
+        if ($keyword !== '') {
+            // 和本地搜索一样按字面匹配，% 和 _ 不是通配符。
+            $query->whereRaw("(INSTR(LOWER(t.name), LOWER(?)) > 0 OR INSTR(LOWER(t.description), LOWER(?)) > 0
+                OR INSTR(LOWER(COALESCE(c.name, '未分类')), LOWER(?)) > 0)", [$keyword, $keyword, $keyword]);
+        }
+        $templates = $query->field('t.id,t.name,t.tenant_id,t.user_id,t.form_schema_json,t.shots_json,t.update_time,c.id AS visible_category_id,c.name AS visible_category')
+            ->order(['t.update_time' => 'desc', 't.id' => 'desc'])->limit(self::GALLERY_PAGE_SIZE + 1)->select()->all();
+        $more = count($templates) > self::GALLERY_PAGE_SIZE;
+        if ($more) {
+            array_pop($templates);
+        }
+        $items = StorageConfigService::withStoredFileConfigCache(static function () use ($templates, $user): array {
+            $items = [];
+            $legacy = MiniDramaLegacyTemplateMedia::galleryUrls($templates);
+            $native = MiniDramaProjectTemplates::galleryUrls($user, $templates);
+            foreach ($templates as $template) {
+                $id = (int)$template['id'];
+                $category = $template['visible_category_id'] === null ? null :
+                    ['id' => $template['visible_category_id'], 'name' => $template['visible_category']];
+                $items[] = self::describe($user, $template, $category, ($native[$id] ?? []) + ($legacy[$id] ?? []));
+            }
+            return $items;
+        });
+        $last = end($items);
+        return $response + ['items' => $items, 'next_cursor' => $more ? $last['update_time'] . ':' . $last['id'] : null];
+    }
+
+    public static function detail(int $user, int $id): array
+    {
+        $template = self::available($user, $id);
+        [, $categories] = self::categories($user);
+        return self::describe($user, $template, self::categoryFor($template, $categories));
+    }
+
+    private static function categories(int $user): array
+    {
         $categories = [];
         $categoriesById = [];
         $categoryQuery = MiniDramaTemplateCategory::withoutGlobalScope(['tenantId']);
@@ -41,18 +120,18 @@ final class MiniDramaTemplates
                 'scope' => self::scope((int)$category['tenant_id'], (int)$category['user_id']),
             ];
         }
-        $items = [];
-        foreach ($templates as $template) {
-            $category = $categoriesById[(int)$template->getData('category_id')] ?? null;
-            // 分类必须和模板属于同一个平台、租户或用户。
-            $tenant = (int)$template['tenant_id'];
-            if ($category !== null && ((int)$category['tenant_id'] !== $tenant
-                    || ($tenant !== 0 && (int)$category['user_id'] !== (int)$template['user_id']))) {
-                $category = null;
-            }
-            $items[] = self::describe($user, $template, $category) + ['approval' => $approvals[(int)$template['id']] ?? null];
+        return [$categories, $categoriesById];
+    }
+
+    private static function categoryFor(MiniDramaTemplate $template, array $categoriesById): ?MiniDramaTemplateCategory
+    {
+        $category = $categoriesById[(int)$template->getData('category_id')] ?? null;
+        $tenant = (int)$template['tenant_id'];
+        if ($category !== null && ((int)$category['tenant_id'] !== $tenant
+                || ($tenant !== 0 && (int)$category['user_id'] !== (int)$template['user_id']))) {
+            return null;
         }
-        return ['items' => $items, 'categories' => $categories, 'supports_template_approval' => $supportsApproval];
+        return $category;
     }
 
     public static function available(int $user, int $id): MiniDramaTemplate
@@ -210,9 +289,9 @@ final class MiniDramaTemplates
     {
         $tenantId = self::tenantId($user);
         // 平台记录跨租户可见；其余只读当前租户共享或当前用户自己的记录。
-        return $query->where(static function (Query $scope) use ($tenantId, $user): void {
-            $scope->where('tenant_id', 0)->whereOr(static function (Query $tenant) use ($tenantId, $user): void {
-                $tenant->where('tenant_id', $tenantId)->whereIn('user_id', [0, $user]);
+        return $query->alias('t')->where(static function (Query $scope) use ($tenantId, $user): void {
+            $scope->where('t.tenant_id', 0)->whereOr(static function (Query $tenant) use ($tenantId, $user): void {
+                $tenant->where('t.tenant_id', $tenantId)->whereIn('t.user_id', [0, $user]);
             });
         });
     }
@@ -296,35 +375,44 @@ final class MiniDramaTemplates
         return $category;
     }
 
-    private static function describe(int $user, MiniDramaTemplate $template, ?MiniDramaTemplateCategory $category): array
+    private static function describe(int $user, MiniDramaTemplate $template, MiniDramaTemplateCategory|array|null $category, ?array $galleryMedia = null): array
     {
         $metadata = $template->legacyTemplate();
         $preview = $metadata ? new MiniDramaLegacyTemplateMedia((int)$template['tenant_id'], (int)($metadata['source_owner'] ?? 0)) : null;
         $native = MiniDramaProjectTemplates::ownedMetadata($user, $template);
         $projectBacked = isset($native['source_project_id']);
         $published = MiniDramaPublishedTemplates::metadata($template);
-        $publishedPreview = $published === null ? [] : MiniDramaPublishedTemplates::previewMedia($published);
-        $cover = array_key_exists('cover_file_id', $native)
+        $media = MiniDramaPublishedTemplates::previewCatalogMedia($template);
+        if ($published !== null) {
+            $media += MiniDramaPublishedTemplates::previewMedia($published);
+        }
+        $media += $galleryMedia ?? [];
+        $media['cover_url'] ??= array_key_exists('cover_file_id', $native)
             ? MiniDramaProjectTemplates::mediaUrl($user, FileEnum::IMAGE_TYPE, $native['cover_file_id'])
             : ($preview?->url($metadata['cover'] ?? null, FileEnum::IMAGE_TYPE) ?? '');
-        $video = array_key_exists('example_video_file_id', $native)
+        $media['example_video_url'] ??= array_key_exists('example_video_file_id', $native)
             ? MiniDramaProjectTemplates::mediaUrl($user, FileEnum::VIDEO_TYPE, $native['example_video_file_id'],
                 ($native['example_video_storage'] ?? '') === 'smart_edit')
             : ($preview?->url($metadata['example_video'] ?? null, FileEnum::VIDEO_TYPE) ?? '');
-        return MiniDramaPublishedTemplates::previewCatalogMedia($template) + [
+        $card = $media + [
             'id' => (int)$template['id'],
             'name' => (string)$template['name'],
-            'description' => (string)$template['description'],
             'scope' => self::scope((int)$template['tenant_id'], (int)$template['user_id']),
             'category_id' => $category === null ? null : (int)$category['id'],
             'category' => $category['name'] ?? '未分类',
+            'ratio' => $published['ratio'] ?? $native['ratio'] ?? $metadata['ratio'] ?? '',
+            'update_time' => (int)$template->getData('update_time'),
+        ];
+        if ($galleryMedia !== null) {
+            $card['duration_ms'] = array_sum(array_map(static fn(array $shot): int =>
+                (int)($shot['duration_ms'] ?? 3000), self::storedShots($template)));
+            return $card;
+        }
+        return $card + [
+            'description' => (string)$template['description'],
             'script_template' => (string)$template['script_template'],
             'shots' => self::shotDefaults($template, $projectBacked),
-            'ratio' => $published['ratio'] ?? $native['ratio'] ?? $metadata['ratio'] ?? '',
-            'cover_url' => $publishedPreview['cover_url'] ?? $cover,
-            'example_video_url' => $publishedPreview['example_video_url'] ?? $video,
             'has_imported_materials' => $published !== null || $projectBacked || MiniDramaTemplateMaterials::supported($template),
-            'update_time' => (int)$template->getData('update_time'),
         ] + ($native === [] ? [] : [
             'source_project_id' => $native['source_project_id'] ?? null,
             'role_ids' => $native['role_ids'] ?? [],

@@ -7,6 +7,7 @@ use app\common\enum\AdminTerminalEnum;
 use app\common\enum\FileEnum;
 use app\common\service\minidrama\MiniDramaTemplates as Templates;
 use app\common\service\minidrama\MiniDramaScripts as Scripts;
+use app\api\controller\v1\MinidramaController;
 use app\platformapi\controller\minidrama\TemplateApprovalController as PlatformController;
 use app\tenantapi\controller\minidrama\TemplateApprovalController as TenantController;
 use think\App;
@@ -144,6 +145,51 @@ check($db->name('minidrama_template')->where('id', 4)->find() === $private, '私
 check($db->name('minidrama_template_approval')->where('id', 1)->find() === $pending, '审核记录不变');
 echo "PASS: 共享模板管理接口、分类归属、上下架和用户端可见性\n";
 
+$db->startTrans();
+try {
+    $rows = [];
+    for ($i = 101; $i <= 200; $i++) {
+        $rows[] = ['id' => $i, 'tenant_id' => 7, 'user_id' => 17, 'category_id' => 13, 'name' => '发现模板' . $i,
+            'enabled' => 1, 'delete_time' => null, 'update_time' => 2000000000] + $definition;
+    }
+    $db->name('minidrama_template')->insertAll($rows);
+    $hidden = ['name' => '不可见', 'category_id' => 13, 'enabled' => 1, 'delete_time' => null] + $definition;
+    $db->name('minidrama_template')->insert(['id' => 201, 'tenant_id' => 7, 'user_id' => 18] + $hidden);
+    $db->name('minidrama_template')->insert(['id' => 202, 'tenant_id' => 8, 'user_id' => 0] + $hidden);
+    $db->name('minidrama_template')->insert(['id' => 203, 'tenant_id' => 7, 'user_id' => 17,
+        'category_id' => 14, 'description' => 'Code%_100'] + $hidden);
+    $request->userId = 17;
+    $request->withGet(['view' => 'gallery', 'recent_ids' => '101,201,202,6']);
+    $controller = new MinidramaController($app);
+    $first = $controller->templates()->getData()['data'];
+    check(array_column($first['items'], 'id') === range(200, 151) && $first['has_uncategorized'], '首页有界，未分类不限于首批');
+    check($first['supports_inline_shots'] && $first['supports_template_delete'], '首页保留功能标识');
+    check(array_map('intval', array_column($first['recent'], 'id')) === [101], '最近使用跨页并检查可见性');
+    $card = $first['items'][0];
+    check($card['duration_ms'] === 4000 && $card['category'] === '个人分类'
+        && !array_intersect(['shots', 'description', 'script_template', 'reference_materials', 'approval', 'form_schema_json'], array_keys($card)),
+        '首页只返回卡片资料与时长');
+    $db->name('minidrama_template')->insert(['id' => 204, 'tenant_id' => 7, 'user_id' => 17, 'update_time' => 2000000001] + $hidden);
+    $second = Templates::gallery(17, ['cursor' => $first['next_cursor']]);
+    check(array_column($second['items'], 'id') === range(150, 101), '同时间按 ID 分页，新增模板不挤占后续页');
+    $last = Templates::gallery(17, ['cursor' => $second['next_cursor']]);
+    check($last['next_cursor'] === null && count($last['items']) === 5, '末页无越权、下架或删除记录');
+    $search = Templates::gallery(17, ['category' => 'uncategorized', 'keyword' => 'code%_']);
+    check(array_column($search['items'], 'id') === [203] && $search['items'][0]['category'] === '未分类', '跨租户关联无效，说明可按字面搜索');
+    check(array_column(Templates::gallery(17, ['category' => 'category:个人分类', 'keyword' => '发现模板101'])['items'], 'id') === [101],
+        '分类和搜索先于分页');
+    $request->withGet(['id' => 101]);
+    $detail = $controller->templateDetail()->getData()['data'];
+    check($detail['script_template'] === '分镜内容' && $detail['shots'][0]['duration_ms'] === 4000, '单个模板恢复完整剧本和分镜');
+    foreach ([6, 201, 202] as $id) {
+        rejected(fn() => Templates::detail(17, $id), '模板不存在或已停用');
+    }
+    rejected(fn() => Templates::gallery(17, ['cursor' => 'bad']), '分页标记无效');
+} finally {
+    $db->rollback();
+}
+echo "PASS: 短剧发现页分页、搜索、详情与访问范围\n";
+
 check(Review::catalogCategories(7)['lists'] === [['id' => 12, 'name' => '租户分类']], '租户接口返回既有分类结构');
 $empty = Review::catalogCategorySave(0, ['name' => '空分类']);
 $disabledCategory = Review::catalogCategorySave(0, ['name' => '仅有下架模板']);
@@ -243,7 +289,7 @@ $db->name('tenant')->insert(['id' => 7, 'sn' => 'fixture', 'tactics' => 0]);
 $columns = 'id INTEGER PRIMARY KEY, type INTEGER, source INTEGER, uri TEXT, name TEXT,
     storage_scope TEXT, storage_engine TEXT, storage_domain TEXT, delete_time INTEGER';
 $db->execute('CREATE TABLE la_file (' . $columns . ')');
-$db->execute('CREATE TABLE la_tenant_file (' . $columns . ', tenant_id INTEGER)');
+$db->execute('CREATE TABLE la_tenant_file (' . $columns . ', tenant_id INTEGER, source_id INTEGER)');
 foreach ([0 => 1, 7 => 3] as $scope => $templateId) {
     $db->startTrans();
     try {
@@ -303,6 +349,37 @@ try {
         $db->name('tenant_file')->insert($row + ['id' => $name === 'cover.png' ? 31 : 32, 'tenant_id' => 7]);
         $db->name('tenant_file')->insert($row + ['id' => $name === 'cover.png' ? 41 : 42, 'tenant_id' => 8]);
     }
+    $db->startTrans();
+    try {
+        $request->tenantId = 7;
+        $request->source = AdminTerminalEnum::USER;
+        $owned = ['source' => FileEnum::SOURCE_USER, 'source_id' => 17, 'tenant_id' => 7] + $media;
+        $db->name('tenant_file')->insert(['id' => 51, 'type' => FileEnum::IMAGE_TYPE, 'uri' => $prefix . '/cover.png'] + $owned);
+        $db->name('tenant_file')->insert(['id' => 52, 'type' => FileEnum::VIDEO_TYPE, 'uri' => $prefix . '/video.mp4', 'source_id' => 18] + $owned);
+        $schemas = [
+            1 => ['legacy_template' => ['cover' => ['platform_file_id' => 21], 'example_video' => ['platform_file_id' => 22]]],
+            2 => ['legacy_template' => ['cover' => ['platform_file_id' => 22], 'example_video' => ['platform_file_id' => 22]],
+                'catalog_media' => ['example_video' => null]],
+            3 => ['legacy_template' => ['cover' => ['file_id' => 31], 'example_video' => ['file_id' => 42]]],
+            4 => ['native_template' => ['cover_file_id' => 51, 'example_video_file_id' => 52]],
+        ];
+        foreach ($schemas as $id => $schema) {
+            $db->name('minidrama_template')->where('id', $id)->update(['form_schema_json' => json_encode($schema)]);
+        }
+        $cards = array_column(Templates::gallery(17, [])['items'], null, 'id');
+        foreach (array_keys($schemas) as $id) {
+            $detail = Templates::detail(17, $id);
+            check($cards[$id]['cover_url'] === $detail['cover_url'] && $cards[$id]['example_video_url'] === $detail['example_video_url'],
+                '批量文件读取与单个模板预览一致');
+        }
+        check($cards[1]['cover_url'] && $cards[1]['example_video_url'] && $cards[3]['cover_url'] && $cards[4]['cover_url'],
+            '平台、租户和个人的合法媒体可见');
+        check(!$cards[2]['cover_url'] && !$cards[2]['example_video_url'] && !$cards[3]['example_video_url'] && !$cards[4]['example_video_url'],
+            '类型错误、已清除、跨租户及其他用户的媒体不可见');
+    } finally {
+        $db->rollback();
+    }
+    echo "PASS: 短剧发现页批量媒体解析与单条可见性一致\n";
     $request->source = AdminTerminalEnum::PLATFORM;
     unset($request->tenantId);
     $request->setMethod('POST')->withPost($changes + ['id' => 1, 'cover_file_id' => 21, 'example_video_file_id' => 22]);
@@ -326,6 +403,9 @@ try {
     $tenantMedia = $save['data'];
     $request->source = AdminTerminalEnum::USER;
     $client = array_column(Templates::list(17)['items'], null, 'id');
+    $gallery = array_column(Templates::gallery(17, [])['items'], null, 'id');
+    check($gallery[3]['cover_url'] === $tenantMedia['cover_url'] && $gallery[1]['example_video_url'] === $platformMedia['example_video_url'],
+        '发现页显示最新的租户及平台素材');
     check($client[3]['cover_url'] === $tenantMedia['cover_url'] && $client[3]['example_video_url'] === $tenantMedia['example_video_url'],
         'PC 列表返回租户更新后的图片及示例视频');
     check($client[1]['cover_url'] === $platformMedia['cover_url'] && $client[1]['example_video_url'] === $platformMedia['example_video_url'],
