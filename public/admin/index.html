@@ -2,7 +2,7 @@
 <html lang="zh-CN">
     <head>
         <meta charset="UTF-8" />
-        <link rel="icon" href="/resource/image/tenantapi/default/web_favicon.ico" />
+        <link rel="icon" href="/resource/image/tenantapi/default/zoco_logo.png" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>后台管理系统</title>
         <style>
@@ -48,6 +48,22 @@
                 100% {
                     stroke-dasharray: 90, 150;
                     stroke-dashoffset: -120px;
+                }
+            }
+            /* 仅调整内置图片的展示比例，租户上传的图片保留原布局。 */
+            .login-card img[src$="/resource/image/tenantapi/default/login_office.png"] {
+                object-fit: cover;
+            }
+            .side .logo:has(img[src$="/resource/image/tenantapi/default/zoco_logo.png"]) {
+                .el-image {
+                    flex: 0 0 min(84px, 100%);
+                }
+                img {
+                    object-fit: cover;
+                }
+                .logo-title {
+                    position: static;
+                    margin-left: 8px;
                 }
             }
         </style>
