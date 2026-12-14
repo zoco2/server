@@ -433,17 +433,23 @@ class MembershipService
 
     public static function appRequiresMembership(int $tenantId, string $appCode): bool
     {
-        if ($tenantId <= 0 || $appCode === '') {
-            return false;
+        return $appCode !== '' && self::appsRequiringMembership($tenantId, [$appCode]) !== [];
+    }
+
+    public static function appsRequiringMembership(int $tenantId, array $appCodes): array
+    {
+        if ($tenantId <= 0 || !$appCodes) {
+            return [];
         }
         return MembershipPlanApp::alias('mpa')
             ->join('membership_plan mp', 'mp.id = mpa.plan_id')
             ->where('mpa.tenant_id', $tenantId)
-            ->where('mpa.app_code', $appCode)
+            ->whereIn('mpa.app_code', $appCodes)
             ->where('mp.tenant_id', $tenantId)
             ->where('mp.status', self::STATUS_ENABLED)
             ->whereNull('mp.delete_time')
-            ->count() > 0;
+            ->distinct(true)
+            ->column('mpa.app_code');
     }
 
     public static function userCanUseApp(int $tenantId, int $userId, string $appCode): bool

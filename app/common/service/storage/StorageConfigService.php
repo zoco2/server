@@ -10,6 +10,8 @@ use think\facade\Cache;
 
 class StorageConfigService
 {
+    private static ?array $storedFileConfigs = null;
+
     private const ENGINE_LABELS = [
         'local' => '本地存储',
         'qiniu' => '七牛云存储',
@@ -102,7 +104,27 @@ class StorageConfigService
         return (string)($config['engine'][$engine]['domain'] ?? '');
     }
 
+    /** 仅在这次同步批量读取内复用配置。每个文件仍独立签名，结束后不保留凭据。 */
+    public static function withStoredFileConfigCache(callable $read): mixed
+    {
+        $previous = self::$storedFileConfigs;
+        self::$storedFileConfigs = [];
+        try {
+            return $read();
+        } finally {
+            self::$storedFileConfigs = $previous;
+        }
+    }
+
     public static function getStoredFileConfig(?int $tenantId, ?string $scope, ?string $engine): array
+    {
+        if (self::$storedFileConfigs === null) {
+            return self::loadStoredFileConfig($tenantId, $scope, $engine);
+        }
+        return self::$storedFileConfigs[$tenantId][$scope][$engine] ??= self::loadStoredFileConfig($tenantId, $scope, $engine);
+    }
+
+    private static function loadStoredFileConfig(?int $tenantId, ?string $scope, ?string $engine): array
     {
         $scope = in_array($scope, ['tenant', 'platform'], true) ? $scope : self::effectiveScope($tenantId);
         $engine = $engine ?: self::getEffectiveDefault($tenantId);

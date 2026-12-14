@@ -1,10 +1,13 @@
 <?php
 namespace app\common\service;
 
-use app\common\service\app\AppRegistryService;
 use app\common\enum\FileEnum;
 use app\common\model\file\TenantFile;
 use app\common\model\file\UserFileCate;
+use app\common\service\ai\AiTaskRecordService;
+use app\common\service\app\AppAccessService;
+use app\common\service\app\AppRegistryService;
+use app\common\service\membership\MembershipService;
 use think\facade\Db;
 use InvalidArgumentException;
 
@@ -29,6 +32,13 @@ final class WorkspaceAssetService
         'fitting' => 'aigc_fitting',
     ];
     public const LABELS = ['', 'todo', 'in_progress', 'review', 'done'];
+    private const TASK_PAGE_SIZE = 100;
+    private const DISPLAY_FIELDS = [
+        'id', 'task_id', 'title', 'prompt', 'script_text', 'status', 'create_time', 'width', 'height',
+        'duration', 'ratio', 'aspect_ratio', 'resolution', 'quality', 'model_name', 'model_id',
+        'channel_name', 'channel', 'style', 'asset_type', 'mime_type', 'project_id',
+    ];
+    private const PARAM_FIELDS = ['params', 'provider_params_json', 'request_snapshot', 'image_params'];
 
     public static function normalize(array $params): array
     {
@@ -64,11 +74,20 @@ final class WorkspaceAssetService
         return (int)$value;
     }
 
+    /** 首屏先取可见性标记，避免逐条修复和补查历史收藏、回收站阻塞展示。 */
+    public static function flags(int $tenant, int $user): array
+    {
+        self::identity($tenant, $user);
+        $states = Db::name(self::TABLE)->where(['tenant_id' => $tenant, 'user_id' => $user])
+            ->field('asset_ref,favorite,label,trashed_at,hidden_at')->select()->toArray();
+        return ['states' => $states];
+    }
+
     public static function read(int $tenant, int $user): array
     {
         self::identity($tenant, $user);
         self::synchronizeDeleted($tenant, $user);
-        $states = Db::name(self::TABLE)->where(['tenant_id' => $tenant, 'user_id' => $user])->select()->toArray();
+        $states = self::flags($tenant, $user)['states'];
         $supplemental = [];
         // Read saved references independently of the source's recent-results limit.
         foreach ($states as $state) {
@@ -76,7 +95,118 @@ final class WorkspaceAssetService
             $asset = self::owned($tenant, $user, $state['asset_ref'], (bool)$state['trashed_at']);
             if ($asset) $supplemental[] = $asset;
         }
-        return ['states' => array_map(fn($row) => array_intersect_key($row, array_flip(['asset_ref','favorite','label','trashed_at','hidden_at'])), $states), 'supplemental' => $supplemental, 'labels' => WorkspaceAssetLabelService::read($tenant,$user)];
+        return ['states' => $states, 'supplemental' => $supplemental, 'labels' => WorkspaceAssetLabelService::read($tenant,$user)];
+    }
+
+    /** 按来源独立分页。只读已落库的任务和结果，不触发各应用的轮询、对账或任务详情查询。 */
+    public static function taskPages(int $tenant, int $user, array $sources, int $page): array
+    {
+        self::identity($tenant, $user);
+        if ($page < 1 || $page > 10000 || !$sources || count($sources) > count(self::SOURCES)) {
+            throw new InvalidArgumentException('作品分页参数无效');
+        }
+        foreach ($sources as $source) {
+            if (!isset(self::SOURCES[$source]) || in_array($source, ['canvas', 'short_drama', 'fitting', 'music', 'music_cover'], true)) {
+                throw new InvalidArgumentException('作品来源无效');
+            }
+        }
+        // 与应用列表相同的租户开通和用户会员校验，整批共享开通列表与会员状态。
+        $requested = array_intersect_key(self::SOURCES, array_flip($sources));
+        $enabled = array_intersect($requested, AppAccessService::enabledTenantAppCodes($tenant));
+        $restricted = MembershipService::appsRequiringMembership($tenant, array_values($enabled));
+        $memberApps = $restricted ? MembershipService::status($tenant, $user)['member_apps'] : [];
+        $pages = [];
+        foreach ($requested as $source => $app) {
+            if (!isset($enabled[$source]) || (in_array($app, $restricted, true) && !in_array($app, $memberApps, true))) {
+                // 客户端会固定请求部分基础工具，未开通的来源不应触发整页重试。
+                $pages[$source] = ['lists' => [], 'has_more' => false];
+                continue;
+            }
+            try {
+                $pages[$source] = self::taskPage($tenant, $user, $source, $page);
+            } catch (\Throwable $e) {
+                // 独立应用的表可能尚未升级，缺失的页由客户端标记为加载失败。
+                \think\facade\Log::warning('Workspace task page ' . $source . ': ' . $e->getMessage());
+            }
+        }
+        return ['pages' => $pages];
+    }
+
+    private static function taskPage(int $tenant, int $user, string $source, int $page): array
+    {
+        $prefix = self::SOURCES[$source];
+        $scope = ['tenant_id' => $tenant, 'user_id' => $user, 'delete_time' => 0];
+        $query = Db::name($prefix . '_task')->where($scope);
+        $fields = array_merge(self::DISPLAY_FIELDS, self::PARAM_FIELDS, [
+            'tenant_id', 'market_product_id',
+            'error', 'error_msg', 'fail_reason', 'user_prompt', 'image_prompt', 'video_prompt',
+            'reference_images', 'reference_assets', 'model_json', 'model', 'model_code', 'provider_model',
+            'image_uri', 'storage_scope', 'storage_engine', 'storage_domain',
+        ]);
+        $tasks = $query->field(array_values(array_intersect($fields, $query->getTableFields())))
+            ->order('id', 'desc')->limit(($page - 1) * self::TASK_PAGE_SIZE, self::TASK_PAGE_SIZE + 1)
+            ->select()->toArray();
+        $more = count($tasks) > self::TASK_PAGE_SIZE;
+        if ($more) array_pop($tasks);
+        if (!$tasks) return ['lists' => [], 'has_more' => false];
+
+        $query = Db::name($prefix . '_result')->where($scope);
+        $fields = array_merge(self::DISPLAY_FIELDS, [
+            'image_uri', 'video_uri', 'cover_uri', 'storage_scope', 'storage_engine', 'storage_domain',
+        ]);
+        $results = $query->field(array_values(array_intersect($fields, $query->getTableFields())))
+            ->whereIn('task_id', array_column($tasks, 'id'))->order('id', 'asc')->select()->toArray();
+        $byTask = [];
+        foreach ($results as $row) {
+            $id = (int)$row['task_id'];
+            // 图片任务可能重复写入同一张图，沿用任务列表的首条结果标识。
+            if ($source === 'image' && !empty($row['image_uri'])) {
+                $byTask[$id][$row['image_uri']] ??= $row;
+            } else {
+                $byTask[$id][] = $row;
+            }
+        }
+        $lists = [];
+        foreach ($tasks as $task) {
+            $id = (int)$task['id'];
+            $rows = $byTask[$id] ?? [];
+            if (!$rows && $task['status'] !== 'failed') continue;
+            if ($source === 'image' || $source === 'video') {
+                $task['model_name'] = AiTaskRecordService::modelDisplayName($task, $prefix);
+            }
+            $details = self::taskDisplayDetails($task);
+            foreach ($rows ?: [$task] as $row) {
+                $kind = $rows ? 'result' : 'task';
+                $asset = self::presentRecord($source, $kind, $row, $task);
+                $asset['raw'] += $details;
+                $asset['raw']['status'] ??= $task['status'];
+                if ($source === 'image_human' && !$asset['raw']['image_url']) {
+                    $asset['raw']['image_url'] = self::url($task, 'image_uri');
+                }
+                $asset['raw'] = array_filter($asset['raw'], static fn($v) => $v !== '' && $v !== null && $v !== []);
+                $lists[] = $asset;
+            }
+        }
+        return ['lists' => $lists, 'has_more' => $more];
+    }
+
+    private static function taskDisplayDetails(array $task): array
+    {
+        $details = array_intersect_key($task, array_flip([
+            'error', 'error_msg', 'fail_reason', 'user_prompt', 'image_prompt', 'video_prompt',
+        ]));
+        foreach (['reference_images', 'reference_assets'] as $field) {
+            if (empty($task[$field])) continue;
+            $refs = json_decode((string)$task[$field], true);
+            if (!is_array($refs)) continue;
+            foreach ($refs as $ref) {
+                if (is_string($ref)) $details[$field][] = $ref;
+                if (is_array($ref)) $details[$field][] = array_intersect_key($ref, array_flip([
+                    'url', 'uri', 'image_url', 'video_url', 'audio_url', 'file_url', 'type', 'title', 'name',
+                ]));
+            }
+        }
+        return $details;
     }
 
     public static function recentWorks(int $tenant, int $user): array
@@ -528,12 +658,18 @@ final class WorkspaceAssetService
             $task = Db::name($prefix . '_task')->where($scope)->where('id', (int)$record['task_id'])->find();
             if (!$task) return null;
         }
+        return self::presentRecord($source, $kind, $record, $task);
+    }
+
+    private static function presentRecord(string $source, string $kind, array $record, array $task): array
+    {
+        $id = (int)$record['id'];
+        $ref = $source . ':' . $kind . ':' . $id;
         // Only presentation fields may leave this service, never provider payloads or credentials.
-        $fields = ['id','task_id','title','prompt','script_text','status','create_time','width','height','duration','ratio','aspect_ratio','resolution','quality','model_name','model_id','channel_name','channel','style','asset_type','mime_type','project_id'];
-        $raw = array_intersect_key(array_replace($task ?: [], $record), array_flip($fields));
-        $metadata = array_replace($task ?: [], $record);
+        $metadata = array_replace($task, $record);
+        $raw = array_intersect_key($metadata, array_flip(self::DISPLAY_FIELDS));
         $displayFields = array_flip(['ratio','aspect_ratio','resolution','quality','model_name','model_label','model_id','image_model_id','channel_name','channel_code','model','width','height']);
-        foreach (['params','provider_params_json','request_snapshot','image_params'] as $field) {
+        foreach (self::PARAM_FIELDS as $field) {
             $value = $metadata[$field] ?? [];
             if (is_string($value)) $value = json_decode($value, true) ?: [];
             if (is_array($value)) $raw[$field] = array_intersect_key(array_replace(is_array($value['params'] ?? null) ? $value['params'] : [], $value), $displayFields);

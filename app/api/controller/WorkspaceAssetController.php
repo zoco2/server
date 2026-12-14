@@ -4,6 +4,7 @@ namespace app\api\controller;
 use app\api\logic\file\FileLogic;
 use app\common\service\WorkspaceAssetService;
 use app\common\service\WorkspaceSmartEditAssetService;
+use app\common\service\storage\StorageConfigService;
 use app\common\service\UploadService;
 use app\common\enum\FileEnum;
 use InvalidArgumentException;
@@ -36,7 +37,25 @@ class WorkspaceAssetController extends BaseApiController
         });
     }
 
-    public function state() { return $this->respond(fn($t, $u) => WorkspaceAssetService::read($t, $u)); }
+    public function state()
+    {
+        return $this->respond(fn($t, $u) => (string)$this->request->get('flags_only', '') === '1'
+            ? WorkspaceAssetService::flags($t, $u)
+            : WorkspaceAssetService::read($t, $u));
+    }
+
+    public function taskPages()
+    {
+        if (!$this->request->isGet()) return $this->fail('请使用 GET 请求');
+        return $this->respond(function ($tenant, $user) {
+            $sources = $this->request->get('sources', '', null);
+            if (!is_string($sources)) throw new InvalidArgumentException('作品来源无效');
+            return WorkspaceAssetService::taskPages(
+                $tenant, $user, explode(',', $sources), (int)$this->request->get('page_no', 1)
+            );
+        });
+    }
+
     public function uploads()
     {
         return $this->respond(function ($tenant, $user) {
@@ -107,7 +126,9 @@ class WorkspaceAssetController extends BaseApiController
             $tenant = (int)($this->userInfo['tenant_id'] ?? 0);
             if (!$this->userId || $tenant <= 0 || (int)$this->request->tenantId !== $tenant) throw new InvalidArgumentException('账号与租户不匹配，请重新登录');
             if ($write && !$this->request->isPost()) throw new InvalidArgumentException('请使用POST请求');
-            return $this->data($action($tenant, $this->userId));
+            $result = $write ? $action($tenant, $this->userId)
+                : StorageConfigService::withStoredFileConfigCache(fn() => $action($tenant, $this->userId));
+            return $this->data($result);
         } catch (\Throwable $e) {
             return $this->fail($e instanceof InvalidArgumentException ? $e->getMessage() : '资产服务暂不可用，请稍后重试');
         }
