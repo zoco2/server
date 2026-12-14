@@ -6,6 +6,7 @@ use app\common\service\merchant\NfcCodeService;
 use app\api\logic\merchant\StoreDesignLogic;
 use app\common\model\tenant\Tenant;
 use app\common\service\tenant\TenantContractService;
+use app\common\service\tenant\TenantUrlService;
 use app\platformapi\controller\BaseAdminController;
 
 class PlateController extends BaseAdminController
@@ -52,7 +53,10 @@ class PlateController extends BaseAdminController
         $page = ($tenant && TenantContractService::enforceTenantActive($tenant))
             ? StoreDesignLogic::storefront($storeId, $tenantId)
             : [];
+        $links = $page ? TenantUrlService::links($tenant->toArray()) : [];
+        $tenantHost = TenantUrlService::normalizeHost($links['subdomain']['pc'] ?? '');
         return json([
+            'tenant_api_origin' => $tenantHost !== '' ? 'https://' . $tenantHost : null,
             'storefront' => $page ?: null,
             'store_url' => $page ? '/pc/storefront/' . $storeId . '?tenant_id=' . $tenantId : null,
         ], $page ? 200 : 404)->header(['Cache-Control' => 'no-store']);
