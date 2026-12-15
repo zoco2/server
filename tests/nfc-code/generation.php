@@ -61,6 +61,7 @@ namespace {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         code TEXT NOT NULL UNIQUE,
         batch_no TEXT NOT NULL,
+        remark TEXT NOT NULL DEFAULT \'\',
         tenant_id INTEGER DEFAULT NULL,
         store_id INTEGER DEFAULT NULL,
         created_admin_id INTEGER NOT NULL,

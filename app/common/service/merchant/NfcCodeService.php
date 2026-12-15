@@ -11,6 +11,8 @@ use app\common\model\tenant\Tenant;
 use app\common\model\user\User;
 use app\common\service\tenant\TenantUrlService;
 use DomainException;
+use think\db\Query;
+use think\db\Raw;
 use think\db\exception\PDOException;
 
 /**
@@ -31,6 +33,7 @@ final class NfcCodeService
 
     /** 查询与插入每次最多处理 250 条，避免构造过大的 IN 条件或插入语句。 */
     private const QUERY_CHUNK_SIZE = 250;
+    private const MAX_REMARK_LENGTH = 255;
 
     /** 平台库存与商家已绑定码牌共用公开地址，商家请求不能用租户域名兜底。 */
     public static function publicUrl(string $code): string
@@ -53,11 +56,12 @@ final class NfcCodeService
      * @param int $adminId 当前登录的平台管理员 ID，由控制器提供
      * @param mixed $quantity 生成数量，允许整数或表单中的整数字符串，范围 1 至 1000
      * @param mixed $tenantId 可选目标租户，未传、NULL 或空字符串时保留为平台库存
+     * @param mixed $remark 可选整批备注
      * @return array{batch_no: string, quantity: int, tenant_id: int|null} 批次、数量及实际租户归属
      * @throws DomainException 参数无效，或有限次数内仍无法生成成功
      * @throws PDOException 非唯一键冲突、非死锁的数据库异常，交由上层统一处理
      */
-    public static function generate(int $adminId, mixed $quantity, mixed $tenantId = null): array
+    public static function generate(int $adminId, mixed $quantity, mixed $tenantId = null, mixed $remark = ''): array
     {
         // 写库前完成参数校验，避免非法请求创建空批次或留下部分库存。
         self::positiveId($adminId, '缺少平台管理员');
@@ -67,6 +71,7 @@ final class NfcCodeService
         }
         // 只把未填写视为不分配，零、负数及其他非法类型仍返回参数错误。
         $tenantId = $tenantId === null || $tenantId === '' ? null : self::positiveId($tenantId, '请选择有效租户');
+        $remark = self::normalizeRemark($remark);
 
         // 批次号由 NFC + 当前日期时间 + 16 位随机十六进制字符组成，总长 33 位。
         // 同一次调用的重试继续使用此批次号，前端成功后可据此查询本次生成结果。
@@ -89,6 +94,7 @@ final class NfcCodeService
             $rows = array_map(static fn (string $code): array => [
                 'code' => $code,
                 'batch_no' => $batchNo,
+                'remark' => $remark,
                 'created_admin_id' => $adminId,
                 'create_time' => $now,
                 'update_time' => $now,
@@ -116,6 +122,27 @@ final class NfcCodeService
             }
         }
         throw new DomainException('生成码牌失败，请重试');
+    }
+
+    public static function updateRemark(mixed $id, mixed $remark): array
+    {
+        if (!AdminTerminalEnum::isPlatform()) {
+            self::requireTenantAdmin();
+        }
+        $id = self::positiveId($id, '码牌 ID 无效');
+        $remark = self::normalizeRemark($remark);
+
+        return NfcCode::query()->getConnection()->transaction(static function () use ($id, $remark): array {
+            $card = NfcCode::where('id', $id)->field('remark')->lock(true)->find();
+            if ($card === null) {
+                throw new DomainException('码牌不存在或无权修改');
+            }
+            if ($card['remark'] !== $remark) {
+                // 绑定时刻使用 update_time，编辑备注不改动绑定时间。
+                NfcCode::where('id', $id)->update(['remark' => $remark]);
+            }
+            return ['id' => $id, 'remark' => $remark];
+        });
     }
 
     /**
@@ -161,7 +188,7 @@ final class NfcCodeService
     /**
      * 平台库存分页，支持编号、批次和租户分配状态筛选。
      *
-     * @param array $input 请求查询参数：code、batch_no、status、page_no、page_size
+     * @param array $input 请求查询参数：code、batch_no、tenant_id、user_id、remark、status、page_no、page_size
      * @return array{count: int, lists: array, page_no: int, page_size: int}
      * @throws DomainException 编号格式、页码或每页数量无效
      */
@@ -176,6 +203,15 @@ final class NfcCodeService
         if ($batch !== '') {
             $query->where('batch_no', $batch);
         }
+        $tenantId = self::optionalFilterId($input['tenant_id'] ?? null, '租户 ID 无效');
+        if ($tenantId !== null) {
+            $query->where('tenant_id', $tenantId);
+        }
+        $filterUserId = self::optionalFilterId($input['user_id'] ?? null, '用户 ID 无效');
+        if ($filterUserId !== null) {
+            self::filterPlatformOwner($query, $filterUserId, $tenantId);
+        }
+        self::filterRemark($query, $input['remark'] ?? null);
         // 状态由 tenant_id 是否为空推导，避免另存状态字段后与实际归属不一致。
         $status = $input['status'] ?? '';
         if ($status === 'unassigned') {
@@ -192,7 +228,7 @@ final class NfcCodeService
             // 克隆查询分别执行总数和分页，保证统计不带分页限制并复用同一组筛选条件。
             'count' => (clone $query)->count(),
             // 主键倒序展示最新记录，分配时间和归属供平台核对分配结果。
-            'lists' => $query->field('id,code,batch_no,created_admin_id,create_time,tenant_id,tenant_assigned_at,store_id,update_time')
+            'lists' => $query->field('id,code,batch_no,remark,created_admin_id,create_time,tenant_id,tenant_assigned_at,store_id,update_time')
                 ->order('id', 'desc')->page($page, $size)->select()->toArray(),
             'page_no' => $page,
             'page_size' => $size,
@@ -213,10 +249,11 @@ final class NfcCodeService
         foreach ($result['lists'] as &$row) {
             $row['tenant_name'] = $names[$row['tenant_id']] ?? '';
             $store = $stores[$row['store_id']] ?? null;
-            if ($store !== null && (int)$store['tenant_id'] !== (int)$row['tenant_id']) {
+            if ($store !== null && ((int)$store['tenant_id'] !== (int)$row['tenant_id']
+                || ($filterUserId !== null && (int)$store['user_id'] !== $filterUserId))) {
                 $store = null;
             }
-            $userId = $store['user_id'] ?? null;
+            $userId = $store['user_id'] ?? $filterUserId;
             $user = $users[$userId] ?? null;
             if ($user !== null && (int)$user['tenant_id'] !== (int)$row['tenant_id']) {
                 $user = null;
@@ -287,10 +324,16 @@ final class NfcCodeService
      * @param string $keyword 租户名称；纯正整数还会按租户 ID 匹配
      * @return array 最多 30 个选项，更多租户可通过输入名称或 ID 搜索
      */
-    public static function tenantChoices(string $keyword = ''): array
+    public static function tenantChoices(string $keyword = '', bool $forFilter = false): array
     {
         $keyword = trim($keyword);
-        $query = Tenant::where('disable', 0);
+        $query = Tenant::query();
+        if ($forFilter) {
+            $cards = NfcCode::whereNotNull('tenant_id')->field('tenant_id');
+            $query->whereIn('id', new Raw($cards->buildSql(false)));
+        } else {
+            $query->where('disable', 0);
+        }
         if ($keyword !== '') {
             $query->where(static function ($search) use ($keyword): void {
                 $search->whereLike('name', '%' . $keyword . '%');
@@ -307,9 +350,7 @@ final class NfcCodeService
     /** 查询当前租户的码牌，按页查找绑定门店及其当前所属用户。 */
     public static function tenantLists(array $input): array
     {
-        if (!AdminTerminalEnum::isTenant() || (int)(request()->tenantId ?? 0) <= 0) {
-            throw new DomainException('缺少有效的租户');
-        }
+        self::requireTenantAdmin();
 
         $code = $input['code'] ?? '';
         $code = $code === '' ? '' : self::normalizeCode($code);
@@ -320,8 +361,11 @@ final class NfcCodeService
         }
         $page = min(1000000, self::positiveId($input['page_no'] ?? 1, '页码无效'));
         $size = min(100, self::positiveId($input['page_size'] ?? 20, '每页数量无效'));
+        $userId = self::optionalFilterId($input['user_id'] ?? null, '用户 ID 无效');
+        $stores = $userId === null ? null : MerchantStore::withTrashed()->where('user_id', $userId)->field('id')->buildSql(false);
+        $remark = $input['remark'] ?? null;
 
-        $filteredQuery = static function () use ($code, $batch, $status) {
+        $filteredQuery = static function () use ($code, $batch, $status, $stores, $remark) {
             $query = NfcCode::query();
             if ($code !== '') {
                 $query->where('code', $code);
@@ -329,6 +373,10 @@ final class NfcCodeService
             if ($batch !== '') {
                 $query->where('batch_no', $batch);
             }
+            if ($stores !== null) {
+                $query->whereIn('store_id', new Raw($stores));
+            }
+            self::filterRemark($query, $remark);
             if ($status === 'bound') {
                 $query->whereNotNull('store_id');
             } elseif ($status === 'unbound') {
@@ -338,7 +386,7 @@ final class NfcCodeService
         };
 
         $count = $filteredQuery()->count();
-        $rows = $filteredQuery()->field('id,code,batch_no,store_id,update_time')
+        $rows = $filteredQuery()->field('id,code,batch_no,remark,store_id,update_time')
             ->order('id', 'desc')->page($page, $size)->select()->toArray();
 
         $storeIds = array_unique(array_filter(array_column($rows, 'store_id')));
@@ -364,6 +412,100 @@ final class NfcCodeService
         unset($row);
 
         return ['count' => $count, 'lists' => $rows, 'page_no' => $page, 'page_size' => $size];
+    }
+
+    public static function userChoices(string $keyword): array
+    {
+        self::requireTenantAdmin();
+        $cards = NfcCode::whereNotNull('store_id')->field('store_id')->buildSql(false);
+        $stores = MerchantStore::withTrashed()->whereIn('id', new Raw($cards))->field('user_id')->buildSql(false);
+        $query = User::whereIn('id', new Raw($stores));
+        $keyword = trim($keyword);
+        if ($keyword !== '') {
+            $query->where(static function ($match) use ($keyword): void {
+                $match->whereLike('nickname|account|mobile', '%' . $keyword . '%');
+                $id = filter_var($keyword, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                if ($id !== false) {
+                    $match->whereOr('id', $id);
+                }
+            });
+        }
+        return $query->field('id,nickname,account')->order('id', 'desc')->limit(30)->select()->toArray();
+    }
+
+    private static function requireTenantAdmin(): void
+    {
+        if (!AdminTerminalEnum::isTenant() || (int)(request()->tenantId ?? 0) <= 0) {
+            throw new DomainException('缺少有效的租户');
+        }
+    }
+
+    private static function filterPlatformOwner(Query $cards, int $userId, ?int $tenantId): void
+    {
+        $stores = MerchantStore::withoutGlobalScope(['tenantId']);
+        $sharedTable = $stores->getTable();
+        $splitTenants = Tenant::withTrashed()->where('tactics', 1);
+        if ($tenantId !== null) {
+            $splitTenants->where('id', $tenantId);
+        } else {
+            $boundTenants = NfcCode::whereNotNull('store_id')->field('tenant_id')->buildSql(false);
+            $splitTenants->whereIn('id', new Raw($boundTenants));
+        }
+        $tables = [];
+        $suffixes = $splitTenants->column('sn', 'id');
+        $existingTables = $suffixes === [] ? [] : array_fill_keys($stores->getConnection()->getTables(), true);
+        foreach ($suffixes as $id => $sn) {
+            if (is_string($sn) && preg_match('/\A[A-Za-z0-9_]+\z/', $sn)) {
+                $table = $sharedTable . '_' . $sn;
+                if (isset($existingTables[$table])) {
+                    $tables[$id] = $table;
+                }
+            }
+        }
+        $cardsTable = $cards->getTable();
+        $cards->where(static function ($match) use ($cardsTable, $sharedTable, $tables, $userId): void {
+            $match->whereExists(static function ($query) use ($cardsTable, $sharedTable, $tables, $userId): void {
+                $query->table($sharedTable)->field('id')->where('user_id', $userId)
+                    ->whereColumn('id', '=', $cardsTable . '.store_id')
+                    ->whereColumn('tenant_id', '=', $cardsTable . '.tenant_id');
+                if ($tables !== []) {
+                    $query->whereNotIn('tenant_id', array_keys($tables));
+                }
+            });
+            foreach ($tables as $id => $table) {
+                $match->whereExists(static function ($query) use ($cardsTable, $table, $id, $userId): void {
+                    $query->table($table)->field('id')->where('user_id', $userId)->where('tenant_id', $id)
+                        ->whereColumn('id', '=', $cardsTable . '.store_id')
+                        ->whereColumn('tenant_id', '=', $cardsTable . '.tenant_id');
+                }, 'OR');
+            }
+        });
+    }
+
+    private static function filterRemark(Query $query, mixed $input): void
+    {
+        $remark = is_string($input) ? trim($input) : '';
+        if ($remark !== '') {
+            $pattern = '%' . strtr($remark, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+            $query->whereRaw("remark LIKE :nfc_remark ESCAPE '!'", ['nfc_remark' => $pattern]);
+        }
+    }
+
+    private static function normalizeRemark(mixed $value): string
+    {
+        if (!is_string($value) || !mb_check_encoding($value, 'UTF-8')) {
+            throw new DomainException('请输入有效的备注文本');
+        }
+        $remark = trim($value);
+        if (mb_strlen($remark, 'UTF-8') > self::MAX_REMARK_LENGTH) {
+            throw new DomainException('备注不能超过 255 个字符');
+        }
+        return $remark;
+    }
+
+    private static function optionalFilterId(mixed $value, string $message): ?int
+    {
+        return $value === null || $value === '' ? null : self::positiveId($value, $message);
     }
 
     /**

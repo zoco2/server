@@ -14828,6 +14828,7 @@ CREATE TABLE IF NOT EXISTS `la_merchant_nfc_code` (
   `code` char(6) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   -- 同一次生成共用的批次号：NFC + 日期时间 + 随机后缀，便于整批查询与核对。
   `batch_no` varchar(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `remark` varchar(255) NOT NULL DEFAULT '' COMMENT '备注',
   -- 未分配时为空；分配后记录目标租户，不单独记录用户 ID。
   `tenant_id` int unsigned DEFAULT NULL COMMENT '所属租户，NULL 表示未分配',
   -- 门店绑定预留字段，未绑定时为空；一店多码，不对门店 ID 加唯一约束。
@@ -14878,9 +14879,23 @@ INSERT INTO `la_system_menu`
   (pid,type,name,icon,sort,perms,paths,component,selected,params,is_cache,is_show,is_disable,app_code,source,source_menu_key,is_core,create_time,update_time)
 SELECT p.id,'A',a.label,'',0,CONCAT('merchant.nfc_code/',a.action_name),'','','','',0,0,0,'','core',CONCAT('core_platform_merchant_nfc_code_',a.action_name),1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
 FROM `la_system_menu` p
-CROSS JOIN (SELECT 'assignTenant' AS action_name, '分配给租户' AS label UNION ALL SELECT 'tenantChoices','租户选项查询') a
+CROSS JOIN (SELECT 'assignTenant' AS action_name, '分配给租户' AS label UNION ALL SELECT 'tenantChoices','租户选项查询' UNION ALL SELECT 'updateRemark','编辑备注') a
 WHERE p.source_menu_key='core_platform_merchant_nfc_code'
   AND NOT EXISTS (SELECT 1 FROM `la_system_menu` e WHERE e.perms=CONCAT('merchant.nfc_code/',a.action_name));
+
+INSERT INTO `la_tenant_system_menu`
+  (tenant_id,pid,type,name,icon,sort,perms,paths,component,selected,params,is_cache,is_show,is_disable,app_code,source,source_menu_key,is_core,create_time,update_time)
+SELECT p.tenant_id,p.id,'C','NFC 码牌','el-icon-Tickets',89,'merchant.nfc_code/lists','nfc-code','finance/nfc-code','','',0,1,0,'','core','core_tenant_merchant_nfc_code',1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
+FROM `la_tenant_system_menu` p
+WHERE p.pid=0 AND p.type='M' AND p.paths='finance'
+  AND NOT EXISTS (SELECT 1 FROM `la_tenant_system_menu` e WHERE e.tenant_id=p.tenant_id AND e.perms='merchant.nfc_code/lists');
+
+INSERT INTO `la_tenant_system_menu`
+  (tenant_id,pid,type,name,icon,sort,perms,paths,component,selected,params,is_cache,is_show,is_disable,app_code,source,source_menu_key,is_core,create_time,update_time)
+SELECT p.tenant_id,p.id,'A','编辑备注','',0,'merchant.nfc_code/updateRemark','','','','',0,0,0,'','core','core_tenant_merchant_nfc_code_update_remark',1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
+FROM `la_tenant_system_menu` p
+WHERE p.type='C' AND p.perms='merchant.nfc_code/lists'
+  AND NOT EXISTS (SELECT 1 FROM `la_tenant_system_menu` e WHERE e.tenant_id=p.tenant_id AND e.perms='merchant.nfc_code/updateRemark');
 
 -- 租户基础配置的模板菜单和区块权限。
 INSERT INTO `la_tenant_system_menu`

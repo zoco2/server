@@ -57,6 +57,9 @@ class AuthMiddleware
 
         // 当前访问路径
         $accessUri = strtolower($request->controller() . '/' . $request->action());
+        if (str_replace('_', '', $accessUri) === 'merchant.nfccode/tenantchoices' && $request->get('scope') === 'filter') {
+            $accessUri = 'merchant.nfccode/lists';
+        }
         $inviteCodeAction = str_starts_with(str_replace('_', '', $accessUri), 'merchant.invitecode/');
         if ($inviteCodeAction) {
             $accessUri = str_replace('_', '', $accessUri);
