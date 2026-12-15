@@ -6,15 +6,15 @@ return [
 
     // 官网
     'website' => [
-        'name' => env('project.web_name', '贵州猿创科技有限责任公司'), // 网站名称
+        'name' => env('project.web_name', '中翱集团'), // 网站名称
         'url' => env('project.web_url', ''), // 网站地址
         'shop_name' => '中翱集团', // 商城名称
         'shop_logo' => 'resource/image/common/shop_logo.png', // 商城图标
-        'pc_logo' => 'resource/image/tenantapi/default/pc_logo.png', // pc_logo
+        'pc_logo' => 'resource/image/tenantapi/default/zoco_logo.png', // pc_logo
         'pc_ico' => 'resource/image/tenantapi/default/zoco_logo.png', // pc_ico
-        'pc_title' => '贵州猿创科技有限责任公司', // PC网站标题
-        'pc_keywords' => '贵州猿创科技有限责任公司,后台管理系统', // PC网站关键词
-        'pc_desc' => '贵州猿创科技有限责任公司', // PC网站描述
+        'pc_title' => '中翱集团', // PC网站标题
+        'pc_keywords' => '中翱集团,后台管理系统', // PC网站关键词
+        'pc_desc' => '中翱集团', // PC网站描述
         'h5_favicon' => 'resource/image/tenantapi/default/zoco_logo.png', // 网站图标
     ],
 
