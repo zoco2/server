@@ -149,6 +149,27 @@ class PackageProvisionService
             'source_menu_key' => 'core_tenant_finance',
         ]);
 
+        $nfcPage = (int)Db::name($table)->where([
+            'tenant_id' => $tenantId, 'type' => 'C', 'perms' => 'merchant.nfc_code/lists',
+        ])->order('id')->value('id');
+        if ($nfcPage === 0) {
+            $nfcPage = self::upsertMenu($table, $tenantId, [
+                'pid' => $financeId, 'type' => 'C', 'name' => 'NFC 码牌', 'icon' => 'el-icon-Tickets',
+                'sort' => 89, 'paths' => 'nfc-code', 'component' => 'finance/nfc-code',
+                'perms' => 'merchant.nfc_code/lists', 'source_menu_key' => 'core_tenant_merchant_nfc_code',
+            ]);
+        }
+        $nfcRemarkPermission = Db::name($table)->where([
+            'tenant_id' => $tenantId, 'perms' => 'merchant.nfc_code/updateRemark',
+        ])->find();
+        if ($nfcRemarkPermission === null) {
+            self::upsertMenu($table, $tenantId, [
+                'pid' => $nfcPage, 'type' => 'A', 'name' => '编辑备注', 'is_show' => 0,
+                'perms' => 'merchant.nfc_code/updateRemark',
+                'source_menu_key' => 'core_tenant_merchant_nfc_code_update_remark',
+            ]);
+        }
+
         $redeemId = self::upsertMenu($table, $tenantId, [
             'pid'=>$financeId, 'type'=>'C', 'name'=>'卡密管理', 'icon'=>'el-icon-Tickets', 'sort'=>90,
             'paths'=>'redeem_card', 'component'=>'finance/redeem_card', 'perms'=>'finance.redeem_card/lists',

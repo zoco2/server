@@ -106,11 +106,12 @@ foreach (['la_user', 'la_user_test'] as $table) {
         tenant_id INTEGER NOT NULL,
         nickname TEXT NOT NULL,
         account TEXT NOT NULL,
+        mobile TEXT NOT NULL DEFAULT \'\',
         delete_time INTEGER DEFAULT NULL
     )');
 }
-$connection->execute("INSERT INTO la_user VALUES (10,5,'其他租户用户','outside',NULL)");
-$connection->execute("INSERT INTO la_user_test VALUES (10,4,'最初绑定人','original',NULL),(11,4,'','current',NULL)");
+$connection->execute("INSERT INTO la_user VALUES (10,5,'其他租户用户','outside','',NULL)");
+$connection->execute("INSERT INTO la_user_test VALUES (10,4,'最初绑定人','original','',NULL),(11,4,'','current','13800000000',NULL)");
 $connection->execute('UPDATE la_merchant_store_test SET user_id=11, delete_time=1 WHERE id=1');
 
 request()->source = AdminTerminalEnum::TENANT;
