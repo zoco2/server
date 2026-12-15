@@ -386,7 +386,7 @@ final class NfcCodeService
         };
 
         $count = $filteredQuery()->count();
-        $rows = $filteredQuery()->field('id,code,batch_no,remark,store_id,update_time')
+        $rows = $filteredQuery()->field('id,code,batch_no,remark,store_id,create_time,update_time')
             ->order('id', 'desc')->page($page, $size)->select()->toArray();
 
         $storeIds = array_unique(array_filter(array_column($rows, 'store_id')));
@@ -406,6 +406,8 @@ final class NfcCodeService
             $row['store_name'] = $store['name'] ?? null;
             $row['bound_user_id'] = $userId;
             $row['bound_user_name'] = ($user['nickname'] ?? '') ?: ($user['account'] ?? null);
+            $row['public_url'] = self::publicUrl((string)$row['code']);
+            $row['create_time'] = (int)$row['create_time'];
             $row['activated_at'] = $row['is_bound'] ? (int)$row['update_time'] : null;
             unset($row['update_time']);
         }
