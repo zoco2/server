@@ -121,7 +121,7 @@ class ModelHubBillingClient
     }
 
     /** 只接受规范的非负十进制字符串，往返比较同时排除溢出、符号、小数与前导零。 */
-    private static function parseNano(mixed $value): ?int
+    protected static function parseNano(mixed $value): ?int
     {
         if (!is_string($value)) {
             return null;
