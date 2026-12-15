@@ -125,6 +125,8 @@ same(true, $card['is_bound'], 'Bound status survives soft-deleted store');
 same('分表门店', $card['store_name'], 'Store lookup uses current split tenant table');
 same(11, (int)$card['bound_user_id'], 'Tenant list resolves the current store owner ID');
 same('current', $card['bound_user_name'], 'Tenant list falls back to the new owner account');
+same($platformUrl, $card['public_url'], 'Tenant list uses the same public URL as platform and merchant lists');
+same(1, $card['create_time'], 'Tenant list reports creation time separately from activation');
 same(100, $card['activated_at'], 'Tenant list reports original activation time');
 
 $second = NfcCodeService::tenantLists(['code' => ' ten402 '])['lists'][0];
@@ -133,6 +135,8 @@ $unbound = NfcCodeService::tenantLists(['batch_no' => 'binding_fixture', 'status
 same(['TEN403'], array_column($unbound['lists'], 'code'), 'Unbound filter excludes other tenants and platform stock');
 same(false, $unbound['lists'][0]['is_bound'], 'Unbound status derived from missing store');
 same(null, $unbound['lists'][0]['activated_at'], 'Unbound code has no activation time');
+same('https://platform.example/platformapi/merchant.plate/page?code=TEN403', $unbound['lists'][0]['public_url'],
+    'Assigned but unbound codes also have a public URL');
 
 request()->tenantId = 5;
 $other = NfcCodeService::tenantLists(['batch_no' => 'binding_fixture'])['lists'][0];
