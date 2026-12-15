@@ -452,10 +452,12 @@ final class NfcCodeService
             $splitTenants->whereIn('id', new Raw($boundTenants));
         }
         $tables = [];
-        foreach ($splitTenants->column('sn', 'id') as $id => $sn) {
+        $suffixes = $splitTenants->column('sn', 'id');
+        $existingTables = $suffixes === [] ? [] : array_fill_keys($stores->getConnection()->getTables(), true);
+        foreach ($suffixes as $id => $sn) {
             if (is_string($sn) && preg_match('/\A[A-Za-z0-9_]+\z/', $sn)) {
                 $table = $sharedTable . '_' . $sn;
-                if ($stores->getConnection()->getTableInfo($table, 'fields')) {
+                if (isset($existingTables[$table])) {
                     $tables[$id] = $table;
                 }
             }

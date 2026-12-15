@@ -30,6 +30,14 @@ same(2, NfcCodeService::adminLists(['user_id' => 11])['count'], 'Platform user f
 same(1, NfcCodeService::adminLists(['user_id' => 10])['count'], 'Overlapping physical store IDs do not mix tenants');
 same(1, NfcCodeService::adminLists(['remark' => '100%_!'])['count'], 'Remark search treats wildcard characters literally');
 same([4], array_column(NfcCodeService::tenantChoices('4', true), 'id'), 'Filtering tenant options match existing assigned stock');
+$connection->execute("INSERT INTO la_tenant (id,name,sn,tactics) VALUES (6,'旧租户','unprovisioned',1)");
+$connection->execute("INSERT INTO la_merchant_store VALUES (6,6,12,'旧门店',NULL)");
+NfcCode::query()->insert([
+    'code' => 'OLD006', 'batch_no' => 'legacy', 'tenant_id' => 6, 'store_id' => 6,
+    'created_admin_id' => 7, 'create_time' => 1, 'update_time' => 1,
+]);
+same(['OLD006'], array_column(NfcCodeService::adminLists(['user_id' => 12])['lists'], 'code'),
+    'A tenant without a split store table is read from shared storage');
 
 request()->source = AdminTerminalEnum::TENANT;
 request()->tenantId = 4;
