@@ -3,12 +3,14 @@
 namespace app\api\lists\merchant;
 
 use app\api\lists\BaseApiDataLists;
+use app\common\lists\ListsExtendInterface;
 use app\common\model\merchant\MerchantStaff;
+use think\db\Query;
 
 /**
  * 员工列表。
  */
-class StaffLists extends BaseApiDataLists
+class StaffLists extends BaseApiDataLists implements ListsExtendInterface
 {
     /**
      * @notes 员工列表
@@ -32,12 +34,31 @@ class StaffLists extends BaseApiDataLists
         return $this->query()->count();
     }
 
-    /**
-     * @return \think\db\Query
-     */
-    private function query()
+    public function extend(): array
     {
-        $query = MerchantStaff::where('user_id', $this->userId);
+        if (($this->params['scene'] ?? '') !== 'store_workspace') {
+            return [];
+        }
+
+        $groups = $this->staffQuery()
+            ->fieldRaw('store_id, COUNT(*) AS staff_count')
+            ->group('store_id')
+            ->order('store_id')
+            ->select()
+            ->toArray();
+        $total = 0;
+        $counts = [];
+        foreach ($groups as $group) {
+            $count = (int)$group['staff_count'];
+            $total += $count;
+            $counts[] = ['store_id' => (int)$group['store_id'], 'staff_count' => $count];
+        }
+        return ['staff_count' => $total, 'staff_count_by_store' => $counts];
+    }
+
+    private function query(): Query
+    {
+        $query = $this->staffQuery();
         if ((int)($this->params['store_id'] ?? 0) > 0) {
             $query->where('store_id', (int)$this->params['store_id']);
         }
@@ -49,5 +70,10 @@ class StaffLists extends BaseApiDataLists
             });
         }
         return $query;
+    }
+
+    private function staffQuery(): Query
+    {
+        return MerchantStaff::where('user_id', $this->userId);
     }
 }
