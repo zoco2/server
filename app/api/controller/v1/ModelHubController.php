@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace app\api\controller\v1;
 
 use app\api\controller\BaseApiController;
+use app\common\service\model_hub\ModelHubAudioClient;
+use app\common\service\model_hub\ModelHubAudioService;
 use app\common\service\model_hub\ModelHubChatClient;
 use app\common\model\ai\ModelHubCall;
 use app\common\service\model_hub\ModelHubImageClient;
@@ -281,6 +283,67 @@ final class ModelHubController extends BaseApiController
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'private, no-store',
         ]);
+    }
+
+
+    public function audioModels(): Json
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求');
+        }
+        try {
+            $models = ModelHubAudioClient::configured()->models();
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        return $this->data(['models' => $models])->header(['Cache-Control' => 'no-store']);
+    }
+
+    public function audioGenerate(): Json
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('仅支持 POST 请求');
+        }
+        $userId = (int)($this->request->userId ?? 0);
+        if ($userId <= 0) {
+            return $this->fail('请先登录');
+        }
+        $requestId = $this->request->post('request_id', null, null);
+        $prompt = $this->request->post('prompt', null, null);
+        $provider = $this->request->post('provider', 'ark', null);
+        $model = $this->request->post('model', 'doubao-seed-audio-1-5-261128', null);
+        if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
+            return $this->fail('request_id 必须是 1 至 64 位字母、数字或 . _ : -');
+        }
+        if (!is_string($prompt) || trim($prompt) === '' || preg_match('//u', $prompt) !== 1) {
+            return $this->fail('请填写有效的音频提示词');
+        }
+        if (!ModelHubAudioClient::isRoute($provider, $model)) {
+            return $this->fail('供应商或模型名称无效');
+        }
+        try {
+            $call = ModelHubAudioService::submit($userId, $requestId, $provider, $model, trim($prompt));
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        return $this->data(ModelHubAudioService::describe($call))->header(['Cache-Control' => 'no-store']);
+    }
+
+    public function audioStatus(): Json
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求');
+        }
+        $callId = filter_var($this->request->get('call_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($callId === false) {
+            return $this->fail('音频调用单编号无效');
+        }
+        try {
+            $call = ModelHubAudioService::status((int)($this->request->userId ?? 0), $callId);
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            return $this->fail($error->getMessage());
+        }
+        return $this->data(ModelHubAudioService::describe($call))->header(['Cache-Control' => 'no-store']);
     }
 
     public function notify(): Response

@@ -2361,6 +2361,62 @@ PROMPT;
             && $db->name('minidrama_asset')->where('job_id', $productFailedJob['job_id'])->count() === 0
             && $productList()['cover_asset_id'] === $productDone['asset']['id'], '生成失败自动释放预占，不登记产物或覆盖商品封面');
 
+        $audioModel = 'doubao-seed-audio-1-5-261128';
+        $audioPath = 'v1.model_hub/audioGenerate';
+        $audioModelsPath = 'v1.model_hub/audioModels';
+        $audioStatusPath = 'v1.model_hub/audioStatus';
+        $audioRequest = ['request_id' => 'standalone-audio-1', 'model' => $audioModel, 'prompt' => '海浪和海鸥'];
+        $wavUrl = 'https://assets.test/seed-audio.wav?signature=fixture';
+        $imageCatalog['models'][] = ['id' => $audioModel, 'providers' => [$offer('ark', [], true, ['audio_generation'])]];
+        $audioBefore = $imageBalance();
+        $audioPosts = count($httpCalls);
+        check($send([], $token, 'GET', path: $audioModelsPath)['data']['models'] === []
+            && $send($audioRequest, $token, path: $audioPath)['code'] === 0
+            && count($httpCalls) === $audioPosts && $imageBalance() === $audioBefore,
+            '独立音频接口只开放有按次 SKU 的模型，缺价时不预占或派单');
+
+        $imageCatalog['skus'][] = $sku('audio_generation', $audioModel, '', [$rate('requests', 25_000_000)]);
+        $audioModels = $send([], $token, 'GET', path: $audioModelsPath)['data']['models'];
+        check(count($audioModels) === 1 && $audioModels[0]['model'] === $audioModel
+            && $audioModels[0]['reserved_points'] === '2.50', '音频模型列表使用 Model Hub 的按次价格');
+        check($send($audioRequest, path: $audioPath)['code'] === 0 && $send($audioRequest, $token, 'GET', path: $audioPath)['code'] === 0,
+            '音频生成需要登录并限制 POST');
+
+        $replies[] = [200, 'req_audio_done', '', [
+            'model' => $audioModel, 'content' => ['audios' => [['url' => $wavUrl]]], 'output_format' => 'wav',
+        ]];
+        $audioPending = $send($audioRequest, $token, path: $audioPath)['data'];
+        [$audioEndpoint, $audioHeaders, $audioPayload, $audioOptions] = end($httpCalls);
+        check($audioPending['status'] === 'needs_review' && $audioPending['audio_status'] === 'success'
+            && $audioPending['audio_url'] === '' && $audioPending['reserved_points'] === '2.50'
+            && $audioEndpoint === 'https://hub.test/v1/audio/generations' && $audioHeaders['x-model-hub-provider'] === 'ark'
+            && $audioPayload === ['model' => $audioModel, 'prompt' => '海浪和海鸥']
+            && $audioOptions['follow_redirects'] === false && $imageBalance() === [17.5, 17.5],
+            'Server 直连网关音频生成，账单到达前保留预占和回执');
+
+        $charges['req_audio_done'] = $bill('req_audio_done', 'req_audio_done', 'settled', 25_000_000);
+        $audioQuery = ['call_id' => $audioPending['call_id']];
+        $audioDone = $send([], $token, 'GET', path: $audioStatusPath, query: $audioQuery)['data'];
+        check($audioDone['status'] === 'settled' && $audioDone['audio_url'] === $wavUrl
+            && $audioDone['charged_points'] === '2.50'
+            && $send($audioRequest, $token, path: $audioPath)['data'] === $audioDone
+            && $send(array_replace($audioRequest, ['prompt' => '异参']), $token, path: $audioPath)['code'] === 0
+            && $send([], $sameTenantOtherToken, 'GET', path: $audioStatusPath, query: $audioQuery)['code'] === 0
+            && count($httpCalls) === $audioPosts + 1 && $imageBalance() === [17.5, 17.5],
+            '音频完成后可按归属查询 WAV，重试只生成和扣费一次');
+
+        $replies[] = [422, 'req_audio_rejected', '', ['error' => ['code' => 'price_not_configured']]];
+        $audioRejected = $send(array_replace($audioRequest, ['request_id' => 'standalone-audio-rejected']), $token,
+            path: $audioPath)['data'];
+        check($audioRejected['status'] === 'refunded' && $audioRejected['reason'] === 'price_not_configured'
+            && $imageBalance() === [17.5, 17.5], '网关确认未派发时释放音频预占');
+        $replies[] = [502, 'req_audio_failed', '', ['error' => ['code' => 'invalid_upstream_audio']]];
+        $charges['req_audio_failed'] = $bill('req_audio_failed', 'req_audio_failed', 'released', 0);
+        $audioFailed = $send(array_replace($audioRequest, ['request_id' => 'standalone-audio-failed']), $token,
+            path: $audioPath)['data'];
+        check($audioFailed['status'] === 'refunded' && $audioFailed['audio_status'] === 'failed'
+            && $imageBalance() === [17.5, 17.5], '上游明确失败且网关账单释放时退回音频预占');
+
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);
         check(!$own->isEmpty() && ModelHubCall::findOrEmpty((int)$call['id'])->isEmpty(),
