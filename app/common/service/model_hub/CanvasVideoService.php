@@ -23,8 +23,12 @@ final class CanvasVideoService
         $model = $input['model'] ?? null;
         $size = $input['size'] ?? null;
         $prompt = $input['prompt'] ?? null;
+        $taskType = $input['reference_task_type'] ?? null;
+        if ($taskType !== null && $taskType !== 'edit') {
+            throw new InvalidArgumentException('画布暂不支持此视频编辑模式');
+        }
         $seconds = filter_var($input['seconds'] ?? null, FILTER_VALIDATE_INT, [
-            'options' => ['min_range' => 1, 'max_range' => 4294967295],
+            'options' => ['min_range' => $taskType === 'edit' ? -1 : 1, 'max_range' => 4294967295],
         ]);
         if (!ModelHubVideoClient::isRoute($provider, $model) || !ModelHubVideoClient::isSize($size)
             || $seconds === false || !is_string($prompt) || trim($prompt) === '' || strlen($prompt) > 32000) {
@@ -36,6 +40,15 @@ final class CanvasVideoService
             if ($ids !== []) {
                 $options[$field] = $ids;
             }
+        }
+        if ($taskType === 'edit') {
+            if (!ModelHubVideoClient::isEditSize($provider, $model, $size) || $seconds !== -1) {
+                throw new InvalidArgumentException('HappyWan 片段重拍需要自适应分辨率和自动时长');
+            }
+            if (empty($options['reference_video_file_ids'])) {
+                throw new InvalidArgumentException('HappyWan 片段重拍需要原视频');
+            }
+            $options['reference_task_type'] = $taskType;
         }
         return $options;
     }
@@ -104,7 +117,8 @@ final class CanvasVideoService
             return ModelHubVideoService::refresh($call);
         }
         return ModelHubVideoService::dispatch($call, $options['provider'], $options['model'],
-            $options['prompt'], $options['size'], $options['seconds'], $webhookId, ...$referenceMedia);
+            $options['prompt'], $options['size'], $options['seconds'], $webhookId, ...$referenceMedia,
+            referenceTaskType: $options['reference_task_type'] ?? null);
     }
 
     public static function ownedCall(int $id, int $user, array $target): ModelHubCall
@@ -180,9 +194,10 @@ final class CanvasVideoService
 
     private static function liveQuote(array $options, array $referenceMedia): array
     {
-        return ModelHubVideoClient::configured()->quoteVideo($options['provider'], [
-            'capability' => 'video', 'model' => $options['model'], 'size' => $options['size'], 'seconds' => $options['seconds'],
-        ], ...$referenceMedia);
+        $spec = ['capability' => 'video'] + array_intersect_key(
+            $options, array_flip(['model', 'size', 'seconds', 'reference_task_type'])
+        );
+        return ModelHubVideoClient::configured()->quoteVideo($options['provider'], $spec, ...$referenceMedia);
     }
 
     private static function quoteKey(int $user, array $target, array $options, array $quote): string

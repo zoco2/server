@@ -91,6 +91,12 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             $capabilities[$limitKey] = $eligible === [] ? 0 : $maximum;
             $capabilities['reference_' . $type . '_sizes'] = $eligible;
         }
+        if (($features['reference_task_type'] ?? false) === true && ($features['auto_duration'] ?? false) === true) {
+            $capabilities['video_edit_sizes'] = array_values(array_filter(
+                $capabilities['reference_video_sizes'],
+                static fn(string $size): bool => self::isEditSize($provider, $model, $size)
+            ));
+        }
         return $capabilities + [
             'max_reference_video_seconds' => (int)($limits['max_reference_video_seconds'] ?? 0),
             'max_combined_video_seconds' => (int)($limits['max_combined_video_seconds'] ?? 0),
@@ -137,8 +143,14 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         return is_string($size) && strlen($size) <= 64 && preg_match('/\A(?:[1-9][0-9]*x[1-9][0-9]*|480p|720p|1080p)\z/', $size) === 1;
     }
 
+    public static function isEditSize(string $provider, string $model, string $size): bool
+    {
+        return $provider === 'bailian' && $model === 'happywan' && in_array($size, ['480p', '720p', '1080p'], true);
+    }
+
     public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId,
-        array $referenceImages = [], array $referenceVideos = [], array $referenceAudios = []): array
+        array $referenceImages = [], array $referenceVideos = [], array $referenceAudios = [],
+        ?string $referenceTaskType = null): array
     {
         $headers = $this->headers() + [
             'Content-Type' => 'application/json',
@@ -154,6 +166,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             'size' => $size,
             'seconds' => $seconds,
         ] + self::referencePayload($referenceImages, $referenceVideos, $referenceAudios);
+        if ($referenceTaskType !== null) {
+            $payload['reference_task_type'] = $referenceTaskType;
+        }
         $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode($payload, JSON_THROW_ON_ERROR), self::options());
         return $this->receipt($response, 202);
     }
