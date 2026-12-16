@@ -30,10 +30,10 @@ final class PlatformDomainAccessTest extends TestCase
         Db::name('tenant_domain_alias')->insert(['id' => 1, 'tenant_id' => 42, 'domain' => 'bound.customer.test', 'status' => 1]);
     }
 
-    private function visit(string $host, string $path = '', array $query = [], array $headers = []): Response
+    private function visit(string $host, string $path = '', array $query = [], array $headers = [], string $method = 'GET'): Response
     {
         $request = new Request();
-        $request->setHost($host)->setPathinfo($path)->setMethod('GET');
+        $request->setHost($host)->setPathinfo($path)->setMethod($method);
         $request->withGet($query)->withHeader($headers)->withServer(['REQUEST_URI' => '/' . $path]);
         app()->instance('request', $request);
         return (new LikeAdminAllowMiddleware())->handle($request, static fn($request) => response([
@@ -154,6 +154,14 @@ final class PlatformDomainAccessTest extends TestCase
         self::assertSame(42, (int)$this->visit('platform.example.test', '', [], ['tenant-id' => '42'])->getData()['tenant_id']);
         self::assertSame(42, (int)$this->visit('platform.example.test', 't/42')->getData()['tenant_id']);
         self::assertSame(42, (int)$this->visit('platform.example.test', 'platformapi/tenant/detail', ['tenant_id' => 42])->getData()['tenant_id']);
+    }
+
+    public function testSharedOfficialAccountCallbackPassesWithoutTenantContext(): void
+    {
+        foreach (['GET', 'POST'] as $method) {
+            $response = $this->visit('platform.example.test', 'wechat/official-account/callback', method: $method);
+            self::assertSame(['passed' => true, 'tenant_id' => null], $response->getData());
+        }
     }
 
     public function testPublicWechatAndPaymentCallbacksStillPassThrough(): void
