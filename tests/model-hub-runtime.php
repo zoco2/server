@@ -1800,6 +1800,53 @@ PROMPT;
         check($saveReferences($editReferences + ['reference_file_ids' => []])['code'] === 1
             && $readReferences()['project']['reference_materials'] === [], '可明确清空已保存的全部参考素材');
 
+        $beforeEditCatalog = $imageCatalog;
+        $imageCatalog['models'][] = ['id' => 'happywan', 'providers' => [[
+            'id' => 'bailian', 'capabilities' => ['video'],
+            'model_metadata' => ['video' => [
+                'features' => ['text' => true, 'reference_video' => true, 'reference_task_type' => true, 'auto_duration' => true],
+                'limits' => ['sizes' => ['480p'], 'min_seconds' => 2, 'max_seconds' => 45,
+                    'max_reference_videos' => 10, 'max_reference_video_seconds' => 45],
+            ]],
+        ]]];
+        $imageCatalog['skus'][] = $sku('video', 'happywan', '480p-with-video', [$rate('upstream_video_seconds', 7_500_000)]);
+        request()->tenantId = 2;
+        request()->userId = 2;
+        request()->source = AdminTerminalEnum::USER;
+        $editService = \app\common\service\model_hub\CanvasVideoService::class;
+        $editTarget = ['board_id' => 'board-retake', 'node_id' => 'video-retake'];
+        $editOptions = $editService::options([
+            'provider' => 'bailian', 'model' => 'happywan', 'size' => '480p', 'seconds' => '-1',
+            'reference_task_type' => 'edit', 'reference_video_file_ids' => [111],
+            'prompt' => '只重拍视频1的 1.2–6.7 秒，将运镜改为环绕。',
+        ]);
+        $editSpec = [
+            'model' => 'happywan', 'size' => '480p', 'seconds' => -1, 'reference_task_type' => 'edit',
+            'reference_videos' => [$referenceVideoUrl],
+        ];
+        $beforeEditBalance = $imageBalance();
+        $editQuote = $editService::quote(2, $editTarget, $editOptions);
+        check(array_intersect_key(end($quoteCalls)[1], $editSpec) == $editSpec
+            && end($quoteCalls)[0]['x-model-hub-provider'] === 'bailian'
+            && $imageBalance() === $beforeEditBalance, 'HappyWan 编辑报价包含原视频、自动时长和模式，不预扣');
+        $replies[] = [202, 'req_canvas_edit', '', ['id' => 'vid_canvas_edit', 'status' => 'queued']];
+        $editRequest = ['request_id' => 'canvas-happywan-edit', 'quote_key' => $editQuote['quote_key']];
+        $editCall = $editService::submit(2, $editTarget, $editOptions, $editRequest);
+        [$editPath, $editHeaders, $editPayload] = end($httpCalls);
+        check($editPath === 'https://hub.test/v1/videos' && $editHeaders['x-model-hub-provider'] === 'bailian'
+            && array_intersect_key($editPayload, $editSpec) == $editSpec
+            && array_intersect_key(end($quoteCalls)[1], $editSpec) == $editSpec
+            && $editPayload['prompt'] === $editOptions['prompt'] && $editCall['status'] === 'running',
+            'HappyWan 片段重拍的报价与提交使用同一编辑规格，提交附带时间段');
+        $charges['vid_canvas_edit'] = $bill('vid_canvas_edit', 'req_canvas_edit', 'released', 0);
+        $editFailed = \app\common\service\model_hub\ModelHubVideoService::applyNotification($editCall, [
+            'event_id' => 'evt_canvas_edit_failed', 'status' => 'failed', 'video_id' => 'vid_canvas_edit',
+        ]);
+        check($editFailed['status'] === 'refunded' && $imageBalance() === $beforeEditBalance,
+            'HappyWan 编辑失败释放预占');
+        $imageCatalog = $beforeEditCatalog;
+        echo "PASS: HappyWan 片段重拍报价、提交和退款\n";
+
         // 用已保存分镜走真实 Server HTTP 路由，网关报价、生成和账单由本地 fixture 返回。
         $forVideo = $loadShots();
         $forVideo['items'][1]['prompt_template'] .= '，@角色「' . $role['id'] . '·店主」拿起@商品「' . $product['id'] . '·水壶」，参考 @图片「101·场景」。';

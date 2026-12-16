@@ -65,15 +65,18 @@ try {
         'id' => 'happywan', 'providers' => [[
             'id' => 'bailian', 'capabilities' => ['video'],
             'model_metadata' => ['video' => ['display_name' => 'HappyWan',
-                'features' => ['text' => true, 'reference_image' => true, 'reference_video' => true],
+                'features' => ['text' => true, 'reference_image' => true, 'reference_video' => true,
+                    'reference_task_type' => true, 'auto_duration' => true],
                 'limits' => ['min_seconds' => 2, 'max_seconds' => 45, 'max_reference_images' => 50,
                     'max_reference_videos' => 10, 'max_reference_video_seconds' => 45,
-                    'sizes' => ['480p', '854x480', '2206x946', '832x480']],
+                    'sizes' => ['480p', '854x480', '720p', '2206x946', '832x480']],
             ]],
         ]],
     ];
     foreach ([
         '480p' => ['video_seconds', '300000000'],
+        '480p-with-video' => ['upstream_video_seconds', '300000000'],
+        '720p' => ['video_seconds', '600000000'],
         '1080p' => ['video_seconds', '1200000000'],
         '1080p-with-video' => ['upstream_video_seconds', '1200000000'],
     ] as $variant => [$metric, $price]) {
@@ -143,8 +146,9 @@ try {
     check($videoModels[0]['display_name'] === 'Seedance 2.0' && $videoModels[0]['model'] === $model,
         'Seedance display name preserves its routing ID in the video catalog');
     check($videoModels[1]['display_name'] === 'HappyWan'
-        && $videoModels[1]['sizes'] === ['480p', '854x480', '2206x946']
-        && $videoModels[1]['reference_video_sizes'] === ['2206x946'],
+        && $videoModels[1]['sizes'] === ['480p', '854x480', '720p', '2206x946']
+        && $videoModels[1]['reference_video_sizes'] === ['480p', '854x480', '2206x946']
+        && $videoModels[1]['video_edit_sizes'] === ['480p'],
         'HappyWan offers are filtered by its resolution tiers and reference-video SKUs');
     $happywanQuote = ModelHubCatalogService::quote('bailian', [
         'capability' => 'video', 'model' => 'happywan', 'size' => '854x480', 'seconds' => 2,
@@ -159,6 +163,28 @@ try {
     ]);
     check($canvasOptions['size'] === '480p' && count($canvasOptions['reference_file_ids']) === 50,
         'Canvas can pass the catalog-declared adaptive size and image count');
+    $editRequest = [
+        'provider' => 'bailian', 'model' => 'happywan', 'size' => '480p', 'seconds' => '-1',
+        'reference_task_type' => 'edit', 'prompt' => '只重拍视频1的 1.2–6.7 秒', 'reference_video_file_ids' => [12],
+    ];
+    $edit = CanvasVideoService::options($editRequest);
+    check($edit['seconds'] === -1 && $edit['reference_task_type'] === 'edit' && $edit['reference_video_file_ids'] === [12],
+        'Canvas accepts HappyWan edit with adaptive resolution, automatic duration, and a source video');
+    foreach ([
+        ['reference_task_type' => null],
+        ['reference_task_type' => 'extend'],
+        ['size' => '854x480'],
+        ['seconds' => 5],
+        ['provider' => 'ark'],
+        ['reference_video_file_ids' => []],
+    ] as $invalid) {
+        try {
+            CanvasVideoService::options(array_replace($editRequest, $invalid));
+            throw new RuntimeException('Canvas must reject invalid HappyWan edit settings');
+        } catch (InvalidArgumentException) {
+            // Each invalid edit is rejected before a quote or submission.
+        }
+    }
 
     startApp($root, 'platformapi');
     try {
