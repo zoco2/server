@@ -312,13 +312,8 @@ final class ModelHubController extends BaseApiController
         $prompt = $this->request->post('prompt', null, null);
         $provider = $this->request->post('provider', 'ark', null);
         $model = $this->request->post('model', 'doubao-seed-audio-1-5-261128', null);
-        $expectedPoints = $this->request->post('expected_reserved_points', null, null);
-        if (!ModelHubAudioService::isRequestId($requestId)) {
+        if (!is_string($requestId) || !preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $requestId)) {
             return $this->fail('request_id 必须是 1 至 64 位字母、数字或 . _ : -');
-        }
-        if ($expectedPoints !== null && (!is_string($expectedPoints)
-            || preg_match('/\A(?:0|[1-9][0-9]{0,13})\.[0-9]{2}\z/', $expectedPoints) !== 1)) {
-            return $this->fail('预计积分格式无效');
         }
         if (!is_string($prompt) || trim($prompt) === '' || preg_match('//u', $prompt) !== 1) {
             return $this->fail('请填写有效的音频提示词');
@@ -327,7 +322,7 @@ final class ModelHubController extends BaseApiController
             return $this->fail('供应商或模型名称无效');
         }
         try {
-            $call = ModelHubAudioService::submit($userId, $requestId, $provider, $model, trim($prompt), $expectedPoints);
+            $call = ModelHubAudioService::submit($userId, $requestId, $provider, $model, trim($prompt));
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }
@@ -339,51 +334,16 @@ final class ModelHubController extends BaseApiController
         if (!$this->request->isGet()) {
             return $this->fail('仅支持 GET 请求');
         }
-        $callId = $this->request->get('call_id');
-        $requestId = $this->request->get('request_id', null, null);
-        if ($callId !== null && $requestId !== null) {
-            return $this->fail('请选择一种音频任务编号');
-        }
-        $selector = $requestId ?? filter_var($callId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if ($selector === false || ($requestId !== null && !ModelHubAudioService::isRequestId($requestId))) {
-            return $this->fail('音频任务编号无效');
+        $callId = filter_var($this->request->get('call_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($callId === false) {
+            return $this->fail('音频调用单编号无效');
         }
         try {
-            $call = ModelHubAudioService::status((int)($this->request->userId ?? 0), $selector);
+            $call = ModelHubAudioService::status((int)($this->request->userId ?? 0), $callId);
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }
         return $this->data(ModelHubAudioService::describe($call))->header(['Cache-Control' => 'no-store']);
-    }
-
-    public function audioContent(): Response
-    {
-        if (!$this->request->isGet()) {
-            return $this->fail('仅支持 GET 请求')->code(405);
-        }
-        $callId = filter_var($this->request->get('call_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if ($callId === false) {
-            return $this->fail('音频调用单编号无效')->code(400);
-        }
-        try {
-            $call = ModelHubAudioService::status((int)($this->request->userId ?? 0), $callId);
-        } catch (InvalidArgumentException $error) {
-            return $this->fail($error->getMessage())->code(404);
-        } catch (RuntimeException $error) {
-            return $this->fail($error->getMessage())->code(502);
-        }
-        try {
-            $bytes = ModelHubAudioService::content($call);
-        } catch (InvalidArgumentException $error) {
-            return $this->fail($error->getMessage())->code(409);
-        } catch (Throwable) {
-            return $this->fail('音频暂时无法下载')->code(502);
-        }
-        return response($bytes, 200, [
-            'Content-Type' => 'audio/wav',
-            'X-Content-Type-Options' => 'nosniff',
-            'Cache-Control' => 'private, no-store',
-        ]);
     }
 
     public function notify(): Response

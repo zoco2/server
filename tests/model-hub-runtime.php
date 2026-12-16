@@ -2365,11 +2365,7 @@ PROMPT;
         $audioPath = 'v1.model_hub/audioGenerate';
         $audioModelsPath = 'v1.model_hub/audioModels';
         $audioStatusPath = 'v1.model_hub/audioStatus';
-        $audioContentPath = 'v1.model_hub/audioContent';
-        $audioRequest = [
-            'request_id' => 'standalone-audio-1', 'model' => $audioModel, 'prompt' => '海浪和海鸥',
-            'expected_reserved_points' => '2.50',
-        ];
+        $audioRequest = ['request_id' => 'standalone-audio-1', 'model' => $audioModel, 'prompt' => '海浪和海鸥'];
         $wavUrl = 'https://assets.test/seed-audio.wav?signature=fixture';
         $imageCatalog['models'][] = ['id' => $audioModel, 'providers' => [$offer('ark', [], true, ['audio_generation'])]];
         $audioBefore = $imageBalance();
@@ -2386,11 +2382,6 @@ PROMPT;
         check($send($audioRequest, path: $audioPath)['code'] === 0 && $send($audioRequest, $token, 'GET', path: $audioPath)['code'] === 0,
             '音频生成需要登录并限制 POST');
 
-        $staleAudioPrice = array_replace($audioRequest, ['expected_reserved_points' => '2.49']);
-        check($send($staleAudioPrice, $token, path: $audioPath)['msg'] === '音频报价已更新，请重新确认。'
-            && count($httpCalls) === $audioPosts && $imageBalance() === $audioBefore,
-            '用户确认后若价格变化，在预占及派单前重新报价');
-
         $replies[] = [200, 'req_audio_done', '', [
             'model' => $audioModel, 'content' => ['audios' => [['url' => $wavUrl]]], 'output_format' => 'wav',
         ]];
@@ -2403,17 +2394,9 @@ PROMPT;
             && $audioOptions['follow_redirects'] === false && $imageBalance() === [17.5, 17.5],
             'Server 直连网关音频生成，账单到达前保留预占和回执');
 
-        $audioQuery = ['call_id' => $audioPending['call_id']];
-        $audioRequestQuery = ['request_id' => $audioRequest['request_id']];
-        check($send([], $token, 'GET', path: $audioStatusPath, query: $audioRequestQuery)['data'] === $audioPending
-            && $send([], $token, 'GET', path: $audioStatusPath, query: $audioQuery + $audioRequestQuery)['code'] === 0
-            && $send([], $sameTenantOtherToken, 'GET', path: $audioStatusPath, query: $audioRequestQuery)['code'] === 0,
-            '页面刷新可用原请求号查回收据，且查询限定当前用户');
-        check($dispatch([], $token, 'GET', 2, $audioContentPath, query: $audioQuery)->getCode() === 409
-            && $dispatch([], $sameTenantOtherToken, 'GET', 2, $audioContentPath, query: $audioQuery)->getCode() === 404,
-            '只向调用单所有者提供已结算的音频');
         $charges['req_audio_done'] = $bill('req_audio_done', 'req_audio_done', 'settled', 25_000_000);
-        $audioDone = $send([], $token, 'GET', path: $audioStatusPath, query: $audioRequestQuery)['data'];
+        $audioQuery = ['call_id' => $audioPending['call_id']];
+        $audioDone = $send([], $token, 'GET', path: $audioStatusPath, query: $audioQuery)['data'];
         check($audioDone['status'] === 'settled' && $audioDone['audio_url'] === $wavUrl
             && $audioDone['charged_points'] === '2.50'
             && $send($audioRequest, $token, path: $audioPath)['data'] === $audioDone

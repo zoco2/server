@@ -5,36 +5,22 @@ declare(strict_types=1);
 namespace app\common\service\model_hub;
 
 use app\common\model\ai\ModelHubCall;
-use app\common\service\open_platform\OpenSafeHttp;
 use InvalidArgumentException;
-use RuntimeException;
 
 final class ModelHubAudioService
 {
     private const RECEIPT_WAIT_SECONDS = 190;
 
-    public static function isRequestId(mixed $value): bool
-    {
-        return is_string($value) && preg_match('/\A[a-zA-Z0-9._:-]{1,64}\z/', $value) === 1;
-    }
-
-    public static function submit(int $user, string $requestId, string $provider, string $model, string $prompt, ?string $expectedPoints = null): ModelHubCall
+    public static function submit(int $user, string $requestId, string $provider, string $model, string $prompt): ModelHubCall
     {
         $client = ModelHubAudioClient::configured();
-        [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, self::requestKey($requestId), [
+        [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, 'audio-generation:' . $requestId, [
             'capability' => ModelHubAudioClient::CAPABILITY,
             'model' => $model,
             'estimated_units' => 1,
             'parameters' => ['provider' => $provider, 'prompt' => $prompt],
         ], ['request_id' => $requestId, 'provider' => $provider],
-            static function () use ($client, $provider, $model, $expectedPoints): array {
-                $quote = $client->generationQuote($provider, $model);
-                $points = ModelHubBillingClient::points($quote['estimated_amount_nano'], true);
-                if ($expectedPoints !== null && number_format($points, 2, '.', '') !== $expectedPoints) {
-                    throw new InvalidArgumentException('音频报价已更新，请重新确认。');
-                }
-                return $quote;
-            });
+            static fn(): array => $client->generationQuote($provider, $model));
 
         if (!$fresh) {
             return ModelHubMediaSettlement::reconcile($call, $client);
@@ -51,49 +37,19 @@ final class ModelHubAudioService
         return ModelHubMediaSettlement::reconcile($call, $client);
     }
 
-    public static function status(int $user, int|string $selector): ModelHubCall
+    public static function status(int $user, int $callId): ModelHubCall
     {
         if ($user <= 0 || (int)(request()->tenantId ?? 0) <= 0) {
             throw new InvalidArgumentException('请先登录');
         }
-        if (is_string($selector)) {
-            $call = ModelHubRuntimeService::findCallByRequestKey(
-                $user, self::requestKey($selector), ModelHubAudioClient::CAPABILITY,
-            );
-            if ($call->isEmpty()) {
-                throw new InvalidArgumentException('尚未查到此音频请求');
-            }
-        } else {
-            $call = ModelHubCall::where('user_id', $user)->where('id', $selector)
-                ->where('capability', ModelHubAudioClient::CAPABILITY)->findOrEmpty();
-            if ($call->isEmpty()) {
-                throw new InvalidArgumentException('音频调用单不存在');
-            }
+        $call = ModelHubCall::where('user_id', $user)->where('id', $callId)
+            ->where('capability', ModelHubAudioClient::CAPABILITY)->findOrEmpty();
+        if ($call->isEmpty()) {
+            throw new InvalidArgumentException('音频调用单不存在');
         }
         return ModelHubMediaSettlement::pending($call)
             ? ModelHubMediaSettlement::reconcile($call, ModelHubAudioClient::configured())
             : $call;
-    }
-
-    public static function content(ModelHubCall $call): string
-    {
-        // 地址来自已结算的调用单。下载请求仅接收调用单编号。
-        $url = $call['result']['audio_url'] ?? '';
-        if ($call['status'] !== 'settled' || ($call['result']['audio_status'] ?? '') !== 'success'
-            || !is_string($url) || $url === '') {
-            throw new InvalidArgumentException('音频尚未完成');
-        }
-        $media = OpenSafeHttp::get($url, 64 * 1024 * 1024, 60);
-        $bytes = $media['body'];
-        if (!str_starts_with($bytes, 'RIFF') || substr($bytes, 8, 4) !== 'WAVE') {
-            throw new RuntimeException('音频服务没有返回有效的 WAV 文件');
-        }
-        return $bytes;
-    }
-
-    private static function requestKey(string $requestId): string
-    {
-        return 'audio-generation:' . $requestId;
     }
 
     public static function describe(ModelHubCall $call): array

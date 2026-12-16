@@ -160,23 +160,7 @@ final class ModelHubRuntimeService
         return $existing === null ? null : self::replay($existing, $requestHash);
     }
 
-    public static function findCallByRequestKey(int $userId, string $requestKey, string $capability): ModelHubCall
-    {
-        [, $callKey] = self::ownerCallKey($userId, $requestKey);
-        return ModelHubCall::where('user_id', $userId)->where('call_key', $callKey)
-            ->where('capability', $capability)->findOrEmpty();
-    }
-
     private static function callIdentity(int $userId, string $requestKey, array $request): array
-    {
-        [$tenantId, $callKey] = self::ownerCallKey($userId, $requestKey);
-        $requestHash = hash('sha256', json_encode([
-            $request['capability'], $request['model'], $request['estimated_units'], $request['parameters'],
-        ], JSON_THROW_ON_ERROR));
-        return [$tenantId, $callKey, $requestHash];
-    }
-
-    private static function ownerCallKey(int $userId, string $requestKey): array
     {
         $tenantId = (int)(request()->tenantId ?? 0);
         if ($tenantId <= 0 || $userId <= 0) {
@@ -185,7 +169,11 @@ final class ModelHubRuntimeService
         if (trim($requestKey) === '') {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
-        return [$tenantId, hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey)];
+        $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
+        $requestHash = hash('sha256', json_encode([
+            $request['capability'], $request['model'], $request['estimated_units'], $request['parameters'],
+        ], JSON_THROW_ON_ERROR));
+        return [$tenantId, $callKey, $requestHash];
     }
 
     private static function replay(ModelHubCall $existing, string $requestHash): ModelHubCall

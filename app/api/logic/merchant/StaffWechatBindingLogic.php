@@ -3,14 +3,12 @@
 namespace app\api\logic\merchant;
 
 use app\common\model\merchant\MerchantStaff;
+use app\common\model\merchant\MerchantStore;
 use app\common\model\wechat\WechatAuthorizer;
-use app\common\service\brand\BrandCatalogService;
 use app\common\service\ConfigService;
 use app\common\service\SubmitLockService;
 use app\common\service\wechat\OpenPlatformService;
 use app\common\service\wechat\WeChatConfigService;
-use think\cache\Driver;
-use think\cache\driver\File;
 use think\facade\Cache;
 use think\facade\Db;
 use think\facade\Log;
@@ -23,22 +21,6 @@ class StaffWechatBindingLogic
     private const TOKEN_PREFIX = 'merchant.staff.bind.';
     private const ACCESS_TOKEN_PREFIX = 'merchant.staff.official_account.access_token.';
     private const QR_TTL = 600;
-
-    private static function bindingCache(): Driver
-    {
-        $store = Cache::store();
-        if (!$store instanceof File) {
-            return $store;
-        }
-
-        $options = Cache::getStoreConfig(Cache::getDefaultDriver());
-        if (!empty($options['path'])) {
-            return $store;
-        }
-        // 默认文件缓存跟随应用的 runtime_path，发码 API 与公众号回调可能在不同目录。
-        $options['path'] = root_path() . 'runtime/merchant-staff-bind/cache';
-        return new File(app(), $options);
-    }
 
     public static function createQrcode(int $staffId): array
     {
@@ -57,7 +39,6 @@ class StaffWechatBindingLogic
         $scene = self::SCENE_PREFIX . $token;
         $record = [
             'tenant_id' => $tenantId,
-            'user_id' => (int)$staff['user_id'],
             'staff_id' => $staffId,
             'appid' => $authorizerAppId,
             'expires_at' => time() + self::QR_TTL,
@@ -72,10 +53,9 @@ class StaffWechatBindingLogic
         if ($ticket === '') {
             throw new \RuntimeException('公众号未返回绑定二维码');
         }
-        if (!self::bindingCache()->set(self::TOKEN_PREFIX . $token, $record, self::QR_TTL)) {
+        if (!Cache::set(self::TOKEN_PREFIX . $token, $record, self::QR_TTL)) {
             throw new \RuntimeException('绑定二维码暂不可用，请重试');
         }
-        Log::info('[merchant.staff.bind] issued ref=' . substr(hash('sha256', $token), 0, 12) . ' tenant_id=' . $tenantId);
 
         return [
             'qrcode_url' => 'https://mp.weixin.qq.com/cgi-bin/showqrcode?ticket=' . rawurlencode($ticket),
@@ -152,47 +132,43 @@ class StaffWechatBindingLogic
         }
 
         $cacheKey = self::TOKEN_PREFIX . $token;
+        $binding = Cache::get($cacheKey);
+        $tenantId ??= (int)($binding['tenant_id'] ?? 0);
+        if ($tenantId <= 0 || !is_array($binding)
+            || (int)($binding['tenant_id'] ?? 0) !== $tenantId
+            || !hash_equals((string)($binding['appid'] ?? ''), $appid)
+            || (int)($binding['expires_at'] ?? 0) < time()) {
+            return '绑定二维码已失效，请返回员工页面重新获取。';
+        }
+
         $lock = null;
         try {
-            $cache = self::bindingCache();
-            if ($tenantId === null) {
-                $binding = $cache->get($cacheKey);
-                if (!is_array($binding)) {
-                    return self::rejectBinding('cache_miss', $token);
-                }
-                $tenantId = (int)($binding['tenant_id'] ?? 0);
-            }
-            if ($tenantId <= 0) {
-                return self::rejectBinding('tenant_mismatch', $token);
-            }
             $lock = SubmitLockService::acquire('merchant.staff.bind', $tenantId, 0, true);
-            // 等待锁期间二维码可能已经被消费。微信重复投递时只返回第一次的结果。
-            $binding = $cache->get($cacheKey);
-            if (!is_array($binding)) {
-                return self::rejectBinding('cache_miss', $token);
-            }
-            if ((int)($binding['tenant_id'] ?? 0) !== $tenantId) {
-                return self::rejectBinding('tenant_mismatch', $token);
-            }
-            if ($appid === '' || !hash_equals((string)($binding['appid'] ?? ''), $appid)) {
-                return self::rejectBinding('appid_mismatch', $token);
-            }
-            if ((int)($binding['expires_at'] ?? 0) <= time()) {
-                return self::rejectBinding('expired', $token);
-            }
-            $scanner = hash('sha256', $openid);
-            if (isset($binding['scanner'])) {
-                return hash_equals($binding['scanner'], $scanner)
-                    ? $binding['reply'] : '该二维码已使用，请返回员工页面重新获取。';
+            $staff = MerchantStaff::withoutGlobalScope()
+                ->where('tenant_id', $tenantId)
+                ->where('id', (int)$binding['staff_id'])
+                ->findOrEmpty();
+            if ($staff->isEmpty() || trim((string)$staff['appid']) !== '' || trim((string)$staff['openid']) !== '') {
+                Cache::delete($cacheKey);
+                return '该员工已绑定公众号，请勿重复绑定。';
             }
 
-            [$reply, $staff] = self::bindEmployee($binding, $appid, $openid);
-            self::rememberReply($cache, $cacheKey, $binding, $scanner, $reply);
-            if ($staff === null) {
-                return $reply;
+            $alreadyBound = MerchantStaff::withoutGlobalScope()
+                ->where('tenant_id', $tenantId)
+                ->where('appid', $appid)
+                ->where('openid', $openid)
+                ->findOrEmpty();
+            if (!$alreadyBound->isEmpty()) {
+                Cache::delete($cacheKey);
+                return '该微信已绑定员工，请勿重复绑定。';
             }
+
+            Db::transaction(static function () use ($staff, $appid, $openid): void {
+                $staff->save(['appid' => $appid, 'openid' => $openid]);
+            });
+            Cache::delete($cacheKey);
         } catch (\Throwable $e) {
-            Log::error('[merchant.staff.bind] callback failed tenant_id=' . (int)$tenantId . ' type=' . get_class($e));
+            Log::error('[merchant.staff.bind] persistence failed tenant_id=' . $tenantId . ' staff_id=' . (int)$binding['staff_id'] . ' error=' . $e->getMessage());
             return '绑定暂时未完成，请返回员工页面重试。';
         } finally {
             SubmitLockService::release($lock);
@@ -201,71 +177,10 @@ class StaffWechatBindingLogic
         try {
             self::sendBindNotice($tenantId, $appid, $openid, (string)$staff['name'], (int)$staff['store_id']);
         } catch (\Throwable $e) {
-            Log::error('[merchant.staff.bind] template notification failed tenant_id=' . $tenantId . ' staff_id=' . (int)$staff['id'] . ' type=' . get_class($e));
+            Log::error('[merchant.staff.bind] template notification failed tenant_id=' . $tenantId . ' staff_id=' . (int)$staff['id'] . ' error=' . $e->getMessage());
         }
 
         return '';
-    }
-
-    private static function rejectBinding(string $reason, string $token): string
-    {
-        Log::warning('[merchant.staff.bind] rejected reason=' . $reason . ' ref=' . substr(hash('sha256', $token), 0, 12));
-        return '绑定二维码已失效，请返回员工页面重新获取。';
-    }
-
-    private static function rememberReply(Driver $cache, string $key, array $binding, string $scanner, string $reply): void
-    {
-        // 仅保留原有效期内的回执，不保留可再次绑定的员工信息。
-        $receipt = [
-            'tenant_id' => $binding['tenant_id'],
-            'appid' => $binding['appid'],
-            'expires_at' => $binding['expires_at'],
-            'scanner' => $scanner,
-            'reply' => $reply,
-        ];
-        try {
-            if ($cache->set($key, $receipt, max(1, $binding['expires_at'] - time()))) {
-                return;
-            }
-        } catch (\Throwable $e) {
-            // 数据库事务已提交，缓存异常不能把绑定误报成失败。
-        }
-        Log::error('[merchant.staff.bind] result write failed tenant_id=' . $binding['tenant_id']);
-        try {
-            $cache->delete($key);
-        } catch (\Throwable $e) {
-            Log::error('[merchant.staff.bind] cleanup failed type=' . get_class($e));
-        }
-    }
-
-    /** @return array{string, ?array} 只有本次新绑定的员工需要发送通知。 */
-    private static function bindEmployee(array $binding, string $appid, string $openid): array
-    {
-        // 公众号回调没有商家登录上下文，按发码租户选择与员工列表相同的表。
-        $tenantId = (int)$binding['tenant_id'];
-        $table = BrandCatalogService::tenantTable('merchant_staff', $tenantId);
-        return Db::transaction(static function () use ($table, $tenantId, $binding, $appid, $openid): array {
-            $employees = Db::name($table)->where('tenant_id', $tenantId)->whereNull('delete_time');
-            $target = (clone $employees)->where('id', (int)$binding['staff_id']);
-            // 兼容切换版本前已发到共享缓存、尚未到期的二维码。
-            if (isset($binding['user_id'])) {
-                $target->where('user_id', (int)$binding['user_id']);
-            }
-            $staff = (clone $target)->lock(true)->find();
-            if (!$staff) {
-                return ['员工信息已变更，请返回员工页面重新获取。', null];
-            }
-            if (trim((string)$staff['appid']) !== '' || trim((string)$staff['openid']) !== '') {
-                return ['该员工已绑定公众号，请勿重复绑定。', null];
-            }
-            if ($employees->where(['appid' => $appid, 'openid' => $openid])->lock(true)->find()) {
-                return ['该微信已绑定员工，请勿重复绑定。', null];
-            }
-            if ($target->update(['appid' => $appid, 'openid' => $openid, 'update_time' => time()]) !== 1) {
-                throw new \RuntimeException('员工绑定未写入');
-            }
-            return ['', $staff];
-        });
     }
 
     private static function sendBindNotice(int $tenantId, string $appid, string $openid, string $staffName, int $storeId): void
@@ -275,9 +190,8 @@ class StaffWechatBindingLogic
         $fieldMap = $template['field_map'];
         $hasContentField = $template['has_content_field'];
 
-        $storeName = (string)Db::name(BrandCatalogService::tenantTable('merchant_store', $tenantId))
+        $storeName = (string)MerchantStore::withoutGlobalScope()
             ->where('tenant_id', $tenantId)
-            ->whereNull('delete_time')
             ->where('id', $storeId)
             ->value('name');
         if ($hasContentField) {
