@@ -2,6 +2,7 @@
 
 namespace app\common\service\storage;
 
+use app\common\service\storage\engine\Aliyun;
 use think\Exception;
 
 /**
@@ -55,6 +56,17 @@ class Driver
     public function upload($save_dir)
     {
         return $this->engine->upload($save_dir);
+    }
+
+    public function getUploadResponseHeaders(): array
+    {
+        return $this->engine instanceof Aliyun ? $this->engine->getUploadResponseHeaders() : [];
+    }
+
+    public function copyWithinBucket(string $sourceKey, string $destinationKey, string $etag, ?string $versionId): bool
+    {
+        return $this->engine instanceof Aliyun
+            && $this->engine->copyWithinBucket($sourceKey, $destinationKey, $etag, $versionId);
     }
 
     /**
