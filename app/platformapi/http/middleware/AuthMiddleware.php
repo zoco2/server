@@ -74,21 +74,23 @@ class AuthMiddleware
         $marketPricingAction = in_array($accessUri, ['power.market/pricingrules', 'power.market/previewpricing', 'power.market/applypricing'], true);
         if ($marketPricingAction) $accessUri = 'power.market/saveprices';
         $modelHubCatalog = str_starts_with(str_replace('_', '', $accessUri), 'power.modelhub/');
-        $templateUri = str_replace(['_', '-'], '', $accessUri);
-        $templateApproval = str_starts_with($templateUri, 'minidrama.templateapproval/');
-        if ($modelHubCatalog || $templateApproval) {
-            $accessUri = $templateApproval ? $templateUri : str_replace('_', '', $accessUri);
+        $normalizedUri = str_replace(['_', '-'], '', $accessUri);
+        $miniDramaAdmin = str_starts_with($normalizedUri, 'minidrama.templateapproval/')
+            || str_starts_with($normalizedUri, 'minidrama.role/')
+            || str_starts_with($normalizedUri, 'minidrama.product/');
+        if ($modelHubCatalog || $miniDramaAdmin) {
+            $accessUri = $miniDramaAdmin ? $normalizedUri : str_replace('_', '', $accessUri);
         }
-        $officialAccountTemplateSync = $templateUri === 'channel.officialaccountsetting/syncstafftemplate';
+        $officialAccountTemplateSync = $normalizedUri === 'channel.officialaccountsetting/syncstafftemplate';
         if ($officialAccountTemplateSync) {
-            $accessUri = $templateUri;
+            $accessUri = $normalizedUri;
         }
 
         // 全部路由
         $allUri = $this->formatUrl($adminAuthCache->getAllUri());
 
         // 判断该当前访问的uri是否存在，不存在无需验证
-        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !$modelHubCatalog && !$templateApproval && !$officialAccountTemplateSync
+        if (!$inviteCodeAction && !$businessConfig && !$marketPricingAction && !$modelHubCatalog && !$miniDramaAdmin && !$officialAccountTemplateSync
             && !in_array($accessUri, $allUri)) {
             return $next($request);
         }
@@ -96,7 +98,7 @@ class AuthMiddleware
         // 当前管理员拥有的路由权限
         $AdminUris = $adminAuthCache->getAdminUri() ?? [];
         $AdminUris = $this->formatUrl($AdminUris);
-        if ($templateApproval || $officialAccountTemplateSync) {
+        if ($miniDramaAdmin || $officialAccountTemplateSync) {
             $AdminUris = str_replace(['_', '-'], '', $AdminUris);
         } elseif ($modelHubCatalog) {
             $AdminUris = str_replace('_', '', $AdminUris);
