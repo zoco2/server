@@ -160,13 +160,75 @@ final class MiniDramaTemplatePublishedMedia
             if (!$existing->isEmpty()) {
                 return (int)$existing['id'];
             }
-            $copy = self::archive($source, $targetTenant, $dir, expectedName: $fileName);
+            $copy = self::copyApprovedOssObject($source, $targetTenant, $owner['uri'], $fileName)
+                ?? self::archive($source, $targetTenant, $dir, expectedName: $fileName);
             return (int)TenantFile::create($owner + array_intersect_key($copy, array_flip([
                 'name', 'storage_scope', 'storage_engine', 'storage_domain',
             ])))['id'];
         } finally {
             fclose($lock);
         }
+    }
+
+    private static function copyApprovedOssObject(array $source, int $tenant, string $destination, string $fileName): ?array
+    {
+        $snapshot = $source['oss_snapshot'] ?? null;
+        $sourceKey = (string)$source['uri'];
+        if (!is_array($snapshot) || ($source['storage_engine'] ?? '') !== 'aliyun'
+            || $sourceKey !== 'uploads/minidrama/published/' . (int)($source['tenant_id'] ?? -1) . '/' . $fileName
+            || ($snapshot['sha256'] ?? null) !== pathinfo($fileName, PATHINFO_FILENAME)
+            || !self::validOssEtag($snapshot['etag'] ?? null)) {
+            return null;
+        }
+
+        $config = StorageConfigService::getEffectiveConfig($tenant);
+        $location = self::ossLocation($config);
+        if ($location === null || ($snapshot['location'] ?? null) !== $location
+            || rtrim((string)($source['storage_domain'] ?? ''), '/') !== rtrim(StorageConfigService::getStorageDomain($config), '/')) {
+            return null;
+        }
+        $versionId = $snapshot['version_id'] ?? null;
+        // Tenant-managed storage can overwrite published objects. Require the exact archived version there.
+        if ($versionId === null && ($source['storage_scope'] ?? '') !== 'platform') {
+            return null;
+        }
+        if ($versionId !== null && !self::validOssVersionId($versionId)) {
+            return null;
+        }
+
+        $driver = new Driver($config);
+        if (!$driver->copyWithinBucket($sourceKey, $destination, $snapshot['etag'], $versionId)) {
+            return null;
+        }
+        return self::storedMedia($source, $tenant, $destination, $config);
+    }
+
+    private static function ossLocation(array $config): ?string
+    {
+        if (($config['default'] ?? '') !== 'aliyun') {
+            return null;
+        }
+        $bucket = trim((string)($config['engine']['aliyun']['bucket'] ?? ''));
+        $domain = rtrim(trim((string)($config['engine']['aliyun']['domain'] ?? '')), '/');
+        return $bucket !== '' && $domain !== '' ? hash('sha256', $bucket . "\n" . $domain) : null;
+    }
+
+    private static function validOssEtag(mixed $etag): bool
+    {
+        return is_string($etag) && preg_match('/\A"[a-fA-F0-9]{32}(?:-[0-9]+)?"\z/', $etag) === 1;
+    }
+
+    private static function validOssVersionId(mixed $versionId): bool
+    {
+        return is_string($versionId) && $versionId !== 'null'
+            && preg_match('#\A[A-Za-z0-9._~+=/-]{1,256}\z#', $versionId) === 1;
+    }
+
+    private static function storedMedia(array $source, int $tenant, string $key, array $config): array
+    {
+        return ['tenant_id' => $tenant, 'type' => (int)$source['type'], 'name' => (string)$source['name'],
+            'uri' => $key, 'storage_scope' => (string)$config['scope'],
+            'storage_engine' => (string)$config['default'], 'storage_domain' => StorageConfigService::getStorageDomain($config)];
     }
 
     private static function archive(array $source, int $targetTenant, string $dir, bool $smartEdit = false,
@@ -220,9 +282,20 @@ final class MiniDramaTemplatePublishedMedia
             if (!$driver->upload($dir)) {
                 throw new InvalidArgumentException('模板素材存储失败，请检查目标存储配置');
             }
-            return ['tenant_id' => $targetTenant, 'type' => $type, 'name' => (string)$source['name'],
-                'uri' => $dir . '/' . $fileName, 'storage_scope' => (string)$config['scope'],
-                'storage_engine' => (string)$config['default'], 'storage_domain' => StorageConfigService::getStorageDomain($config)];
+            $stored = self::storedMedia($source, $targetTenant, $dir . '/' . $fileName, $config);
+            $location = self::ossLocation($config);
+            if ($expectedName === null && $location !== null) {
+                // Bind the verified SHA-256 to the OSS identity returned by this upload, not a later HEAD.
+                $headers = $driver->getUploadResponseHeaders();
+                $rawEtag = $headers['etag'] ?? null;
+                $etag = is_string($rawEtag) ? '"' . trim(trim($rawEtag), '"') . '"' : null;
+                if (self::validOssEtag($etag) && !isset($headers['x-oss-server-side-encryption'])) {
+                    $versionId = $headers['x-oss-version-id'] ?? null;
+                    $stored['oss_snapshot'] = ['location' => $location, 'sha256' => $checksum, 'etag' => $etag,
+                        'version_id' => self::validOssVersionId($versionId) ? $versionId : null];
+                }
+            }
+            return $stored;
         } catch (InvalidArgumentException $error) {
             throw $error;
         } catch (Throwable $error) {
