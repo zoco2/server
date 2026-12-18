@@ -260,7 +260,8 @@ final class MiniDramaPublishedTemplates
             }
             $locator = $images[$index] ?? null;
             $replacement = $legacy['catalog_reference_media'][$index] ?? null;
-            $result['reference_materials'][] = ['id' => $index + 1, 'kind' => 'image',
+            $kind = MiniDramaReferenceMaterials::FILE_KINDS[$replacement['type'] ?? FileEnum::IMAGE_TYPE] ?? 'image';
+            $result['reference_materials'][] = ['id' => $index + 1, 'kind' => $kind,
                 'name' => $replacement['name'] ?? $legacy['source_image_names'][$index] ?? ('参考图 ' . ($index + 1)),
                 'url' => $replacement === null ? $preview->url(is_array($locator) ? $locator : null, FileEnum::IMAGE_TYPE) : self::url($replacement)];
         }

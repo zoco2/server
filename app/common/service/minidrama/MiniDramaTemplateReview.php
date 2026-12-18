@@ -7,7 +7,9 @@ namespace app\common\service\minidrama;
 use app\common\enum\FileEnum;
 use app\common\model\minidrama\MiniDramaTemplate;
 use app\common\model\minidrama\MiniDramaTemplateCategory;
+use app\common\service\model_hub\ModelHubVideoClient;
 use InvalidArgumentException;
+use RuntimeException;
 use think\db\exception\PDOException;
 use think\db\Query;
 use think\facade\Db;
@@ -61,6 +63,13 @@ final class MiniDramaTemplateReview
             }
             return MiniDramaSharedMaterialAdmin::choices($kind, $tenant, $input);
         }
+        if (($input['view'] ?? null) === 'video_models') {
+            try {
+                return ['models' => ModelHubVideoClient::configured()->textVideoModels()];
+            } catch (RuntimeException $error) {
+                throw new InvalidArgumentException('视频模型目录暂时无法读取，请重试', previous: $error);
+            }
+        }
         return self::describeCatalog($row, true);
     }
 
@@ -77,22 +86,25 @@ final class MiniDramaTemplateReview
         $categoryId = $input['category_id'] === null ? null : (MiniDramaLibrary::id($input['category_id'])
             ?? throw new InvalidArgumentException('请选择有效的共享分类'));
 
-        $base = array_key_exists('material_replacements', $input) ? self::catalogRow($tenant, $id) : null;
-        $replacements = $base === null ? [] : MiniDramaCatalogMaterials::stage($base, $tenant, $input['material_replacements']);
+        $hasMaterialEdits = array_intersect(['material_replacements', 'material_additions', 'material_removals'], array_keys($input)) !== [];
+        $base = $hasMaterialEdits ? self::catalogRow($tenant, $id) : null;
+        $materials = $base === null ? null : MiniDramaCatalogMaterials::stage($base, $tenant, $input);
         $media = self::catalogMediaChanges($tenant, $id, $input);
-        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId, $media, $input, $base, $replacements): array {
+        $row = Db::transaction(static function () use ($tenant, $id, $name, $description, $categoryId, $media, $input, $base, $materials): array {
             if ($categoryId !== null && self::sharedCategoryRows($tenant)->where('id', $categoryId)->lock(true)->find() === null) {
                 throw new InvalidArgumentException('该分类不属于当前共享范围');
             }
             $template = self::catalogRow($tenant, $id, true);
-            if ($replacements !== [] && MiniDramaTemplateApprovals::sourceRevision($template) !== MiniDramaTemplateApprovals::sourceRevision($base)) {
+            if ($base !== null && MiniDramaTemplateApprovals::sourceRevision($template) !== MiniDramaTemplateApprovals::sourceRevision($base)) {
                 throw new InvalidArgumentException('模板已变化，请重新打开后编辑');
             }
             $changes = [
                 'name' => $name, 'description' => $description, 'category_id' => $categoryId,
             ];
-            $changes += MiniDramaCatalogGeneration::changes($template, $input, $media);
-            $changes = MiniDramaCatalogMaterials::changes(array_replace($template, $changes), $replacements) + $changes;
+            $changes += MiniDramaCatalogGeneration::changes($template, $input, $media, $materials['additions'] ?? []);
+            if ($materials !== null) {
+                $changes = MiniDramaCatalogMaterials::changes(array_replace($template, $changes), $materials) + $changes;
+            }
             return self::updateCatalogRow($tenant, $template, $changes);
         });
         return self::describeCatalog($row, true);
@@ -454,6 +466,7 @@ final class MiniDramaTemplateReview
         if ($detail) {
             $info['generation_items'] = MiniDramaCatalogGeneration::items($row);
             $info['material_slots'] = MiniDramaCatalogMaterials::slots($row, $preview);
+            $info['material_next_mention_id'] = MiniDramaCatalogMaterials::nextMentionId($row);
         }
         return $info + ['category_id' => $category === null ? null : (int)$category['id'], 'enabled' => (int)$row['enabled']] + $preview;
     }

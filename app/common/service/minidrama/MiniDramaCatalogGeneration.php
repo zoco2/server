@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\model\minidrama\MiniDramaTemplate;
 use InvalidArgumentException;
 
 final class MiniDramaCatalogGeneration
@@ -20,7 +21,7 @@ final class MiniDramaCatalogGeneration
         return $result;
     }
 
-    public static function changes(array $row, array $input, array $media): array
+    public static function changes(array $row, array $input, array $media, array $additions = []): array
     {
         $changes = [];
         if (array_key_exists('shot_edits', $input)) {
@@ -31,9 +32,19 @@ final class MiniDramaCatalogGeneration
                     $byKey[is_string($shot->key ?? null) ? $shot->key : 'shot-' . $index] = $shot;
                 }
             }
+            $known = [];
+            if (MiniDramaPublishedTemplates::metadata(new MiniDramaTemplate($row)) !== null) {
+                foreach (array_merge(MiniDramaCatalogMaterials::definitions($row), $additions) as $material) {
+                    $known[MiniDramaCatalogMaterials::mentionLabel($material)][$material['mention_id']] = true;
+                }
+            }
             foreach (self::patches($input['shot_edits'], $byKey) as $key => $edit) {
                 $shot = $byKey[$key];
-                $shot->prompt_template = self::text($edit['prompt_template'] ?? null, 65535);
+                $prompt = self::text($edit['prompt_template'] ?? null, 65535);
+                if ($known !== [] && $prompt !== ($shot->prompt_template ?? '')) {
+                    self::syncShotReferences($shot, $prompt, $known);
+                }
+                $shot->prompt_template = $prompt;
                 if (!array_key_exists('model', $edit)) {
                     continue;
                 }
@@ -72,6 +83,35 @@ final class MiniDramaCatalogGeneration
             $changes['form_schema_json'] = self::encode($schema);
         }
         return $changes;
+    }
+
+    private static function syncShotReferences(object $shot, string $prompt, array $known): void
+    {
+        $read = static function (string $text) use ($known): array {
+            $references = ['role_ids' => [], 'reference_file_ids' => [], 'use_product' => []];
+            preg_match_all(MiniDramaMaterialMentions::PATTERN, $text, $matches, PREG_SET_ORDER);
+            foreach ($matches as [, $label, $id]) {
+                if (isset($known[$label][$id])) {
+                    $field = match ($label) {
+                        '角色' => 'role_ids', '商品' => 'use_product', default => 'reference_file_ids',
+                    };
+                    $references[$field][$id] = (int)$id;
+                }
+            }
+            return $references;
+        };
+        $dialogue = "\n" . ($shot->dialogue ?? '');
+        $before = $read(($shot->prompt_template ?? '') . $dialogue);
+        $after = $read($prompt . $dialogue);
+        foreach (['role_ids', 'reference_file_ids'] as $field) {
+            if ($before[$field] !== $after[$field]) {
+                $unmentioned = array_diff((array)($shot->$field ?? []), $before[$field]);
+                $shot->$field = array_values(array_unique(array_merge($unmentioned, $after[$field])));
+            }
+        }
+        if ($before['use_product'] !== $after['use_product']) {
+            $shot->use_product = $after['use_product'] !== [];
+        }
     }
 
     private static function patches(mixed $input, array $allowed): array
