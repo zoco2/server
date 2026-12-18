@@ -511,7 +511,7 @@ final class NfcCodeService
     }
 
     /**
-     * 用户将当前租户的一块码牌绑定到自己名下的门店。
+     * 用户将当前租户的码牌或未分配、未绑定的库存码牌绑定到自己名下的门店。
      *
      * @param int $userId 当前登录用户，来自认证上下文，不从请求体读取
      * @param array $input store_id 为本人门店，code 为六位码牌编号
@@ -521,20 +521,26 @@ final class NfcCodeService
     public static function activate(int $userId, array $input): array
     {
         self::requireStoreOwner($userId);
+        $tenantId = (int)request()->tenantId;
         $storeId = self::positiveId($input['store_id'] ?? null, '请选择门店');
         $code = self::normalizeCode($input['code'] ?? null);
 
-        return NfcCode::query()->getConnection()->transaction(static function () use ($userId, $storeId, $code): array {
+        return NfcCode::query()->getConnection()->transaction(static function () use ($tenantId, $userId, $storeId, $code): array {
             // 租户由中间件建立上下文并经模型自动过滤，这里只校验门店和当前用户。
             if (self::ownedStore($userId, $storeId)->lock(true)->findOrEmpty()->isEmpty()) {
                 throw new DomainException('门店不存在或无权限');
             }
 
-            // NfcCode 全局作用域自动限定当前租户，业务查询只提供码牌编号。
-            $record = NfcCode::where('code', $code)
-                ->field('id,code,store_id,update_time')->lock(true)->findOrEmpty();
+            // 激活可认领空库存，因此显式限定为当前租户或租户、门店均为空的码牌。
+            $record = NfcCode::withoutGlobalScope(['tenantId'])->where('code', $code)
+                ->where(static function ($available) use ($tenantId): void {
+                    $available->where('tenant_id', $tenantId)->whereOr(static function ($stock): void {
+                        $stock->whereNull('tenant_id')->whereNull('store_id');
+                    });
+                })
+                ->field('id,code,tenant_id,store_id,update_time')->lock(true)->findOrEmpty();
             if ($record->isEmpty()) {
-                throw new DomainException('码牌不存在或尚未分配给当前租户');
+                throw new DomainException('码牌不存在或当前租户无法使用');
             }
             $row = $record->getData();
             if ($row['store_id'] !== null) {
@@ -546,12 +552,20 @@ final class NfcCodeService
             }
 
             $now = time();
-            $updated = NfcCode::where('id', $row['id'])
-                ->whereNull('store_id')->update(['store_id' => $storeId, 'update_time' => $now]);
+            $binding = ['store_id' => $storeId, 'update_time' => $now];
+            $card = NfcCode::withoutGlobalScope(['tenantId'])->where('id', $row['id'])->whereNull('store_id');
+            if ($row['tenant_id'] === null) {
+                $card->whereNull('tenant_id');
+                $binding['tenant_id'] = $tenantId;
+                $binding['tenant_assigned_at'] = $now;
+            } else {
+                $card->where('tenant_id', $tenantId);
+            }
+            $updated = $card->update($binding);
             if ($updated !== 1) {
                 throw new DomainException('码牌已被绑定，请刷新后重试');
             }
-            return self::presentStoreCode(array_replace($row, ['store_id' => $storeId, 'update_time' => $now]));
+            return self::presentStoreCode(array_replace($row, $binding));
         });
     }
 

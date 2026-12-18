@@ -8,7 +8,7 @@ use app\api\controller\BaseApiController;
 use app\common\service\merchant\NfcCodeService;
 use DomainException;
 
-/** 用户门店 NFC 入口，租户沿用中间件和模型全局作用域，不手动传入业务查询。 */
+/** 用户门店 NFC 入口，租户和用户身份由中间件确定。 */
 class NfcCodeController extends BaseApiController
 {
     /**
