@@ -15,13 +15,16 @@ final class MiniDramaTemplateMaterials
 {
     private static function normalizeSlots(mixed $raw, array $images, ?array $sharedIds): array
     {
-        if (!is_array($raw) || !array_is_list($raw) || count($raw) > 30) {
+        if (!is_array($raw) || !array_is_list($raw) || count(array_filter($raw, static fn($slot): bool => $slot !== null)) > 30) {
             throw new InvalidArgumentException('模板素材分类格式无效');
         }
         $slots = [];
         $assigned = [];
         $hasProduct = false;
         foreach ($raw as $slotIndex => $slot) {
+            if ($slot === null && $sharedIds !== null) {
+                continue;
+            }
             if (!is_array($slot)) {
                 throw new InvalidArgumentException('模板素材分类格式无效');
             }
@@ -48,7 +51,7 @@ final class MiniDramaTemplateMaterials
                 }
                 $assigned[$index] = true;
             }
-            $slots[] = ['kind' => $kind, 'name' => trim($name), 'image_indices' => $indices];
+            $slots[$slotIndex] = ['kind' => $kind, 'name' => trim($name), 'image_indices' => $indices];
         }
         if ($slots !== [] && array_diff_key(array_filter($images, 'is_array'), $assigned) !== []) {
             throw new InvalidArgumentException('仍有图片未分配到角色、商品或参考素材');
@@ -88,20 +91,18 @@ final class MiniDramaTemplateMaterials
                     $sharedIds[$index] = MiniDramaCatalogMaterials::legacyBinding($metadata, $index, $tenant)['id'];
                 }
             }
-            if (!empty($metadata['catalog_reference_media'])) {
-                $images = array_replace($images, $metadata['catalog_reference_media']);
-                $assigned = [];
-                foreach ($slots as $slot) {
-                    foreach ($slot['image_indices'] ?? [] as $index) {
-                        $assigned[$index] = true;
-                    }
+            $images = array_replace($images, $metadata['catalog_reference_media'] ?? []);
+            $assigned = [];
+            foreach ($slots as $slot) {
+                foreach ($slot['image_indices'] ?? [] as $index) {
+                    $assigned[$index] = true;
                 }
-                foreach ($images as $index => $locator) {
-                    if (is_array($locator) && !isset($assigned[$index])) {
-                        $name = MiniDramaMaterialMentions::name((string)($metadata['source_image_names'][$index] ?? ''));
-                        $name = $name === '' ? ('参考图 ' . ($index + 1)) : mb_substr($name, 0, 120);
-                        $slots[] = ['kind' => 'reference', 'name' => $name, 'image_indices' => [$index]];
-                    }
+            }
+            foreach ($images as $index => $locator) {
+                if (is_array($locator) && !isset($assigned[$index])) {
+                    $name = MiniDramaMaterialMentions::name((string)($metadata['source_image_names'][$index] ?? ''));
+                    $name = $name === '' ? ('参考图 ' . ($index + 1)) : mb_substr($name, 0, 120);
+                    $slots[] = ['kind' => 'reference', 'name' => $name, 'image_indices' => [$index]];
                 }
             }
         }
@@ -163,6 +164,7 @@ final class MiniDramaTemplateMaterials
             $bindings = [];
             $slotBindings = [];
             $typedSlots = [];
+            $mentionIds = $shared ? MiniDramaCatalogMaterials::legacyMentionIds($metadata) : [];
             $names = (array)($metadata['source_image_names'] ?? []);
             foreach ($slots as $slotIndex => $slot) {
                 if ($slot['kind'] === 'reference') {
@@ -172,7 +174,7 @@ final class MiniDramaTemplateMaterials
                     $contents = MiniDramaReferenceMaterials::describe($user, [$id]);
                     if (count($contents) !== 1) throw new InvalidArgumentException('模板参考图不可用');
                     $references[$id] = array_replace($contents[0], ['name' => $name]);
-                    $binding = ['label' => '图片', 'id' => $id, 'name' => $name];
+                    $binding = ['label' => MiniDramaMaterialMentions::FILE_LABELS[$contents[0]['kind']], 'id' => $id, 'name' => $name];
                 } else {
                     if ($shared) {
                         $chosen = MiniDramaCatalogMaterials::legacyBinding($metadata, $slotIndex, $ownerTenant);
@@ -188,15 +190,18 @@ final class MiniDramaTemplateMaterials
                         $roleIds[] = $id;
                     }
                     $binding = ['label' => $slot['kind'] === 'product' ? '商品' : '角色', 'id' => $id, 'name' => $item['name']];
-                    $originalId = (int)($metadata['shared_material_ids'][$slotIndex] ?? 0);
-                    if ($shared && $originalId > 0) {
-                        $typedSlots[$binding['label']][$originalId][] = $slotIndex;
+                    if (isset($mentionIds[$slotIndex])) {
+                        $typedSlots[$binding['label']][$mentionIds[$slotIndex]] = $slotIndex;
                     }
                 }
                 foreach ($slot['image_indices'] as $index) {
                     $bindings[$index] = $binding;
-                    if ($shared && (isset($metadata['catalog_shared_materials'][$slotIndex]) || isset($metadata['catalog_reference_media'][$index]))) {
-                        $names[$index] = ['original' => $names[$index] ?? '', 'replacement' => MiniDramaMaterialMentions::name($binding['name'])];
+                    if ($shared) {
+                        $isReference = $slot['kind'] === 'reference';
+                        if ($isReference || isset($metadata['catalog_shared_materials'][$slotIndex])) {
+                            $names[$index] = ['original' => $names[$index] ?? '',
+                                'replacement' => MiniDramaMaterialMentions::name($binding['name']), 'reference' => $isReference];
+                        }
                     }
                 }
                 $slotBindings[$slotIndex] = $binding;
@@ -225,7 +230,7 @@ final class MiniDramaTemplateMaterials
                 foreach ($shotBindings as $binding) {
                     if ($binding['label'] === '角色') $shot['role_ids'][] = $binding['id'];
                     if ($binding['label'] === '商品') $shot['use_product'] = true;
-                    if ($binding['label'] === '图片') $shot['reference_file_ids'][] = $binding['id'];
+                    if (in_array($binding['label'], MiniDramaMaterialMentions::FILE_LABELS, true)) $shot['reference_file_ids'][] = $binding['id'];
                 }
                 $shot['role_ids'] = array_values(array_unique($shot['role_ids']));
                 $shot['reference_file_ids'] = array_values(array_unique($shot['reference_file_ids']));
@@ -342,13 +347,13 @@ final class MiniDramaTemplateMaterials
         return preg_replace_callback(MiniDramaMaterialMentions::PATTERN, static function (array $match) use (
             $bindings, $names, &$indices, $typedSlots, $slotBindings, &$mentionedSlots
         ): string {
-            if ($match[1] !== '图片') {
-                $matches = $typedSlots[$match[1]][$match[2]] ?? [];
-                if (count($matches) !== 1) {
+            if ($match[1] === '角色' || $match[1] === '商品') {
+                $slot = $typedSlots[$match[1]][$match[2]] ?? null;
+                if ($slot === null) {
                     return $match[0];
                 }
-                $mentionedSlots[] = $matches[0];
-                $binding = $slotBindings[$matches[0]];
+                $mentionedSlots[] = $slot;
+                $binding = $slotBindings[$slot];
             } else {
                 $index = (int)$match[2] - 1;
                 $binding = $bindings[$index] ?? null;
@@ -356,7 +361,10 @@ final class MiniDramaTemplateMaterials
                 $original = is_array($aliases) ? $aliases['original'] : $aliases;
                 $matchesOriginal = $original !== '' ? $original === $match[3] : in_array($index, $indices, true);
                 $matchesReplacement = is_array($aliases) && $aliases['replacement'] === MiniDramaMaterialMentions::name($match[3]);
-                if ($binding === null || (!$matchesOriginal && !$matchesReplacement)) {
+                $matchesReference = !empty($aliases['reference']) && $binding !== null && $binding['label'] === $match[1];
+                $matchesLegacyImage = $binding !== null && $match[1] === '图片' && ($matchesOriginal || $matchesReplacement)
+                    && in_array($binding['label'], ['角色', '商品', '图片'], true);
+                if ($binding === null || (!$matchesReference && !$matchesLegacyImage)) {
                     return $match[0];
                 }
                 $indices[] = $index;

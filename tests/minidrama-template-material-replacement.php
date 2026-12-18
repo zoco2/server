@@ -85,6 +85,19 @@ try {
     ]]]);
     Config::set(['default' => 'file', 'stores' => ['file' => ['type' => 'File', 'path' => $fixture . '/cache']]], 'cache');
     Cache::set('STORAGE_ENGINE_PLATFORM', ['scope' => 'platform', 'default' => 'local', 'engine' => ['local' => []]]);
+    $app->env->set('model_hub.api_key', 'test');
+    Cache::set('model_hub:platform_catalog:v1', [
+        'synced_at' => time(),
+        'models' => [['id' => 'happywan', 'display_name' => 'HappyWan', 'providers' => [[
+            'id' => 'bailian', 'name' => '百炼', 'capabilities' => ['video'],
+            'model_metadata' => ['video' => [
+                'features' => ['text' => true],
+                'limits' => ['min_seconds' => 2, 'max_seconds' => 45, 'sizes' => ['1280x720', '1920x1080']],
+            ]],
+        ]]]],
+        'skus' => [['id' => 'happywan-720p', 'model' => 'happywan', 'capability' => 'video', 'enabled' => true,
+            'version' => 1, 'variant' => '720p', 'rates' => [['metric' => 'video_seconds', 'price_nano' => '1000000']]]],
+    ]);
     $db->execute('CREATE TABLE la_tenant (id INTEGER PRIMARY KEY, sn TEXT, tactics INTEGER, delete_time INTEGER)');
     $db->name('tenant')->insertAll([['id' => 7, 'sn' => 'editor', 'tactics' => 0], ['id' => 8, 'sn' => 'other', 'tactics' => 0]]);
     $fields = 'id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, name TEXT, description TEXT, cover_asset_id INTEGER,
@@ -209,6 +222,12 @@ try {
     check(array_keys($before) === ['role:101', 'role:107', 'product:215', 'material:31', 'material:32', 'material:33', 'material:34']
         && str_ends_with($before['role:101']['cover_url'], '/old-role.png')
         && $before['material:33']['media_type'] === 'audio', '平台详情列出多个角色和同类参考图');
+    $request->withGet(['id' => 1, 'view' => 'video_models']);
+    $videoModels = $platform->catalogDetail()->getData();
+    check($videoModels['code'] === 1 && $videoModels['data']['models'] === [[
+        'provider' => 'bailian', 'provider_name' => '百炼', 'model' => 'happywan',
+        'sizes' => ['1280x720'], 'min_seconds' => 2, 'max_seconds' => 45, 'display_name' => 'HappyWan',
+    ]], '分镜模型选项复用 Model Hub 已定价的视频规格');
 
     $baseEdit = ['name' => '测试模板', 'description' => '', 'category_id' => null];
     $platformReplacements = [['key' => 'role:101', 'item_id' => 102], ['key' => 'role:107', 'item_id' => 108],
@@ -259,6 +278,10 @@ try {
     check($auth->handle($request, $lookup)->getData()['code'] === 1, '既有模板详情权限允许读取素材候选');
     $request->withGet(['id' => 1, 'material_kind' => 'role']);
     check($auth->handle($request, $lookup)->getData()['code'] === 0, '租户不能通过范围外的模板查询候选');
+    $request->withGet(['id' => 1, 'view' => 'video_models']);
+    check($auth->handle($request, $lookup)->getData()['code'] === 0, '租户不能通过范围外的模板查询分镜模型');
+    $request->withGet(['id' => 2, 'view' => 'video_models']);
+    check($auth->handle($request, $lookup)->getData()['data'] === $videoModels['data'], '租户复用同一视频模型目录');
     foreach ([['key' => 'role:101', 'item_id' => 104], ['key' => 'role:101', 'item_id' => 105],
         ['key' => 'material:31', 'file_id' => 841], ['key' => 'material:31', 'file_id' => 941]] as $invalid) {
         reject(fn() => Review::catalogSave(7, 2, array_replace($baseEdit, [
@@ -323,6 +346,57 @@ try {
         }
     }
     echo "PASS: 平台和租户新旧短剧模板，可替换角色、物品和参考素材并同步 PC 分镜绑定\n";
+    foreach ([1 => [0, 'role:101', 'product:215', 'material:31', 102, 32, 33],
+        4 => [7, 'role:1', 'product:2', 'material:3', 103, 132, 133]]
+        as $templateId => [$scope, $removedRole, $removedProduct, $removedImage, $oldRoleId, $videoFile, $audioFile]) {
+        $request->source = $scope === 0 ? AdminTerminalEnum::PLATFORM : AdminTerminalEnum::TENANT;
+        $request->tenantId = $scope;
+        $before = Review::catalogDetail($scope, $templateId);
+        $oldSlots = array_column($before['material_slots'], null, 'key');
+        $next = $before['material_next_mention_id'];
+        check(in_array($oldSlots[$removedRole]['mention_id'], [101], true), '替换后的角色仍然使用原始引用标识');
+        $prompt = implode(' ', [mention('角色', $next, '旧配角'), mention('商品', $next + 1, '旧物品'),
+            mention('视频', $next + 2, '旧视频.mp4'), mention('音频', $next + 3, '旧音频.wav')]);
+        $saved = Review::catalogSave($scope, $templateId, $baseEdit + [
+            'material_removals' => [$removedRole, $removedProduct, $removedImage],
+            'material_additions' => [
+                ['kind' => 'role', 'mention_id' => $next, 'item_id' => 107],
+                ['kind' => 'product', 'mention_id' => $next + 1, 'item_id' => 215],
+                ['kind' => 'material', 'mention_id' => $next + 2, 'media_type' => 'video', 'file_id' => $videoFile],
+                ['kind' => 'material', 'mention_id' => $next + 3, 'media_type' => 'audio', 'file_id' => $audioFile],
+            ],
+            'shot_edits' => [['key' => 'first', 'prompt_template' => $prompt]],
+        ]);
+        $slotsByKey = array_column($saved['material_slots'], null, 'key');
+        $slotsByName = array_column($saved['material_slots'], null, 'name');
+        check(!isset($slotsByKey[$removedRole]) && !isset($slotsByKey[$removedProduct]) && !isset($slotsByKey[$removedImage])
+            && $slotsByName['旧配角']['mention_id'] === $next && $slotsByName['旧视频.mp4']['media_type'] === 'video'
+            && $slotsByName['旧音频.wav']['media_type'] === 'audio' && $saved['shots'][0]['prompt_template'] === $prompt,
+            '批量增删后保留新增素材的稳定引用标识和完整分镜正文');
+
+        $request->source = AdminTerminalEnum::USER;
+        $request->tenantId = 7;
+        $prepared = Consumer::prepare(17, $templateId);
+        $shot = $prepared['shots'][0];
+        $refs = array_column($prepared['reference_materials'], null, 'name');
+        check(!in_array($oldRoleId, $prepared['role_ids'], true) && in_array(107, $shot['role_ids'], true)
+            && $prepared['product_id'] === 215 && $shot['use_product']
+            && in_array($refs['旧视频.mp4']['id'], $shot['reference_file_ids'], true)
+            && in_array($refs['旧音频.wav']['id'], $shot['reference_file_ids'], true)
+            && str_contains($shot['prompt_template'], mention('视频', $refs['旧视频.mp4']['id'], '旧视频.mp4'))
+            && str_contains($shot['prompt_template'], mention('音频', $refs['旧音频.wav']['id'], '旧音频.wav')),
+            'PC 准备分镜时解析新增素材并清除删除的绑定');
+
+        $request->source = $scope === 0 ? AdminTerminalEnum::PLATFORM : AdminTerminalEnum::TENANT;
+        $request->tenantId = $scope;
+        $again = Review::catalogSave($scope, $templateId, $baseEdit + [
+            'material_removals' => [$slotsByName['旧视频.mp4']['key'], $slotsByName['旧配角']['key']],
+        ]);
+        check(!str_contains($again['shots'][0]['prompt_template'], '旧视频.mp4')
+            && !str_contains($again['shots'][0]['prompt_template'], '旧配角')
+            && str_contains($again['shots'][0]['prompt_template'], '旧音频.wav'), '删除已添加的素材时只移除对应引用');
+    }
+    echo "PASS: 新旧模板可增删角色、商品和多种参考素材，PC 分镜引用与后台同步\n";
 } finally {
     $resolved = realpath($fixture);
     if (is_string($resolved) && dirname($resolved) === $tempRoot
