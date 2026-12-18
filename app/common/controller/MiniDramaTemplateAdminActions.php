@@ -34,7 +34,7 @@ trait MiniDramaTemplateAdminActions
     public function catalogDetail(): Json
     {
         return $this->templateResponse('GET', static fn(int $tenant, array $input): array =>
-            MiniDramaTemplateReview::catalogDetail($tenant, self::templateRequestId($input)));
+            MiniDramaTemplateReview::catalogDetail($tenant, self::templateRequestId($input), $input));
     }
 
     public function catalogSave(): Json

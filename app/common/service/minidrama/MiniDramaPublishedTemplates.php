@@ -8,6 +8,7 @@ use app\common\enum\FileEnum;
 use app\common\model\minidrama\MiniDramaTemplate;
 use app\common\service\model_hub\ModelHubImageClient;
 use InvalidArgumentException;
+use RuntimeException;
 use think\facade\Db;
 use WpOrg\Requests\Exception as RequestException;
 
@@ -124,6 +125,16 @@ final class MiniDramaPublishedTemplates
         return $dto;
     }
 
+    public static function catalogSharedMaterial(string $kind, int $id, int $tenant, bool $requireImage): array
+    {
+        $item = self::item($kind, $id, $tenant, 0, null)
+            ?? throw new InvalidArgumentException('请选择当前范围可用的共享角色或商品');
+        if ($requireImage && self::itemPreview($item)['cover_url'] === '') {
+            throw new InvalidArgumentException('请选择有可用图片的共享角色或商品');
+        }
+        return $item;
+    }
+
     private static function readableItem(array $row, int $tenant, int $user): bool
     {
         $itemTenant = (int)$row['tenant_id'];
@@ -228,10 +239,10 @@ final class MiniDramaPublishedTemplates
                 continue;
             }
             $imageIndex = $slot['image_indices'][0] ?? null;
-            $sharedId = (int)($legacy['shared_material_ids'][$index] ?? 0);
-            $item = $sharedId > 0 ? self::item($kind, $sharedId, (int)$row['tenant_id'], 0, null) : null;
+            $binding = MiniDramaCatalogMaterials::legacyBinding($legacy, $index, (int)$row['tenant_id']);
+            $item = $binding['id'] > 0 ? self::item($kind, $binding['id'], $binding['tenant_id'], 0, null) : null;
             $description = $item === null ? [
-                'id' => $index + 1, 'name' => (string)($slot['name'] ?? ''), 'description' => '',
+                'id' => $index + 1, 'name' => (string)($legacy['catalog_shared_materials'][$index]['name'] ?? $slot['name'] ?? ''), 'description' => '',
                 'cover_url' => $preview->url($images[$imageIndex] ?? null, FileEnum::IMAGE_TYPE),
             ] : self::itemPreview($item);
             if ($kind === 'role') {
@@ -243,13 +254,15 @@ final class MiniDramaPublishedTemplates
                 $assigned[$used] = true;
             }
         }
-        foreach ($images as $index => $locator) {
-            if (isset($assigned[$index]) || !is_array($locator)) {
+        foreach (MiniDramaCatalogMaterials::legacyReferenceIndices($legacy) as $index) {
+            if (isset($assigned[$index])) {
                 continue;
             }
+            $locator = $images[$index] ?? null;
+            $replacement = $legacy['catalog_reference_media'][$index] ?? null;
             $result['reference_materials'][] = ['id' => $index + 1, 'kind' => 'image',
-                'name' => $legacy['source_image_names'][$index] ?? ('参考图 ' . ($index + 1)),
-                'url' => $preview->url($locator, FileEnum::IMAGE_TYPE)];
+                'name' => $replacement['name'] ?? $legacy['source_image_names'][$index] ?? ('参考图 ' . ($index + 1)),
+                'url' => $replacement === null ? $preview->url(is_array($locator) ? $locator : null, FileEnum::IMAGE_TYPE) : self::url($replacement)];
         }
         return $result;
     }
@@ -307,8 +320,20 @@ final class MiniDramaPublishedTemplates
         $fileId = (int)($item['shared_cover_id'] ?? 0);
         if ($fileId > 0) {
             $tenant = $item['shared_tenant'];
-            $preview = new MiniDramaLegacyTemplateMedia($tenant, 0);
-            $url = $preview->url([$tenant === 0 ? 'platform_file_id' : 'file_id' => $fileId], FileEnum::IMAGE_TYPE);
+            if ($tenant === 0 || $tenant === (int)(request()->tenantId ?? 0)) {
+                try {
+                    $url = MiniDramaLibrary::sharedImageUrl($tenant, $fileId);
+                } catch (RuntimeException $error) {
+                    if (!in_array($error->getMessage(), ['PRIVATE_MEDIA_URL_INVALID', 'PRIVATE_MEDIA_URL_UNAVAILABLE',
+                        '素材存储缺少访问域名，请联系管理员'], true)) {
+                        throw $error;
+                    }
+                    $url = '';
+                }
+            } else {
+                $preview = new MiniDramaLegacyTemplateMedia($tenant, 0);
+                $url = $preview->url(['file_id' => $fileId], FileEnum::IMAGE_TYPE);
+            }
         } else {
             $url = self::url($item['images'][0] ?? null);
         }
@@ -362,8 +387,9 @@ final class MiniDramaPublishedTemplates
                 $source = $plan['references'][$id];
                 $kind = MiniDramaReferenceMaterials::FILE_KINDS[(int)$source['type']];
                 $bindings[MiniDramaMaterialMentions::FILE_LABELS[$kind]][$id] = [
-                    'id' => $copy, 'name' => $references[$copy]['name'],
+                    'id' => $copy, 'name' => $source['name'] ?? $references[$copy]['name'],
                 ];
+                $references[$copy]['name'] = $source['name'] ?? $references[$copy]['name'];
             }
             $shots = MiniDramaTemplates::shotDefaults($template, true);
             foreach ($shots as &$shot) {
@@ -382,7 +408,7 @@ final class MiniDramaPublishedTemplates
     private static function prepareItem(string $kind, int $tenant, int $user, array $item, array $files): array
     {
         if ($item['shared_tenant'] !== null) {
-            $shared = Db::name('minidrama_' . $kind)->where(['id' => $item['id'],
+            $shared = Db::name('minidrama_' . $kind)->where(['id' => $item['bound_id'] ?? $item['id'],
                 'tenant_id' => $item['shared_tenant'], 'user_id' => 0])->whereNull('delete_time')->field('id,name')->find();
             if ($shared === null) {
                 throw new InvalidArgumentException('模板关联的共享角色或商品已下架');
