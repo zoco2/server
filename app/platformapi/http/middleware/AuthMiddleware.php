@@ -111,9 +111,7 @@ class AuthMiddleware
         }
         $canSearchInviteTenants = $accessUri === 'merchant.invitecode/tenantchoices'
             && $canAssignInviteCodes;
-        $canChooseTemplateMaterials = $accessUri === 'minidrama.templateapproval/catalogmaterialchoices'
-            && in_array('minidrama.templateapproval/catalogsave', $AdminUris, true);
-        if ($canSearchInviteTenants || $canChooseTemplateMaterials || in_array($accessUri, $AdminUris)) {
+        if ($canSearchInviteTenants || in_array($accessUri, $AdminUris)) {
             return $next($request);
         }
         return JsonService::fail('权限不足，无法访问或操作');

@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace app\common\controller;
 
 use app\common\service\minidrama\MiniDramaLibrary;
-use app\common\service\minidrama\MiniDramaSharedMaterialAdmin;
 use app\common\service\minidrama\MiniDramaTemplateReview;
 use InvalidArgumentException;
 use think\response\Json;
@@ -35,13 +34,7 @@ trait MiniDramaTemplateAdminActions
     public function catalogDetail(): Json
     {
         return $this->templateResponse('GET', static fn(int $tenant, array $input): array =>
-            MiniDramaTemplateReview::catalogDetail($tenant, self::templateRequestId($input)));
-    }
-
-    public function catalogMaterialChoices(): Json
-    {
-        return $this->templateResponse('GET', static fn(int $tenant, array $input): array =>
-            MiniDramaSharedMaterialAdmin::choices(is_string($input['kind'] ?? null) ? $input['kind'] : '', $tenant, $input));
+            MiniDramaTemplateReview::catalogDetail($tenant, self::templateRequestId($input), $input));
     }
 
     public function catalogSave(): Json

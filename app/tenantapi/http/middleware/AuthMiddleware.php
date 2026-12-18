@@ -87,9 +87,7 @@ class AuthMiddleware
             $AdminUris = str_replace(['_', '-'], '', $AdminUris);
         }
 
-        $canChooseTemplateMaterials = $accessUri === 'minidrama.templateapproval/catalogmaterialchoices'
-            && in_array('minidrama.templateapproval/catalogsave', $AdminUris, true);
-        if ($canChooseTemplateMaterials || in_array($accessUri, $AdminUris)) {
+        if (in_array($accessUri, $AdminUris)) {
             return $next($request);
         }
         return JsonService::fail('权限不足，无法访问或操作');

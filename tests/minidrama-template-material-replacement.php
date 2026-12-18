@@ -196,10 +196,14 @@ try {
     $app->instance('request', $request);
     $request->adminInfo = ['admin_id' => 9, 'tenant_id' => 0];
     $platform = new PlatformController($app);
-    $request->setMethod('GET')->withGet(['kind' => 'role', 'keyword' => '新角色']);
-    $platformChoices = $platform->catalogMaterialChoices()->getData();
+    $request->setMethod('GET')->withGet(['id' => 1, 'material_kind' => 'role', 'keyword' => '新角色']);
+    $platformChoices = $platform->catalogDetail()->getData();
     check($platformChoices['code'] === 1 && array_column($platformChoices['data']['lists'], 'id') === [102],
-        '平台模板编辑器可检索平台公共角色');
+        '平台模板详情可检索平台公共角色');
+    $request->withGet(['id' => 2, 'material_kind' => 'role']);
+    check($platform->catalogDetail()->getData()['code'] === 0, '平台不能通过租户模板查询候选');
+    $request->withGet(['id' => 1, 'material_kind' => ['role']]);
+    check($platform->catalogDetail()->getData()['code'] === 0, '拒绝无效候选素材类型');
     $request->withGet(['id' => 1]);
     $before = array_column($platform->catalogDetail()->getData()['data']['material_slots'], null, 'key');
     check(array_keys($before) === ['role:101', 'role:107', 'product:215', 'material:31', 'material:32', 'material:33', 'material:34']
@@ -238,21 +242,23 @@ try {
     $request->tenantId = 7;
     $request->adminInfo = ['admin_id' => 9, 'tenant_id' => 7];
     $tenant = new TenantController($app);
-    $request->setMethod('GET')->withGet(['kind' => 'role']);
-    $tenantChoices = $tenant->catalogMaterialChoices()->getData();
+    $request->setMethod('GET')->withGet(['id' => 2, 'material_kind' => 'role']);
+    $tenantChoices = $tenant->catalogDetail()->getData();
     $choices = array_column($tenantChoices['data']['lists'], 'scope', 'id');
     check(($choices[103] ?? null) === 'tenant' && ($choices[102] ?? null) === 'platform' && !isset($choices[104]) && !isset($choices[105]),
         '租户仅可选择平台与本租户公共角色');
     class_alias(TemplateMaterialPermission::class, \app\common\cache\TenantAdminAuthCache::class);
     $request->adminInfo += ['root' => 0, 'login_ip' => $request->ip()];
     $request->controllerObject = $tenant;
-    $request->setController('minidrama.templateApproval')->setAction('catalogMaterialChoices');
+    $request->setController('minidrama.templateApproval')->setAction('catalogDetail');
     $auth = new \app\tenantapi\http\middleware\AuthMiddleware();
-    $lookup = fn() => $tenant->catalogMaterialChoices();
+    $lookup = fn() => $tenant->catalogDetail();
+    TemplateMaterialPermission::$allowed = ['minidrama.templateApproval/catalog'];
+    check($auth->handle($request, $lookup)->getData()['code'] === 0, '只有模板列表权限的管理员无法读取素材选项');
     TemplateMaterialPermission::$allowed = ['minidrama.templateApproval/catalogDetail'];
-    check($auth->handle($request, $lookup)->getData()['code'] === 0, '只有查看权限的管理员无法读取素材选项');
-    TemplateMaterialPermission::$allowed = ['minidrama.templateApproval/catalogSave'];
-    check($auth->handle($request, $lookup)->getData()['code'] === 1, '模板编辑权限可打开素材选择器');
+    check($auth->handle($request, $lookup)->getData()['code'] === 1, '既有模板详情权限允许读取素材候选');
+    $request->withGet(['id' => 1, 'material_kind' => 'role']);
+    check($auth->handle($request, $lookup)->getData()['code'] === 0, '租户不能通过范围外的模板查询候选');
     foreach ([['key' => 'role:101', 'item_id' => 104], ['key' => 'role:101', 'item_id' => 105],
         ['key' => 'material:31', 'file_id' => 841], ['key' => 'material:31', 'file_id' => 941]] as $invalid) {
         reject(fn() => Review::catalogSave(7, 2, array_replace($baseEdit, [

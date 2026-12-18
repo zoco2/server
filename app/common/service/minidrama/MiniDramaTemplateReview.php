@@ -51,9 +51,17 @@ final class MiniDramaTemplateReview
         return self::paginate($query, $input, static fn(array $row): array => self::describeCatalog($row, false));
     }
 
-    public static function catalogDetail(int $tenant, int $id): array
+    public static function catalogDetail(int $tenant, int $id, array $input = []): array
     {
-        return self::describeCatalog(self::catalogRow($tenant, $id), true);
+        $row = self::catalogRow($tenant, $id);
+        if (array_key_exists('material_kind', $input)) {
+            $kind = $input['material_kind'];
+            if (!is_string($kind)) {
+                throw new InvalidArgumentException('请选择角色或商品');
+            }
+            return MiniDramaSharedMaterialAdmin::choices($kind, $tenant, $input);
+        }
+        return self::describeCatalog($row, true);
     }
 
     public static function catalogSave(int $tenant, int $id, array $input): array
