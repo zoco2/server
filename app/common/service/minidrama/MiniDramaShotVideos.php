@@ -359,8 +359,8 @@ final class MiniDramaShotVideos
         }
         $dialogue = trim((string)$shot['dialogue']);
         $prompt = $dialogue === '' ? $visual : $visual . "\n台词：" . $dialogue;
-        if (mb_strlen($prompt, 'UTF-8') > 2000) {
-            throw new InvalidArgumentException('画面描述和台词合计最多 2000 字');
+        if (mb_strlen($prompt, 'UTF-8') > 5000) {
+            throw new InvalidArgumentException('画面描述和台词合计最多 5000 字');
         }
         return $prompt;
     }
