@@ -442,7 +442,7 @@ final class MiniDramaLibrary
         return $result;
     }
 
-    private static function sharedImageUrl(int $tenantId, int $fileId, ?int $signedUrlTtlSeconds): string
+    public static function sharedImageUrl(int $tenantId, int $fileId, ?int $signedUrlTtlSeconds = null): string
     {
         if ($tenantId === 0) {
             return (new MiniDramaLegacyTemplateMedia(0, 0))->url(['platform_file_id' => $fileId], FileEnum::IMAGE_TYPE, $signedUrlTtlSeconds);

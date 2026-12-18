@@ -60,6 +60,16 @@ class UploadController extends BaseAdminController
         }
     }
 
+    public function audio(): Json
+    {
+        try {
+            $result = UploadService::audio($this->request->post('cid', 0));
+            return $this->success('上传成功', $result);
+        } catch (Exception $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
+
     /**
      * @notes 上传文件
      * @return Json

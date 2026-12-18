@@ -26,9 +26,21 @@ final class MiniDramaSharedMaterialAdmin
 
     public static function lists(string $kind, int $tenant, array $input): array
     {
+        return self::page($kind, $tenant, $input, false);
+    }
+
+    public static function choices(string $kind, int $tenant, array $input): array
+    {
+        return self::page($kind, $tenant, $input, true);
+    }
+
+    private static function page(string $kind, int $tenant, array $input, bool $includePlatform): array
+    {
         $keyword = self::text($input['keyword'] ?? '', 120, '关键词');
-        $matchingItems = static function () use ($kind, $tenant, $keyword): Query {
-            $query = self::items($kind, $tenant);
+        $matchingItems = static function () use ($kind, $tenant, $keyword, $includePlatform): Query {
+            $query = $includePlatform
+                ? self::choiceRows(self::model($kind), $tenant)->whereNull('delete_time')
+                : self::items($kind, $tenant);
             if ($keyword !== '') {
                 $literal = strtr($keyword, ['!' => '!!', '%' => '!%', '_' => '!_']);
                 $query->whereRaw("name LIKE ? ESCAPE '!'", ['%' . $literal . '%']);
@@ -44,9 +56,10 @@ final class MiniDramaSharedMaterialAdmin
         $assets = self::activeAssets($kind, $tenant, array_map(
             static fn(MiniDramaModel $item): int => (int)$item['id'],
             $items
-        ));
+        ), $includePlatform);
         $lists = array_map(static fn(MiniDramaModel $item): array =>
-            self::describe($kind, $item, $assets[(int)$item['id']] ?? [], false), $items);
+            self::describe($kind, $item, $assets[(int)$item['id']] ?? [], false)
+            + ($includePlatform ? ['scope' => (int)$item['tenant_id'] === 0 ? 'platform' : 'tenant'] : []), $items);
         return ['lists' => $lists, 'count' => $count, 'page_no' => $page, 'page_size' => $size];
     }
 
@@ -250,16 +263,26 @@ final class MiniDramaSharedMaterialAdmin
         return self::sharedRows(MiniDramaAsset::class, $tenant)->where('target_kind', $kind)->where('file_id', '>', 0);
     }
 
-    private static function activeAssets(string $kind, int $tenant, array $itemIds): array
+    private static function activeAssets(string $kind, int $tenant, array $itemIds, bool $includePlatform = false): array
     {
         if ($itemIds === []) {
             return [];
         }
+        $query = $includePlatform
+            ? self::choiceRows(MiniDramaAsset::class, $tenant)->where('target_kind', $kind)->where('file_id', '>', 0)
+            : self::fileAssets($kind, $tenant);
         $grouped = [];
-        foreach (self::fileAssets($kind, $tenant)->whereIn('target_id', $itemIds)->whereNull('delete_time')->order('id')->select() as $asset) {
+        foreach ($query->whereIn('target_id', $itemIds)->whereNull('delete_time')->order('id')->select() as $asset) {
             $grouped[(int)$asset['target_id']][(int)$asset['id']] = $asset;
         }
         return $grouped;
+    }
+
+    private static function choiceRows(string $model, int $tenant): Query
+    {
+        self::assertTenant($tenant);
+        return $model::withoutGlobalScope(['tenantId'])->where('user_id', 0)
+            ->whereIn('tenant_id', $tenant === 0 ? [0] : [0, $tenant]);
     }
 
     private static function sharedRows(string $model, int $tenant): Query

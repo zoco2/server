@@ -80,7 +80,32 @@ final class MiniDramaTemplateMaterials
             }
         }
         $shared = (int)$template['tenant_id'] === 0 || (int)$template['user_id'] === 0;
-        return self::normalizeSlots($metadata['material_slots'] ?? [], $images, $shared ? $sharedIds : null);
+        $slots = $metadata['material_slots'] ?? [];
+        if ($shared && is_array($slots) && array_is_list($slots)) {
+            $tenant = (int)$template['tenant_id'];
+            foreach ($metadata['catalog_shared_materials'] ?? [] as $index => $binding) {
+                if (isset($slots[$index])) {
+                    $sharedIds[$index] = MiniDramaCatalogMaterials::legacyBinding($metadata, $index, $tenant)['id'];
+                }
+            }
+            if (!empty($metadata['catalog_reference_media'])) {
+                $images = array_replace($images, $metadata['catalog_reference_media']);
+                $assigned = [];
+                foreach ($slots as $slot) {
+                    foreach ($slot['image_indices'] ?? [] as $index) {
+                        $assigned[$index] = true;
+                    }
+                }
+                foreach ($images as $index => $locator) {
+                    if (is_array($locator) && !isset($assigned[$index])) {
+                        $name = MiniDramaMaterialMentions::name((string)($metadata['source_image_names'][$index] ?? ''));
+                        $name = $name === '' ? ('参考图 ' . ($index + 1)) : mb_substr($name, 0, 120);
+                        $slots[] = ['kind' => 'reference', 'name' => $name, 'image_indices' => [$index]];
+                    }
+                }
+            }
+        }
+        return self::normalizeSlots($slots, $images, $shared ? $sharedIds : null);
     }
 
     public static function prepare(int $user, int $templateId): array
@@ -107,14 +132,19 @@ final class MiniDramaTemplateMaterials
         foreach ($slots as $slot) {
             if (!$shared || $slot['kind'] === 'reference') {
                 foreach ($slot['image_indices'] as $index) {
-                    $copiedImages[$index] = $metadata['reference_images'][$index];
+                    $copiedImages[$index] = $metadata['reference_images'][$index] ?? null;
                 }
             }
         }
-        if ($ownerTenant !== 0 && $copiedImages !== []) {
-            self::verifiedLegacySource($tenant, $user, $shared, $metadata, $copiedImages);
+        $archived = $shared ? ($metadata['catalog_reference_media'] ?? []) : [];
+        $legacyImages = array_diff_key($copiedImages, $archived);
+        if ($ownerTenant !== 0 && $legacyImages !== []) {
+            self::verifiedLegacySource($tenant, $user, $shared, $metadata, $legacyImages);
         }
-        $files = self::copyImages($tenant, $user, $templateId, $ownerTenant, (int)($metadata['source_id'] ?? 0), $copiedImages);
+        $files = self::copyImages($tenant, $user, $templateId, $ownerTenant, (int)($metadata['source_id'] ?? 0), $legacyImages);
+        foreach (array_intersect_key($archived, $copiedImages) as $index => $source) {
+            $files[$index] = MiniDramaTemplatePublishedMedia::copyToUser($source, $tenant, $user);
+        }
 
         return Db::transaction(static function () use ($user, $tenant, $ownerTenant, $templateId, $template,
             $owner, $metadata, $slots, $files, $shared): array {
@@ -132,17 +162,25 @@ final class MiniDramaTemplateMaterials
             $references = [];
             $bindings = [];
             $slotBindings = [];
+            $typedSlots = [];
+            $names = (array)($metadata['source_image_names'] ?? []);
             foreach ($slots as $slotIndex => $slot) {
                 if ($slot['kind'] === 'reference') {
-                    $ids = [$files[$slot['image_indices'][0]]];
-                    $contents = MiniDramaReferenceMaterials::describe($user, $ids);
+                    $imageIndex = $slot['image_indices'][0];
+                    $id = $files[$imageIndex];
+                    $name = ($shared ? ($metadata['catalog_reference_media'][$imageIndex]['name'] ?? null) : null) ?? $slot['name'];
+                    $contents = MiniDramaReferenceMaterials::describe($user, [$id]);
                     if (count($contents) !== 1) throw new InvalidArgumentException('模板参考图不可用');
-                    $references[$ids[0]] = array_replace($contents[0], ['name' => $slot['name']]);
-                    $binding = ['label' => '图片', 'id' => $ids[0], 'name' => $slot['name']];
+                    $references[$id] = array_replace($contents[0], ['name' => $name]);
+                    $binding = ['label' => '图片', 'id' => $id, 'name' => $name];
                 } else {
-                    $item = $shared ? self::sharedItem($slot['kind'], $ownerTenant, $metadata['shared_material_ids'][$slotIndex])
-                        : self::library($slot['kind'], $user, $tenant, $slot['name'],
-                        array_map(static fn(int $index): int => $files[$index], $slot['image_indices']));
+                    if ($shared) {
+                        $chosen = MiniDramaCatalogMaterials::legacyBinding($metadata, $slotIndex, $ownerTenant);
+                        $item = self::sharedItem($slot['kind'], $chosen['tenant_id'], $chosen['id']);
+                    } else {
+                        $item = self::library($slot['kind'], $user, $tenant, $slot['name'],
+                            array_map(static fn(int $index): int => $files[$index], $slot['image_indices']));
+                    }
                     $id = (int)$item['id'];
                     if ($slot['kind'] === 'product') {
                         $productId = $id;
@@ -150,25 +188,35 @@ final class MiniDramaTemplateMaterials
                         $roleIds[] = $id;
                     }
                     $binding = ['label' => $slot['kind'] === 'product' ? '商品' : '角色', 'id' => $id, 'name' => $item['name']];
+                    $originalId = (int)($metadata['shared_material_ids'][$slotIndex] ?? 0);
+                    if ($shared && $originalId > 0) {
+                        $typedSlots[$binding['label']][$originalId][] = $slotIndex;
+                    }
                 }
                 foreach ($slot['image_indices'] as $index) {
                     $bindings[$index] = $binding;
+                    if ($shared && (isset($metadata['catalog_shared_materials'][$slotIndex]) || isset($metadata['catalog_reference_media'][$index]))) {
+                        $names[$index] = ['original' => $names[$index] ?? '', 'replacement' => MiniDramaMaterialMentions::name($binding['name'])];
+                    }
                 }
                 $slotBindings[$slotIndex] = $binding;
             }
-
-            $names = (array)($metadata['source_image_names'] ?? []);
             $scriptIndices = [];
-            $scriptText = self::rewrite((string)$template['script_template'], $bindings, $names, $scriptIndices);
+            $scriptSlots = [];
+            $scriptText = self::rewrite((string)$template['script_template'], $bindings, $names, $scriptIndices, $typedSlots, $slotBindings, $scriptSlots);
             $shots = [];
             foreach (MiniDramaTemplates::shotDefaults($template) as $shot) {
                 $indices = self::originalShotIndices($metadata, $shot['key']);
-                $shot['prompt_template'] = self::rewrite((string)$shot['prompt_template'], $bindings, $names, $indices);
-                $shot['dialogue'] = self::rewrite((string)$shot['dialogue'], $bindings, $names, $indices);
+                $mentionedSlots = [];
+                $shot['prompt_template'] = self::rewrite((string)$shot['prompt_template'], $bindings, $names, $indices, $typedSlots, $slotBindings, $mentionedSlots);
+                $shot['dialogue'] = self::rewrite((string)$shot['dialogue'], $bindings, $names, $indices, $typedSlots, $slotBindings, $mentionedSlots);
                 $shot['role_ids'] = [];
                 $shot['use_product'] = false;
                 $shot['reference_file_ids'] = [];
                 $shotBindings = self::shotSlotBindings($metadata, $shot['key'], $slotBindings);
+                foreach (array_unique($mentionedSlots) as $slotIndex) {
+                    $shotBindings[] = $slotBindings[$slotIndex];
+                }
                 foreach (array_unique($indices) as $index) {
                     if (isset($bindings[$index])) {
                         $shotBindings[] = $bindings[$index];
@@ -282,18 +330,38 @@ final class MiniDramaTemplateMaterials
         return $existing;
     }
 
-    private static function rewrite(string $text, array $bindings, array $names, array &$indices): string
-    {
-        return preg_replace_callback('/@图片「([1-9]\d*)·([^」\r\n]+)」/u', static function (array $match) use ($bindings, $names, &$indices): string {
-            $index = (int)$match[1] - 1;
-            $binding = $bindings[$index] ?? null;
-            $original = $names[$index] ?? '';
-            if ($binding === null || ($original !== '' ? $original !== $match[2] : !in_array($index, $indices, true))) {
-                return $match[0];
+    private static function rewrite(
+        string $text,
+        array $bindings,
+        array $names,
+        array &$indices,
+        array $typedSlots,
+        array $slotBindings,
+        array &$mentionedSlots
+    ): string {
+        return preg_replace_callback(MiniDramaMaterialMentions::PATTERN, static function (array $match) use (
+            $bindings, $names, &$indices, $typedSlots, $slotBindings, &$mentionedSlots
+        ): string {
+            if ($match[1] !== '图片') {
+                $matches = $typedSlots[$match[1]][$match[2]] ?? [];
+                if (count($matches) !== 1) {
+                    return $match[0];
+                }
+                $mentionedSlots[] = $matches[0];
+                $binding = $slotBindings[$matches[0]];
+            } else {
+                $index = (int)$match[2] - 1;
+                $binding = $bindings[$index] ?? null;
+                $aliases = $names[$index] ?? '';
+                $original = is_array($aliases) ? $aliases['original'] : $aliases;
+                $matchesOriginal = $original !== '' ? $original === $match[3] : in_array($index, $indices, true);
+                $matchesReplacement = is_array($aliases) && $aliases['replacement'] === MiniDramaMaterialMentions::name($match[3]);
+                if ($binding === null || (!$matchesOriginal && !$matchesReplacement)) {
+                    return $match[0];
+                }
+                $indices[] = $index;
             }
-            $indices[] = $index;
-            $name = str_replace(["\r", "\n", '「', '」'], ' ', $binding['name']);
-            return '@' . $binding['label'] . '「' . $binding['id'] . '·' . $name . '」';
+            return MiniDramaMaterialMentions::token($binding['label'], $binding['id'], $binding['name']);
         }, $text) ?? $text;
     }
 }

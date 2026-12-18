@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
-use app\common\model\minidrama\MiniDramaTemplate;
 use InvalidArgumentException;
 
 final class MiniDramaCatalogGeneration
@@ -12,40 +11,10 @@ final class MiniDramaCatalogGeneration
     public static function items(array $row): array
     {
         $schema = json_decode($row['form_schema_json'], true, flags: JSON_THROW_ON_ERROR);
-        $plan = MiniDramaPublishedTemplates::metadata(new MiniDramaTemplate($row));
-        $items = [];
-        if ($plan !== null) {
-            foreach ($plan['roles'] as $role) {
-                $items['role:' . $role['id']] = $role['name'];
-            }
-            if ($plan['product'] !== null) {
-                $items['product:' . $plan['product']['id']] = $plan['product']['name'];
-            }
-            foreach ($plan['references'] as $id => $source) {
-                $items['material:' . $id] = $source['name'];
-            }
-        } else {
-            $legacy = $schema['legacy_template'] ?? [];
-            $assigned = [];
-            foreach ($legacy['material_slots'] ?? [] as $index => $slot) {
-                $kind = $slot['kind'] ?? '';
-                if (in_array($kind, ['role', 'product'], true)) {
-                    $items[$kind . ':' . ($index + 1)] = $slot['name'] ?? '';
-                    foreach ($slot['image_indices'] ?? [] as $imageIndex) {
-                        $assigned[$imageIndex] = true;
-                    }
-                }
-            }
-            foreach ($legacy['reference_images'] ?? [] as $index => $locator) {
-                if (!isset($assigned[$index]) && is_array($locator)) {
-                    $items['material:' . ($index + 1)] = $legacy['source_image_names'][$index] ?? ('参考图 ' . ($index + 1));
-                }
-            }
-        }
         $result = [];
-        foreach ($items as $key => $name) {
+        foreach (MiniDramaCatalogMaterials::definitions($row) as $key => $item) {
             $settings = $schema['catalog_generation'][$key] ?? [];
-            $result[] = ['key' => $key, 'name' => $name, 'model' => $settings['model'] ?? '',
+            $result[] = ['key' => $key, 'name' => $item['name'], 'model' => $settings['model'] ?? '',
                 'prompt_template' => $settings['prompt_template'] ?? ''];
         }
         return $result;
