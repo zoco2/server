@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace app\api\controller;
 
+use app\common\enum\FileEnum;
 use app\common\service\DefaultWorkGroup;
+use app\common\service\WorkspaceAssetService;
 use InvalidArgumentException;
 use think\facade\Db;
 
@@ -65,6 +67,68 @@ final class WorkGroupController extends BaseApiController
         $now = time();
         $id = Db::name('work_group')->insertGetId($scope + $group + ['create_time' => $now, 'update_time' => $now]);
         return $this->data(['id' => (int)$id] + $group);
+    }
+
+    public function moveVideo()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+
+        $input = $this->request->post(false);
+        $idOptions = ['options' => ['min_range' => 0, 'max_range' => 4294967295]];
+        $from = filter_var($input['from_group_id'] ?? null, FILTER_VALIDATE_INT, $idOptions);
+        $to = filter_var($input['to_group_id'] ?? null, FILTER_VALIDATE_INT, $idOptions);
+        $ref = $input['ref'] ?? null;
+        if ($from === false || $to === false || $from === $to || !is_string($ref)
+            || !preg_match('/^(?:smart_edit:task:|upload:result:)[1-9][0-9]{0,9}$/D', $ref)) {
+            return $this->fail('请选择成片和不同的目标分组');
+        }
+
+        try {
+            $scope = $this->scope('video');
+            $tenant = $scope['tenant_id'];
+            $user = $scope['user_id'];
+            $asset = WorkspaceAssetService::visibleAsset($tenant, $user, $ref);
+            $raw = $asset['raw'] ?? [];
+            if ($asset === null || ($asset['source'] === 'upload' && (
+                empty($raw['finished_upload']) || ($raw['type'] !== FileEnum::VIDEO_TYPE
+                    && !($raw['type'] === FileEnum::FILE_TYPE && str_ends_with(strtolower($raw['uri']), '.webm')))
+            ))) {
+                throw new InvalidArgumentException('成片不存在或不可用');
+            }
+
+            Db::transaction(static function () use ($scope, $from, $to, $ref, $raw): void {
+                $ids = array_filter([$from, $to]);
+                sort($ids, SORT_NUMERIC);
+                foreach ($ids as $id) {
+                    if (!Db::name('work_group')->where($scope + ['id' => $id])
+                        ->whereNull('delete_time')->lock(true)->find()) {
+                        throw new InvalidArgumentException('成片组不存在或不可用');
+                    }
+                }
+
+                $identity = $scope + ['source_ref' => $ref];
+                $row = Db::name('work_item')->where($identity)->lock(true)->find();
+                if (($row && $row['delete_time'] !== null) || (int)($row['group_id'] ?? 0) !== $from) {
+                    throw new InvalidArgumentException('成片已不在原分组，请刷新后重试');
+                }
+
+                $now = time();
+                $update = ['group_id' => $to, 'update_time' => $now];
+                if ($row) {
+                    Db::name('work_item')->where($identity)->update($update);
+                } else {
+                    Db::name('work_item')->insert($identity + $update + [
+                        'title' => mb_substr((string)($raw['title'] ?? ''), 0, 255),
+                        'create_time' => $now,
+                    ]);
+                }
+            });
+        } catch (InvalidArgumentException $e) {
+            return $this->fail($e->getMessage());
+        }
+        return $this->data(['moved' => true]);
     }
 
     /** 返回本次查询的作品中需要从默认分组排除的引用。历史作品没有 work_item 行。 */
