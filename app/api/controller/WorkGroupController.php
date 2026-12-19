@@ -81,7 +81,7 @@ final class WorkGroupController extends BaseApiController
         $to = filter_var($input['to_group_id'] ?? null, FILTER_VALIDATE_INT, $idOptions);
         $ref = $input['ref'] ?? null;
         if ($from === false || $to === false || $from === $to || !is_string($ref)
-            || !preg_match('/^(?:smart_edit:task:|upload:result:)[1-9][0-9]{0,9}$/D', $ref)) {
+            || !preg_match('/^(?:smart_edit:task:|(?:upload|digital_human|image_human|pic_lipsync):result:)[1-9][0-9]{0,9}$/D', $ref)) {
             return $this->fail('请选择成片和不同的目标分组');
         }
 
@@ -91,7 +91,8 @@ final class WorkGroupController extends BaseApiController
             $user = $scope['user_id'];
             $asset = WorkspaceAssetService::visibleAsset($tenant, $user, $ref);
             $raw = $asset['raw'] ?? [];
-            if ($asset === null || ($asset['source'] === 'upload' && (
+            if ($asset === null || (!in_array($asset['source'], ['upload', 'smart_edit'], true) && empty($raw['video_url']))
+                || ($asset['source'] === 'upload' && (
                 empty($raw['finished_upload']) || ($raw['type'] !== FileEnum::VIDEO_TYPE
                     && !($raw['type'] === FileEnum::FILE_TYPE && str_ends_with(strtolower($raw['uri']), '.webm')))
             ))) {

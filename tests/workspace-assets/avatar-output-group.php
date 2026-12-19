@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use app\common\service\AvatarOutputGroupService as Groups;
+use app\api\controller\WorkGroupController;
 use app\common\service\WorkspaceAssetService as Library;
 use think\facade\Db;
 
@@ -70,5 +71,19 @@ Db::name('image_human_result')->where('id', 1)->update(['delete_time' => 1]);
 verify(Library::groupedAvatarVideos(2, 7, 10, 1, 2)['count'] === 1, 'hidden and deleted results are excluded');
 Groups::register(14, 'digital_human', $task, 2);
 verify(Db::name('work_item')->count() === 3, 'no membership is created for a removed group');
+
+Db::name('work_group')->insert(['id' => 15, 'tenant_id' => 2, 'user_id' => 7, 'type' => 'video']);
+$request = new \app\Request();
+$request->withServer(['REQUEST_METHOD' => 'POST'])->withPost([
+    'ref' => 'digital_human:result:1', 'from_group_id' => 10, 'to_group_id' => 15,
+]);
+$request->tenantId = 2;
+$request->userId = 7;
+$request->userInfo = ['tenant_id' => 2, 'user_id' => 7];
+$app->instance('request', $request);
+verify((new WorkGroupController($app))->moveVideo()->getData()['code'] === 1, 'move an existing avatar video');
+verify(Library::groupedAvatarVideos(2, 7, 10, 1, 2)['count'] === 0, 'avatar video leaves its old group');
+verify(array_column(Library::groupedAvatarVideos(2, 7, 15, 1, 2)['lists'], 'ref') === ['digital_human:result:1'],
+    'avatar video appears in its new group');
 
 echo "PASS: avatar output groups, pagination and account isolation\n";
