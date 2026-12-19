@@ -28,7 +28,8 @@ class MallController extends BaseAdminController
                 (int)$this->adminInfo['tenant_id'],
                 $this->adminId,
                 4,
-                (int)$this->request->post('package_id', 0)
+                (int)$this->request->post('package_id', 0),
+                $this->request->post('amount')
             );
             return $this->success('创建成功', $result);
         } catch (Exception $e) {
