@@ -207,6 +207,7 @@ class AliPayService extends BasePayService
                     if ($order->isEmpty() || $order->pay_status == PayEnum::ISPAID) {
                         return true;
                     }
+                    PaymentAmount::checkAlipay($order['order_amount'], $data['total_amount'] ?? null);
                     $result = PayNotifyLogic::handle('tenant_power', $data['out_trade_no'], $extra);
                     if (true !== $result) {
                         throw new \Exception((string)$result);

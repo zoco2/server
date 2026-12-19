@@ -171,13 +171,13 @@ class TenantPowerMallService
     {
         if ($packageId === 0 && $amount !== null) {
             if (!is_string($amount) || !preg_match('/\A(?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?\z/', $amount)) {
-                throw new RuntimeException('充值金额须在 0.01 至 999999.99 元之间，最多两位小数');
+                throw new RuntimeException('充值金额须在 1 至 100000 元之间，最多两位小数');
             }
             [$yuan, $fraction] = array_pad(explode('.', $amount, 2), 2, '');
             $fraction = str_pad($fraction, 2, '0');
             $points = (int)$yuan * 100 + (int)$fraction;
-            if ($points === 0) {
-                throw new RuntimeException('充值金额至少为 0.01 元');
+            if ($points < 100 || $points > 10000000) {
+                throw new RuntimeException('充值金额须在 1 至 100000 元之间');
             }
             $package = [
                 'id' => 0,

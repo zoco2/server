@@ -54,7 +54,7 @@ class TenantPowerPaymentReconcileService
         }
 
         self::assertSameOrder($paySn, (string)($response['out_trade_no'] ?? ''));
-        self::assertSameAmount((float)$order['order_amount'], ((float)($response['amount']['total'] ?? -1)) / 100);
+        PaymentAmount::checkWechat($order['order_amount'], $response['amount']['total'] ?? null);
         $transactionId = trim((string)($response['transaction_id'] ?? ''));
         if ($transactionId === '') {
             throw new RuntimeException('微信支付交易号为空');
@@ -73,7 +73,7 @@ class TenantPowerPaymentReconcileService
         }
 
         self::assertSameOrder((string)$order['order_sn'], (string)($response->outTradeNo ?? ''));
-        self::assertSameAmount((float)$order['order_amount'], (float)($response->totalAmount ?? -1));
+        PaymentAmount::checkAlipay($order['order_amount'], $response->totalAmount ?? null);
         $transactionId = trim((string)($response->tradeNo ?? ''));
         if ($transactionId === '') {
             throw new RuntimeException('支付宝交易号为空');
@@ -86,13 +86,6 @@ class TenantPowerPaymentReconcileService
     {
         if ($actual === '' || !hash_equals($expected, $actual)) {
             throw new RuntimeException('支付平台返回的商户订单号不匹配');
-        }
-    }
-
-    private static function assertSameAmount(float $expected, float $actual): void
-    {
-        if ((int)round($expected * 100) !== (int)round($actual * 100)) {
-            throw new RuntimeException('支付平台返回的订单金额不匹配');
         }
     }
 }
