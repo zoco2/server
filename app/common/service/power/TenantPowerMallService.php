@@ -17,6 +17,7 @@ class TenantPowerMallService
     public const FROM = 'tenant_power';
     public const PACKAGE_MEMBER = 'member';
     public const PACKAGE_POINTS = 'points';
+    private const CUSTOM_RECHARGE = 'custom';
     public const STATUS_DISABLED = 0;
     public const STATUS_ENABLED = 1;
     public const BUCKET_ACTIVE = 1;
@@ -166,11 +167,31 @@ class TenantPowerMallService
         ];
     }
 
-    public static function createOrder(int $tenantId, int $adminId, int $terminal, int $packageId): array
+    public static function createOrder(int $tenantId, int $adminId, int $terminal, int $packageId, $amount = null): array
     {
-        $package = TenantPowerPackage::where(['id' => $packageId, 'status' => self::STATUS_ENABLED])->findOrEmpty();
-        if ($package->isEmpty()) {
-            throw new RuntimeException('算力套餐不存在或已下架');
+        if ($packageId === 0 && $amount !== null) {
+            if (!is_string($amount) || !preg_match('/\A(?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?\z/', $amount)) {
+                throw new RuntimeException('充值金额须在 1 至 100000 元之间，最多两位小数');
+            }
+            [$yuan, $fraction] = array_pad(explode('.', $amount, 2), 2, '');
+            $fraction = str_pad($fraction, 2, '0');
+            $points = (int)$yuan * 100 + (int)$fraction;
+            if ($points < 100 || $points > 10000000) {
+                throw new RuntimeException('充值金额须在 1 至 100000 元之间');
+            }
+            $package = [
+                'id' => 0,
+                'type' => self::CUSTOM_RECHARGE,
+                'name' => '自定义充值',
+                'duration_months' => 0,
+                'amount' => $yuan . '.' . $fraction,
+                'points' => $points . '.00',
+            ];
+        } else {
+            $package = TenantPowerPackage::where(['id' => $packageId, 'status' => self::STATUS_ENABLED])->findOrEmpty();
+            if ($package->isEmpty()) {
+                throw new RuntimeException('算力套餐不存在或已下架');
+            }
         }
         $orderSn = \app\common\service\pay\CashCheckoutService::number('tenant_power');
         $expireTime = self::calcExpireTime((string)$package['type'], (int)$package['duration_months']);
@@ -306,7 +327,10 @@ class TenantPowerMallService
 
     public static function formatOrder(array $order): array
     {
-        $order['package_type_text'] = self::packageTypes()[$order['package_type'] ?? ''] ?? '';
+        $type = $order['package_type'] ?? '';
+        $order['package_type_text'] = $type === self::CUSTOM_RECHARGE
+            ? '自定义充值'
+            : (self::packageTypes()[$type] ?? '');
         $order['pay_way_text'] = PayEnum::getPayDesc($order['pay_way'] ?? 0);
         $order['pay_status_text'] = PayEnum::getPayStatusDesc($order['pay_status'] ?? 0);
         $order['expire_time_text'] = empty($order['expire_time']) ? '永久有效' : date('Y-m-d H:i:s', (int)$order['expire_time']);
@@ -361,7 +385,8 @@ class TenantPowerMallService
             'create_time' => time(),
             'update_time' => time(),
         ]);
-        self::pointLog($tenantId, 'package_recharge', 1, $points, (float)$tenant['point_balance'], $orderSn, '购买算力套餐到账', [
+        $remark = $packageType === self::CUSTOM_RECHARGE ? '自定义充值到账' : '购买算力套餐到账';
+        self::pointLog($tenantId, 'package_recharge', 1, $points, (float)$tenant['point_balance'], $orderSn, $remark, [
             'bucket_id' => (int)$bucket['id'],
             'package_name' => $packageName,
             'package_type' => $packageType,

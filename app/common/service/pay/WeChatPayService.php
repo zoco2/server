@@ -168,7 +168,7 @@ class WeChatPayService extends BasePayService
             "out_trade_no" => $order['pay_sn'],
             "notify_url" => $this->config['notify_url'],
             "amount" => [
-                "total" => intval($order['order_amount'] * 100),
+                "total" => PaymentAmount::cents($order['order_amount']),
             ],
             "payer" => [
                 "openid" => $this->auth['openid']
@@ -202,7 +202,7 @@ class WeChatPayService extends BasePayService
             'out_trade_no' => $order['pay_sn'],
             'notify_url' => $this->config['notify_url'],
             'amount' => [
-                'total' => intval($order['order_amount'] * 100),
+                'total' => PaymentAmount::cents($order['order_amount']),
             ],
             'attach' => $from
         ]);
@@ -232,7 +232,7 @@ class WeChatPayService extends BasePayService
             'out_trade_no' => $order['pay_sn'],
             'notify_url' => $this->config['notify_url'],
             'amount' => [
-                'total' => intval($order['order_amount'] * 100),
+                'total' => PaymentAmount::cents($order['order_amount']),
             ],
             'attach' => $from
         ]);
@@ -268,7 +268,7 @@ class WeChatPayService extends BasePayService
             'out_trade_no' => $order['pay_sn'],
             'notify_url' => $this->config['notify_url'],
             'amount' => [
-                'total' => intval(strval($order['order_amount'] * 100)),
+                'total' => PaymentAmount::cents($order['order_amount']),
             ],
             'attach' => $from,
             'scene_info' => [
@@ -468,6 +468,7 @@ class WeChatPayService extends BasePayService
                         if($order->isEmpty() || $order->pay_status == PayEnum::ISPAID) {
                             return true;
                         }
+                        PaymentAmount::checkWechat($order['order_amount'], $message['amount']['total'] ?? null);
                         $result = PayNotifyLogic::handle('tenant_power', $message['out_trade_no'], $extra);
                         if (true !== $result) {
                             throw new \Exception((string)$result);
