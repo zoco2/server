@@ -71,4 +71,52 @@ verify(Library::groupedAvatarVideos(2, 7, 10, 1, 2)['count'] === 1, 'hidden and 
 Groups::register(14, 'digital_human', $task, 2);
 verify(Db::name('work_item')->count() === 3, 'no membership is created for a removed group');
 
-echo "PASS: avatar output groups, pagination and account isolation\n";
+Db::execute("INSERT INTO la_work_group VALUES (20,2,7,'finished_image',NULL),(21,2,7,'copy',NULL),(22,2,7,'topic',NULL)");
+Db::execute('CREATE TABLE la_tenant(id INTEGER PRIMARY KEY,sn TEXT,tactics INTEGER,delete_time INTEGER)');
+Db::execute("INSERT INTO la_tenant VALUES (2,'shared',0,NULL)");
+foreach (['copy', 'topic'] as $type) {
+    Db::execute("CREATE TABLE la_merchant_{$type}(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,name TEXT,delete_time INTEGER)");
+    Db::execute("INSERT INTO la_merchant_{$type} VALUES (1,2,7,'Text',NULL)");
+}
+Db::execute('CREATE TABLE la_aigc_image_task(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,title TEXT,delete_time INTEGER)');
+Db::execute('CREATE TABLE la_aigc_image_result(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,task_id INTEGER,
+    image_uri TEXT,storage_engine TEXT,storage_domain TEXT,delete_time INTEGER)');
+Db::execute("INSERT INTO la_aigc_image_task VALUES (1,2,7,'Image',0)");
+Db::execute("INSERT INTO la_aigc_image_result VALUES (1,2,7,1,'image.webp','local','https://assets.example',0)");
+
+function groupRequest(\think\App $app, string $action, string $method, array $params): array
+{
+    $request = new \app\Request();
+    $request->withServer(['REQUEST_METHOD' => $method])->withPost($params)->withGet($params);
+    $request->tenantId = 2;
+    $request->userId = 7;
+    $request->userInfo = ['tenant_id' => 2, 'user_id' => 7];
+    $app->instance('request', $request);
+    return (new \app\api\controller\WorkGroupController($app))->$action()->getData();
+}
+
+foreach (['finished_image' => ['image:result:1', 20], 'copy' => ['merchant_copy:1', 21], 'topic' => ['merchant_topic:1', 22]]
+    as $type => [$ref, $group]) {
+    $move = ['type' => $type, 'ref' => $ref, 'from_group_id' => 0, 'to_group_id' => $group];
+    $response = groupRequest($app, 'move', 'POST', $move);
+    verify($response['code'] === 1, "move {$type} into custom group: " . $response['msg']);
+    $identity = ['tenant_id' => 2, 'user_id' => 7, 'type' => $type, 'source_ref' => $ref];
+    verify((int)Db::name('work_item')->where($identity)->value('group_id') === $group, "persist {$type} group");
+    if ($type === 'finished_image') {
+        $list = groupRequest($app, 'groupedImages', 'GET', ['group_id' => $group]);
+        verify(array_column($list['data']['lists'], 'ref') === [$ref], 'moved image appears in custom group');
+    }
+    verify(groupRequest($app, 'move', 'POST', ['from_group_id' => $group, 'to_group_id' => 0] + $move)['code'] === 1,
+        "move {$type} back to default group");
+    verify((int)Db::name('work_item')->where($identity)->value('group_id') === 0, "remove {$type} from custom group");
+}
+
+Db::name('work_group')->insert(['id' => 23, 'tenant_id' => 2, 'user_id' => 7, 'type' => 'video']);
+verify(groupRequest($app, 'moveVideo', 'POST', [
+    'ref' => 'digital_human:result:1', 'from_group_id' => 10, 'to_group_id' => 23,
+])['code'] === 1, 'move an existing avatar video');
+verify(Library::groupedAvatarVideos(2, 7, 10, 1, 2)['count'] === 0, 'avatar video leaves its old group');
+verify(array_column(Library::groupedAvatarVideos(2, 7, 23, 1, 2)['lists'], 'ref') === ['digital_human:result:1'],
+    'avatar video appears in its new group');
+
+echo "PASS: avatar output groups, pagination, account isolation and work item moves\n";
