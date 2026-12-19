@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use app\api\controller\WorkspaceAssetController;
+use app\api\controller\WorkGroupController;
 use app\common\service\WorkspaceAssetService;
 use think\db\BaseQuery;
 use think\facade\Db;
@@ -49,12 +50,15 @@ function libraryCall(string $action, array $params = [], int $tenant = 2, int $u
 {
     global $app;
     $request = new \app\Request();
-    $request->withServer(['REQUEST_METHOD' => $action === 'update' ? 'POST' : 'GET'])
+    $request->withServer(['REQUEST_METHOD' => in_array($action, ['update', 'moveVideo'], true) ? 'POST' : 'GET'])
         ->withGet($params)->withPost($params);
     $request->tenantId = $tenant;
     $request->userId = $user;
     $request->userInfo = ['tenant_id' => $tenant, 'user_id' => $user];
     $app->instance('request', $request);
+    if ($action === 'moveVideo') {
+        return (new WorkGroupController($app))->moveVideo()->getData();
+    }
     return (new WorkspaceAssetController($app))->$action()->getData();
 }
 
@@ -90,7 +94,7 @@ foreach ([6=>'hidden_at',7=>'trashed_at'] as $id=>$flag) {
 }
 
 Db::execute('CREATE TABLE la_work_group(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,type TEXT,delete_time INTEGER)');
-Db::execute('CREATE TABLE la_work_item(tenant_id INTEGER,user_id INTEGER,type TEXT,group_id INTEGER,source_ref TEXT,delete_time INTEGER)');
+Db::execute('CREATE TABLE la_work_item(tenant_id INTEGER,user_id INTEGER,type TEXT,group_id INTEGER,source_ref TEXT,title TEXT,create_time INTEGER,update_time INTEGER,delete_time INTEGER)');
 Db::execute("INSERT INTO la_work_group VALUES (10,2,7,'video',NULL),(11,1,7,'video',NULL),(12,2,7,'video',77),(13,2,7,'copy',NULL)");
 foreach ([1,2,6,7,8] as $taskId) {
     Db::name('work_item')->insert([
@@ -105,6 +109,14 @@ foreach ([11,12,13,'invalid',-1] as $invalidGroup) {
     verify(libraryCall('smartEdit',['work_group_id'=>$invalidGroup])['code'] !== 1, 'reject unavailable group');
 }
 verify(libraryCall('smartEdit',['work_group_id'=>10],2,9)['code'] !== 1, 'reject another user group');
+
+$move = ['ref'=>'smart_edit:task:1','from_group_id'=>10,'to_group_id'=>0];
+verify(libraryCall('moveVideo', ['to_group_id'=>11] + $move)['code'] !== 1, 'reject moving to another tenant group');
+verify(libraryCall('moveVideo', $move)['code'] === 1, 'move a grouped video to the default group');
+verify(listPage(['work_group_id'=>10])['count'] === 0, 'moved video is excluded from the original group');
+verify(listPage(['work_group_id'=>0])['lists'][0]['ref'] === $move['ref'], 'moved video appears in the target group');
+verify(libraryCall('moveVideo', $move)['code'] !== 1, 'reject moving a video from a stale source group');
+verify(libraryCall('moveVideo', ['from_group_id'=>0,'to_group_id'=>10] + $move)['code'] === 1, 'move back from the default group');
 
 $page = listPage(['page_size'=>1]);
 verify($page['count'] === 2 && $page['has_more'] && $page['lists'][0]['ref'] === 'smart_edit:task:8', 'visibility before pagination');
