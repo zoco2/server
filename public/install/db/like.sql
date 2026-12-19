@@ -15399,3 +15399,11 @@ CREATE TABLE IF NOT EXISTS `la_merchant_impersonation` (
     UNIQUE KEY `uk_session_hash` (`session_hash`),
     KEY `idx_tenant_admin_time` (`tenant_id`, `admin_id`, `create_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='商家代运营票据和临时会话';
+
+CREATE TABLE IF NOT EXISTS `la_default_work_group` (
+  `tenant_id` INT UNSIGNED NOT NULL,
+  `user_id` INT UNSIGNED NOT NULL,
+  `type` ENUM('video', 'finished_image', 'copy', 'topic') NOT NULL,
+  `max_uses` INT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (`tenant_id`, `user_id`, `type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

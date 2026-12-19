@@ -32,7 +32,8 @@ final class WorkGroupController extends BaseApiController
             $groups[$index]['id'] = (int)$group['id'];
             $groups[$index]['max_uses'] = (int)$group['max_uses'];
         }
-        array_unshift($groups, ['id' => 0, 'type' => $scope['type'], 'name' => DefaultWorkGroup::NAME, 'max_uses' => 0]);
+        array_unshift($groups, ['id' => 0, 'type' => $scope['type'], 'name' => DefaultWorkGroup::NAME,
+            'max_uses' => DefaultWorkGroup::maxUses($scope)]);
         return $this->data(['lists' => $groups, 'count' => count($groups)]);
     }
 
@@ -67,6 +68,45 @@ final class WorkGroupController extends BaseApiController
         $now = time();
         $id = Db::name('work_group')->insertGetId($scope + $group + ['create_time' => $now, 'update_time' => $now]);
         return $this->data(['id' => (int)$id] + $group);
+    }
+
+    public function update()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+        $input = $this->request->post(false);
+        try {
+            $scope = $this->scope($input['type'] ?? null);
+            $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+            $limit = filter_var($input['max_uses'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 4294967295]]);
+            if ($id === false || $limit === false) {
+                throw new InvalidArgumentException('分组编号或使用次数无效');
+            }
+            $value = $input['name'] ?? null;
+            $name = is_string($value) ? preg_replace('/^\s+|\s+$/u', '', $value) : null;
+            if ($id === 0) {
+                if (array_key_exists('name', $input) && $name !== DefaultWorkGroup::NAME) {
+                    throw new InvalidArgumentException('默认分组名称不可修改');
+                }
+                $name = DefaultWorkGroup::NAME;
+                DefaultWorkGroup::saveMaxUses($scope, $limit);
+            } else {
+                if ($name === null || $name === '' || mb_strlen($name, 'UTF-8') > 100 || $name === DefaultWorkGroup::NAME) {
+                    throw new InvalidArgumentException('请输入 1 到 100 字的自定义分组名称');
+                }
+                Db::transaction(static function () use ($scope, $id, $name, $limit): void {
+                    $query = Db::name('work_group')->where($scope)->where('id', $id)->whereNull('delete_time');
+                    if (!(clone $query)->lock(true)->find()) {
+                        throw new InvalidArgumentException('所选分组不存在或已删除');
+                    }
+                    $query->update(['name' => $name, 'max_uses' => $limit, 'update_time' => time()]);
+                });
+            }
+        } catch (InvalidArgumentException $e) {
+            return $this->fail($e->getMessage());
+        }
+        return $this->data(['id' => $id, 'type' => $scope['type'], 'name' => $name, 'max_uses' => $limit]);
     }
 
     public function moveVideo()
