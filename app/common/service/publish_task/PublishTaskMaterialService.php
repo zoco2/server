@@ -107,7 +107,6 @@ final class PublishTaskMaterialService
         $owner = ['tenant_id' => $tenantId, 'user_id' => $userId];
         $column = $type . '_ref';
         $counts = array_fill_keys($refs, 0);
-        $limits = $counts;
         $rows = Db::name(self::TABLE)->where($owner)->whereIn($column, $refs)
             ->field($column . ',COUNT(*) AS used_count')->group($column)->select()->toArray();
         foreach ($rows as $row) {
@@ -115,6 +114,7 @@ final class PublishTaskMaterialService
         }
 
         $scope = $owner + ['type' => $type];
+        $limits = array_fill_keys($refs, DefaultWorkGroup::maxUses($scope));
         $members = Db::name('work_item')->where($scope)->whereIn('source_ref', $refs)
             ->whereNull('delete_time')->where('group_id', '>', 0)->column('group_id', 'source_ref');
         if ($members) {
@@ -237,7 +237,8 @@ final class PublishTaskMaterialService
         $groups = [];
         foreach ($groupIds as $type => $id) {
             if ($id === 0) {
-                $groups[$type] = ['id' => 0, 'name' => DefaultWorkGroup::NAME, 'max_uses' => 0, 'active' => true];
+                $groups[$type] = ['id' => 0, 'name' => DefaultWorkGroup::NAME, 'active' => true,
+                    'max_uses' => DefaultWorkGroup::maxUses($owner + ['type' => $type], true)];
                 continue;
             }
             $group = Db::name('work_group')->where($owner + ['type' => $type, 'id' => $id])
