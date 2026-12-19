@@ -119,4 +119,45 @@ verify(Library::groupedAvatarVideos(2, 7, 10, 1, 2)['count'] === 0, 'avatar vide
 verify(array_column(Library::groupedAvatarVideos(2, 7, 23, 1, 2)['lists'], 'ref') === ['digital_human:result:1'],
     'avatar video appears in its new group');
 
+$generated = [
+    'video' => 'aigc_video', 'action_transfer' => 'aigc_action_transfer',
+    'person_replacement' => 'aigc_person_replacement', 'smart_clip' => 'smart_clip',
+    'product_promo_video' => 'aigc_product_promo_video', 'watermark_removal' => 'aigc_watermark_removal',
+];
+$refs = [];
+foreach ($generated as $source => $table) {
+    Db::execute("CREATE TABLE la_{$table}_task AS SELECT * FROM la_aigc_digital_human_task");
+    Db::execute("CREATE TABLE la_{$table}_result AS SELECT * FROM la_aigc_digital_human_result");
+    $refs[] = $source . ':result:1';
+}
+foreach (['canvas' => 'canvas_video', 'short_drama' => 'final_video'] as $source => $type) {
+    Db::execute("CREATE TABLE la_aigc_{$source}_asset(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,
+        asset_type TEXT,uri TEXT,storage_engine TEXT,storage_domain TEXT,delete_time INTEGER)");
+    Db::execute("INSERT INTO la_aigc_{$source}_asset VALUES (1,2,7,'{$type}','movie.mp4','local','https://assets.example',0),
+        (2,2,7,'shot_image','photo.png','local','https://assets.example',0)");
+    $refs[] = $source . ':result:1';
+}
+Db::execute("CREATE TABLE la_aigc_canvas_run(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,
+    project_id INTEGER,create_time INTEGER,status TEXT,run_type TEXT,result_json TEXT,delete_time INTEGER)");
+Db::name('aigc_canvas_run')->insert(['id'=>1, 'tenant_id'=>2, 'user_id'=>7, 'project_id'=>3, 'create_time'=>1,
+    'status'=>'success', 'run_type'=>'video', 'result_json'=>json_encode(['videos'=>[['url'=>'https://assets.example/a.mp4'],['url'=>'https://assets.example/b.mp4']]]), 'delete_time'=>0]);
+$refs[] = 'canvas:task:1:2';
+$moveVideo = static fn(string $ref, int $from, int $to) => groupRequest($app, 'moveVideo', 'POST', [
+    'ref' => $ref, 'from_group_id' => $from, 'to_group_id' => $to,
+])['code'];
+foreach ($refs as $ref) {
+    verify($moveVideo($ref, 0, 10) === 1, "move {$ref}");
+    verify($moveVideo($ref, 0, 23) !== 1, "reject stale group for {$ref}");
+}
+foreach (['canvas:result:2', 'short_drama:result:2', 'canvas:task:1:3', 'image:result:1', 'video:task:1'] as $invalid) {
+    verify($moveVideo($invalid, 0, 10) !== 1, "reject {$invalid}");
+}
+$grouped = Library::groupedAvatarVideos(2, 7, 10, 1, 50);
+verify($grouped['count'] === count($refs), 'all video sources counted');
+verify(array_column($grouped['lists'], 'ref') === array_reverse($refs), 'all moved videos appear in order');
+foreach ($grouped['lists'] as $item) {
+    verify(!empty($item['raw']['video_url']), 'video has playable url');
+    verify($moveVideo($item['ref'], 10, 0) === 1, 'move back to default');
+}
+verify(Library::groupedAvatarVideos(2, 7, 10, 1, 50)['count'] === 0, 'source group empty after return');
 echo "PASS: avatar output groups, pagination, account isolation and work item moves\n";
