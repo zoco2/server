@@ -114,7 +114,7 @@ final class PublishTaskMaterialService
         }
 
         $scope = $owner + ['type' => $type];
-        $limits = array_fill_keys($refs, DefaultWorkGroup::maxUses($scope));
+        $limits = array_fill_keys($refs, 0);
         $members = Db::name('work_item')->where($scope)->whereIn('source_ref', $refs)
             ->whereNull('delete_time')->where('group_id', '>', 0)->column('group_id', 'source_ref');
         if ($members) {
@@ -238,7 +238,7 @@ final class PublishTaskMaterialService
         foreach ($groupIds as $type => $id) {
             if ($id === 0) {
                 $groups[$type] = ['id' => 0, 'name' => DefaultWorkGroup::NAME, 'active' => true,
-                    'max_uses' => DefaultWorkGroup::maxUses($owner + ['type' => $type], true)];
+                    'max_uses' => 0];
                 continue;
             }
             $group = Db::name('work_group')->where($owner + ['type' => $type, 'id' => $id])

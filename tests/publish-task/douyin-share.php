@@ -57,9 +57,6 @@ Db::name('tenant')->insert(['id' => 1, 'sn' => 'first', 'tactics' => 0]);
 Db::name('merchant_staff')->insert(['id' => 3, 'tenant_id' => 1, 'user_id' => 2, 'store_id' => 5, 'appid' => 'wx', 'openid' => 'employee']);
 Db::execute('CREATE TABLE test_work_group (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, type TEXT,
     name TEXT, max_uses INTEGER, delete_time INTEGER)');
-Db::execute('CREATE TABLE test_default_work_group (tenant_id INTEGER, user_id INTEGER, type TEXT, max_uses INTEGER,
-    PRIMARY KEY (tenant_id, user_id, type))');
-Db::name('default_work_group')->insert(['tenant_id' => 1, 'user_id' => 2, 'type' => 'video', 'max_uses' => 3]);
 Db::execute('CREATE TABLE test_work_item (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, type TEXT,
     group_id INTEGER, source_ref TEXT, delete_time INTEGER)');
 Db::execute('CREATE TABLE test_publish_task_material_assignment (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
@@ -184,7 +181,7 @@ try {
     $usage = PublishTaskMaterialService::usage(1, 2, 'video', ['upload:result:4']);
     check($usage['counts']->{'upload:result:4'} === 1 && $usage['limits']->{'upload:result:4'} === 2, 'Scoped use count and group limit');
     $defaultUsage = PublishTaskMaterialService::usage(1, 2, 'video', ['upload:result:6']);
-    check($defaultUsage['limits']->{'upload:result:6'} === 3, 'Default video groups report their configured limit');
+    check($defaultUsage['limits']->{'upload:result:6'} === 0, 'The default video group is unlimited without a settings table');
 
     $request->withPost(['token' => $token, 'tenant_id' => 99, 'video_path' => 'https://other.example/video.mp4']);
     $expectError('抖音分享凭据不可用');

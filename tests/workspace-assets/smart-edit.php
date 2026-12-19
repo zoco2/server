@@ -56,7 +56,7 @@ function libraryCall(string $action, array $params = [], int $tenant = 2, int $u
     $request->userId = $user;
     $request->userInfo = ['tenant_id' => $tenant, 'user_id' => $user];
     $app->instance('request', $request);
-    if (in_array($action, ['moveVideo', 'remove'], true)) {
+    if (in_array($action, ['moveVideo', 'remove', 'lists'], true)) {
         return (new WorkGroupController($app))->$action()->getData();
     }
     return (new WorkspaceAssetController($app))->$action()->getData();
@@ -93,7 +93,7 @@ foreach ([6=>'hidden_at',7=>'trashed_at'] as $id=>$flag) {
     Db::name('user_asset_state')->insert(['tenant_id'=>2,'user_id'=>7,'asset_ref'=>'smart_edit:task:'.$id,$flag=>100]);
 }
 
-Db::execute('CREATE TABLE la_work_group(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,type TEXT,delete_time INTEGER,update_time INTEGER)');
+Db::execute('CREATE TABLE la_work_group(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,type TEXT,delete_time INTEGER,update_time INTEGER,name TEXT,max_uses INTEGER DEFAULT 0)');
 Db::execute('CREATE TABLE la_work_item(tenant_id INTEGER,user_id INTEGER,type TEXT,group_id INTEGER,source_ref TEXT,title TEXT,create_time INTEGER,update_time INTEGER,delete_time INTEGER)');
 Db::execute("INSERT INTO la_work_group(id,tenant_id,user_id,type,delete_time) VALUES (10,2,7,'video',NULL),(11,1,7,'video',NULL),(12,2,7,'video',77),(13,2,7,'copy',NULL),(14,2,7,'video',NULL)");
 foreach ([1,2,6,7,8] as $taskId) {
@@ -102,6 +102,7 @@ foreach ([1,2,6,7,8] as $taskId) {
         'source_ref'=>'smart_edit:task:'.$taskId,'delete_time'=>$taskId === 8 ? 100 : null,
     ]);
 }
+verify(libraryCall('lists', ['type' => 'video'])['data']['lists'][0]['max_uses'] === 0, 'default group works without a settings table');
 $groupPage = listPage(['work_group_id'=>'10','page_size'=>1]);
 verify($groupPage['count'] === 1 && !$groupPage['has_more'] && $groupPage['lists'][0]['ref'] === 'smart_edit:task:1', 'only visible finished group members');
 verify(listPage(['work_group_id'=>0])['count'] === 0 && listPage(['work_group_id'=>0],1)['count'] === 1, 'default includes unregistered history in its own tenant');
