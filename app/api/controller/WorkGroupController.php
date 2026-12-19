@@ -36,7 +36,7 @@ final class WorkGroupController extends BaseApiController
             $groups[$index]['max_uses'] = (int)$group['max_uses'];
         }
         array_unshift($groups, ['id' => 0, 'type' => $scope['type'], 'name' => DefaultWorkGroup::NAME,
-            'max_uses' => DefaultWorkGroup::maxUses($scope)]);
+            'max_uses' => 0]);
         return $this->data(['lists' => $groups, 'count' => count($groups)]);
     }
 
@@ -93,7 +93,9 @@ final class WorkGroupController extends BaseApiController
                     throw new InvalidArgumentException('默认分组名称不可修改');
                 }
                 $name = DefaultWorkGroup::NAME;
-                DefaultWorkGroup::saveMaxUses($scope, $limit);
+                if ($limit !== 0) {
+                    throw new InvalidArgumentException('默认分组不限使用次数');
+                }
             } else {
                 if ($name === null || $name === '' || mb_strlen($name, 'UTF-8') > 100 || $name === DefaultWorkGroup::NAME) {
                     throw new InvalidArgumentException('请输入 1 到 100 字的自定义分组名称');

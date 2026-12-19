@@ -12,16 +12,6 @@ final class DefaultWorkGroup
 {
     public const NAME = '默认分组';
 
-    public static function maxUses(array $scope, bool $lock = false): int
-    {
-        return (int)Db::name('default_work_group')->where($scope)->lock($lock)->value('max_uses');
-    }
-
-    public static function saveMaxUses(array $scope, int $limit): void
-    {
-        Db::name('default_work_group')->duplicate(['max_uses' => $limit])->insert($scope + ['max_uses' => $limit]);
-    }
-
     public static function excludedItems(array $scope): Query
     {
         return Db::name('work_item')->where($scope)
