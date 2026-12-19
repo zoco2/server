@@ -9,6 +9,7 @@ use app\common\model\merchant\MerchantCopy;
 use app\common\model\merchant\MerchantTopic;
 use app\common\service\DefaultWorkGroup;
 use app\common\service\WorkspaceAssetService;
+use app\common\service\smart_edit\SmartEditOutputGroupService;
 use InvalidArgumentException;
 use think\facade\Db;
 
@@ -109,6 +110,39 @@ final class WorkGroupController extends BaseApiController
             return $this->fail($e->getMessage());
         }
         return $this->data(['id' => $id, 'type' => $scope['type'], 'name' => $name, 'max_uses' => $limit]);
+    }
+
+    public function remove()
+    {
+        if (!$this->request->isPost()) {
+            return $this->fail('请使用 POST 请求');
+        }
+        try {
+            $scope = $this->scope('video');
+            $id = filter_var($this->request->post('id', null, null), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if ($id === false) {
+                throw new InvalidArgumentException('请选择自定义成片组');
+            }
+            if (class_exists(SmartEditOutputGroupService::class)
+                && in_array(Db::name('smart_edit_group')->getTable(), Db::connect()->getTables(), true)) {
+                SmartEditOutputGroupService::repairMissingMemberships($scope['tenant_id'], $scope['user_id'], $id);
+            }
+            Db::transaction(static function () use ($scope, $id): void {
+                $group = Db::name('work_group')->where($scope + ['id' => $id])->whereNull('delete_time');
+                if (!(clone $group)->lock(true)->find()) {
+                    throw new InvalidArgumentException('成片组不存在或已删除');
+                }
+                if (Db::name('work_item')->where($scope + ['group_id' => $id])
+                    ->whereNull('delete_time')->lock(true)->find()) {
+                    throw new InvalidArgumentException('成片组中还有视频，请移走后再删除');
+                }
+                $now = time();
+                $group->update(['delete_time' => $now, 'update_time' => $now]);
+            });
+        } catch (InvalidArgumentException $e) {
+            return $this->fail($e->getMessage());
+        }
+        return $this->data(['removed' => true]);
     }
 
     public function moveVideo()

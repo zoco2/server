@@ -50,14 +50,14 @@ function libraryCall(string $action, array $params = [], int $tenant = 2, int $u
 {
     global $app;
     $request = new \app\Request();
-    $request->withServer(['REQUEST_METHOD' => in_array($action, ['update', 'moveVideo'], true) ? 'POST' : 'GET'])
+    $request->withServer(['REQUEST_METHOD' => in_array($action, ['update', 'moveVideo', 'remove'], true) ? 'POST' : 'GET'])
         ->withGet($params)->withPost($params);
     $request->tenantId = $tenant;
     $request->userId = $user;
     $request->userInfo = ['tenant_id' => $tenant, 'user_id' => $user];
     $app->instance('request', $request);
-    if ($action === 'moveVideo') {
-        return (new WorkGroupController($app))->moveVideo()->getData();
+    if (in_array($action, ['moveVideo', 'remove'], true)) {
+        return (new WorkGroupController($app))->$action()->getData();
     }
     return (new WorkspaceAssetController($app))->$action()->getData();
 }
@@ -93,9 +93,9 @@ foreach ([6=>'hidden_at',7=>'trashed_at'] as $id=>$flag) {
     Db::name('user_asset_state')->insert(['tenant_id'=>2,'user_id'=>7,'asset_ref'=>'smart_edit:task:'.$id,$flag=>100]);
 }
 
-Db::execute('CREATE TABLE la_work_group(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,type TEXT,delete_time INTEGER)');
+Db::execute('CREATE TABLE la_work_group(id INTEGER PRIMARY KEY,tenant_id INTEGER,user_id INTEGER,type TEXT,delete_time INTEGER,update_time INTEGER)');
 Db::execute('CREATE TABLE la_work_item(tenant_id INTEGER,user_id INTEGER,type TEXT,group_id INTEGER,source_ref TEXT,title TEXT,create_time INTEGER,update_time INTEGER,delete_time INTEGER)');
-Db::execute("INSERT INTO la_work_group VALUES (10,2,7,'video',NULL),(11,1,7,'video',NULL),(12,2,7,'video',77),(13,2,7,'copy',NULL)");
+Db::execute("INSERT INTO la_work_group(id,tenant_id,user_id,type,delete_time) VALUES (10,2,7,'video',NULL),(11,1,7,'video',NULL),(12,2,7,'video',77),(13,2,7,'copy',NULL),(14,2,7,'video',NULL)");
 foreach ([1,2,6,7,8] as $taskId) {
     Db::name('work_item')->insert([
         'tenant_id'=>2,'user_id'=>7,'type'=>'video','group_id'=>10,
@@ -117,6 +117,12 @@ verify(listPage(['work_group_id'=>10])['count'] === 0, 'moved video is excluded 
 verify(listPage(['work_group_id'=>0])['lists'][0]['ref'] === $move['ref'], 'moved video appears in the target group');
 verify(libraryCall('moveVideo', $move)['code'] !== 1, 'reject moving a video from a stale source group');
 verify(libraryCall('moveVideo', ['from_group_id'=>0,'to_group_id'=>10] + $move)['code'] === 1, 'move back from the default group');
+
+verify(libraryCall('remove', ['id'=>0])['code'] !== 1, 'reject removing the default group');
+verify(libraryCall('remove', ['id'=>11])['code'] !== 1, 'reject removing a group from another tenant');
+verify(libraryCall('remove', ['id'=>10])['code'] !== 1, 'reject removing a group with members');
+verify(libraryCall('remove', ['id'=>14])['data']['removed'] === true, 'remove an empty custom video group');
+verify(listPage(['work_group_id'=>10])['count'] === 1, 'deletion leaves videos in other groups');
 
 $page = listPage(['page_size'=>1]);
 verify($page['count'] === 2 && $page['has_more'] && $page['lists'][0]['ref'] === 'smart_edit:task:8', 'visibility before pagination');
