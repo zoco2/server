@@ -2,6 +2,8 @@
 
 namespace app\common\service\app\image_human;
 
+use app\common\service\AvatarOutputGroupService;
+
 use app\common\model\app\image_human\ImageHumanBilling;
 use app\common\model\app\image_human\ImageHumanAvatar;
 use app\common\model\app\image_human\ImageHumanConfig;
@@ -512,6 +514,7 @@ class ImageHumanService
                 return self::duplicateResponse($duplicate, $tenantId, $userId);
             }
 
+            $groupId = AvatarOutputGroupService::validate($tenantId, $userId, $params['work_group_id'] ?? 0);
             $task = ImageHumanTask::create([
                 'tenant_id' => $tenantId,
                 'user_id' => $userId,
@@ -531,7 +534,7 @@ class ImageHumanService
                 'provider_task_id' => '',
                 'provider_stage' => $audioDriven ? 'video_submitted' : 'created',
                 'tts_task_id' => '',
-                'provider_payload_json' => [],
+                'provider_payload_json' => ['work_group_id' => $groupId],
                 'status' => 'running',
                 'progress' => $audioDriven ? 10 : 5,
                 'error' => '',
@@ -843,6 +846,7 @@ class ImageHumanService
                 'delete_time' => 0,
                 'create_time' => time(),
             ]);
+            AvatarOutputGroupService::register((int)($locked['provider_payload_json']['work_group_id'] ?? 0), 'image_human', $locked->toArray(), (int)$row['id']);
             $sourceSn = self::APP_CODE . '-' . (string)$locked['id'] . '-1';
             $existingBilling = ImageHumanBilling::where([
                 'tenant_id' => $tenantId,
@@ -2054,6 +2058,7 @@ class ImageHumanService
 
     private static function mergePayload(ImageHumanTask $task, array $payload): array
     {
+        unset($payload['work_group_id']);
         $current = $task['provider_payload_json'] ?? [];
         if (!is_array($current)) {
             $current = [];

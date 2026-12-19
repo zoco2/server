@@ -78,6 +78,14 @@ class WorkspaceAssetController extends BaseApiController
         ));
     }
 
+    public function groupedAvatarVideos()
+    {
+        return $this->respond(fn($t, $u) => WorkspaceAssetService::groupedAvatarVideos(
+            $t, $u, $this->request->get('work_group_id'),
+            max(1, (int)$this->request->get('page', 1)), min(100, max(1, (int)$this->request->get('page_size', 48)))
+        ));
+    }
+
     public function update() { return $this->respond(fn($t, $u) => WorkspaceAssetService::update($t, $u, $this->request->post()), true); }
     public function label() { return $this->respond(fn($t, $u) => \app\common\service\WorkspaceAssetLabelService::change($t, $u, $this->request->post()), true); }
     public function upload()

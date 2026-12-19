@@ -515,6 +515,49 @@ final class WorkspaceAssetService
         return ['lists' => array_map(fn($row) => self::presentUpload($row), $rows), 'count' => $count];
     }
 
+    public static function groupedAvatarVideos(int $tenant, int $user, mixed $group, int $page, int $size): array
+    {
+        $scope = self::finishedScope($tenant, $user, 'video');
+        $groupId = self::finishedGroupId($group);
+        if ($groupId === 0 || !Db::name('work_group')->where($scope)->where('id', $groupId)->whereNull('delete_time')->find()) {
+            return ['lists' => [], 'count' => 0];
+        }
+
+        $owner = ['tenant_id' => $tenant, 'user_id' => $user];
+        $db = Db::connect();
+        $tables = array_fill_keys($db->getTables(), true);
+        $prefix = (string)$db->getConfig('prefix');
+        $conditions = [];
+        foreach (['digital_human', 'image_human', 'pic_lipsync'] as $source) {
+            $table = self::SOURCES[$source];
+            if (!isset($tables[$prefix . $table . '_task'], $tables[$prefix . $table . '_result'])) {
+                continue;
+            }
+            $tasks = Db::name($table . '_task')->where($owner)->where('delete_time', 0)->field('id')->buildSql();
+            $results = Db::name($table . '_result')->where($owner)->where('delete_time', 0)
+                ->where('video_uri', '<>', '')->whereRaw('task_id IN ' . $tasks)
+                ->fieldRaw("CONCAT('{$source}:result:', id)")->buildSql();
+            $conditions[] = 'source_ref IN ' . $results;
+        }
+        if (!$conditions) {
+            return ['lists' => [], 'count' => 0];
+        }
+        $hidden = Db::name(self::TABLE)->where($owner)
+            ->whereRaw('(trashed_at > 0 OR hidden_at > 0)')->field('asset_ref')->buildSql();
+        $members = Db::name('work_item')->where($scope)->where('group_id', $groupId)->whereNull('delete_time')
+            ->whereRaw('(' . implode(' OR ', $conditions) . ')')->whereRaw('source_ref NOT IN ' . $hidden);
+        $count = (clone $members)->count();
+        $refs = $members->order('id', 'desc')->page($page, $size)->column('source_ref');
+        $lists = [];
+        foreach ($refs as $ref) {
+            $asset = self::owned($tenant, $user, $ref);
+            if ($asset !== null) {
+                $lists[] = $asset;
+            }
+        }
+        return ['lists' => $lists, 'count' => $count];
+    }
+
     private static function finishedScope(int $tenant, int $user, mixed $kind): array
     {
         self::identity($tenant, $user);
