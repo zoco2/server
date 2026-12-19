@@ -15,6 +15,8 @@ use InvalidArgumentException;
 final class WorkspaceAssetService
 {
     private const TABLE = 'user_asset_state';
+    private const VIDEO_RESULTS = ['video', 'digital_human', 'image_human', 'pic_lipsync', 'action_transfer',
+        'person_replacement', 'smart_clip', 'product_promo_video', 'watermark_removal'];
     private const SOURCES = [
         'image' => 'aigc_image', 'video' => 'aigc_video',
         'digital_human' => 'aigc_digital_human', 'image_human' => 'image_human',
@@ -220,8 +222,6 @@ final class WorkspaceAssetService
         $hiddenSql = $hidden->field('asset_ref')->buildSql();
         $installed = array_fill_keys(array_column(AppRegistryService::frontendEntries($tenant, 'pc'), 'app_code'), true);
         $always = ['image', 'video', 'digital_human', 'image_human', 'pic_lipsync', 'canvas'];
-        $videos = ['video', 'digital_human', 'image_human', 'pic_lipsync', 'action_transfer',
-            'person_replacement', 'smart_clip', 'product_promo_video', 'watermark_removal'];
         $tables = array_fill_keys(Db::connect()->getTables(), true);
         $branches = [];
         $sources = [];
@@ -238,7 +238,7 @@ final class WorkspaceAssetService
                 || !preg_match('/\A[a-zA-Z0-9_]+\z/', $table) || !preg_match('/\A[a-zA-Z0-9_]+\z/', $task)) {
                 continue;
             }
-            $field = $mixed ? 'uri' : (in_array($source, $videos, true) ? 'video_uri' : 'image_uri');
+            $field = $mixed ? 'uri' : (in_array($source, self::VIDEO_RESULTS, true) ? 'video_uri' : 'image_uri');
             $join = '';
             $filter = "AND r.`{$field}` <> ''";
             if ($mixed) {
@@ -515,6 +515,39 @@ final class WorkspaceAssetService
         return ['lists' => array_map(fn($row) => self::presentUpload($row), $rows), 'count' => $count];
     }
 
+    public static function visibleGroupVideo(int $tenant, int $user, string $ref): ?array
+    {
+        self::normalize(['refs' => [$ref], 'favorite' => 0]);
+        [$source, $kind] = explode(':', $ref);
+        if (!in_array($source, ['upload', 'smart_edit', 'canvas', 'short_drama'], true)
+            && ($kind !== 'result' || !in_array($source, self::VIDEO_RESULTS, true))) {
+            return null;
+        }
+        $asset = self::visibleAsset($tenant, $user, $ref);
+        if (!$asset) return null;
+        $raw = $asset['raw'];
+        if ($source === 'upload') {
+            $video = $raw['type'] === FileEnum::VIDEO_TYPE
+                || ($raw['type'] === FileEnum::FILE_TYPE && str_ends_with(strtolower($raw['uri']), '.webm'));
+            return !empty($raw['finished_upload']) && $video ? $asset : null;
+        }
+        if ($source === 'smart_edit') return $asset;
+        return self::asGeneratedVideo($asset);
+    }
+
+    private static function asGeneratedVideo(array $asset): ?array
+    {
+        $type = $asset['raw']['asset_type'] ?? '';
+        if ($asset['source'] === 'canvas' || $asset['source'] === 'short_drama') {
+            $video = $asset['source'] === 'canvas' ? str_contains($type, 'video')
+                : in_array($type, ['shot_video', 'final_video', 'canvas_video'], true);
+            if (!$video) return null;
+            $asset['raw']['video_url'] = $asset['raw']['url'] ?? '';
+        }
+        return empty($asset['raw']['video_url']) ? null : $asset;
+    }
+
+    // Keep the original endpoint for existing clients. Uploads and smart edits have separate readers.
     public static function groupedAvatarVideos(int $tenant, int $user, mixed $group, int $page, int $size): array
     {
         $scope = self::finishedScope($tenant, $user, 'video');
@@ -528,7 +561,7 @@ final class WorkspaceAssetService
         $tables = array_fill_keys($db->getTables(), true);
         $prefix = (string)$db->getConfig('prefix');
         $conditions = [];
-        foreach (['digital_human', 'image_human', 'pic_lipsync'] as $source) {
+        foreach (self::VIDEO_RESULTS as $source) {
             $table = self::SOURCES[$source];
             if (!isset($tables[$prefix . $table . '_task'], $tables[$prefix . $table . '_result'])) {
                 continue;
@@ -538,6 +571,23 @@ final class WorkspaceAssetService
                 ->where('video_uri', '<>', '')->whereRaw('task_id IN ' . $tasks)
                 ->fieldRaw("CONCAT('{$source}:result:', id)")->buildSql();
             $conditions[] = 'source_ref IN ' . $results;
+        }
+        foreach (['canvas', 'short_drama'] as $source) {
+            $table = self::SOURCES[$source] . '_asset';
+            if (!isset($tables[$prefix . $table])) continue;
+            $query = Db::name($table)->where($owner)->where('delete_time', 0)->where('uri', '<>', '');
+            if ($source === 'canvas') {
+                $query->whereLike('asset_type', '%video%');
+            } else {
+                $query->whereIn('asset_type', ['shot_video', 'final_video', 'canvas_video']);
+            }
+            $conditions[] = 'source_ref IN ' . $query->fieldRaw("CONCAT('{$source}:result:', id)")->buildSql();
+        }
+        if (isset($tables[$prefix . 'aigc_canvas_run'])) {
+            $runs = Db::name('aigc_canvas_run')->where($owner)
+                ->where(['delete_time' => 0, 'status' => 'success', 'run_type' => 'video'])
+                ->whereRaw("source_ref LIKE CONCAT('canvas:task:', id, ':%')")->field('id')->buildSql();
+            $conditions[] = 'EXISTS ' . $runs;
         }
         if (!$conditions) {
             return ['lists' => [], 'count' => 0];
@@ -551,8 +601,8 @@ final class WorkspaceAssetService
         $lists = [];
         foreach ($refs as $ref) {
             $asset = self::owned($tenant, $user, $ref);
-            if ($asset !== null) {
-                $lists[] = $asset;
+            if ($asset !== null && ($video = self::asGeneratedVideo($asset)) !== null) {
+                $lists[] = $video;
             }
         }
         return ['lists' => $lists, 'count' => $count];

@@ -176,17 +176,11 @@ final class WorkGroupController extends BaseApiController
             $scope = $this->scope($type);
             $tenant = $scope['tenant_id'];
             $user = $scope['user_id'];
-            if ($type === 'video' && !preg_match('/^(?:smart_edit:task:|(?:upload|digital_human|image_human|pic_lipsync):result:)[1-9][0-9]{0,10}$/D', $ref)) {
-                throw new InvalidArgumentException('成片标识无效');
-            }
-            $asset = $type === 'video' ? WorkspaceAssetService::visibleAsset($tenant, $user, $ref) : null;
-            $raw = $asset['raw'] ?? [];
-            if ($type === 'video' && ($asset === null || (!in_array($asset['source'], ['upload', 'smart_edit'], true) && empty($raw['video_url']))
-                || ($asset['source'] === 'upload' && (
-                empty($raw['finished_upload']) || ($raw['type'] !== FileEnum::VIDEO_TYPE
-                    && !($raw['type'] === FileEnum::FILE_TYPE && str_ends_with(strtolower($raw['uri']), '.webm')))
-            )))) {
-                throw new InvalidArgumentException('成片不存在或不可用');
+            $raw = [];
+            if ($type === 'video') {
+                $asset = WorkspaceAssetService::visibleGroupVideo($tenant, $user, $ref);
+                if (!$asset) throw new InvalidArgumentException('成片不存在或不可用');
+                $raw = $asset['raw'];
             }
             if ($type === 'finished_image') {
                 $raw = $this->groupImage($scope, $ref);
