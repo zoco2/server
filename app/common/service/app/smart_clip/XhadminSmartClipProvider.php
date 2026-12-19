@@ -2,6 +2,7 @@
 
 namespace app\common\service\app\smart_clip;
 
+use app\common\service\FileService;
 use app\common\service\update\UpdateSourceClient;
 use Exception;
 
@@ -131,7 +132,36 @@ class XhadminSmartClipProvider implements SmartClipProviderInterface
         if ($request->api === 'realman_broadcast') {
             unset($payload['materials']);
         }
+        foreach (['videoUrl', 'audioUrl'] as $key) {
+            if (!empty($payload[$key])) {
+                $payload[$key] = $this->resolveMediaUrl($payload[$key]);
+            }
+        }
+        if (isset($payload['materials']) && is_array($payload['materials'])) {
+            foreach ($payload['materials'] as $index => $material) {
+                if (is_array($material) && !empty($material['fileUrl'])) {
+                    $payload['materials'][$index]['fileUrl'] = $this->resolveMediaUrl($material['fileUrl']);
+                }
+            }
+        }
+        if (isset($payload['file_urls']) && is_array($payload['file_urls'])) {
+            $payload['file_urls'] = array_map([$this, 'resolveMediaUrl'], $payload['file_urls']);
+        }
         return $this->filterPayload($payload);
+    }
+
+    private function resolveMediaUrl(string $url): string
+    {
+        $url = trim($url);
+        if (preg_match('~^/?uploads/~', $url)) {
+            $url = FileService::getFileUrl(ltrim($url, '/'));
+        }
+        $parts = parse_url($url);
+        if (!in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true)
+            || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
+            throw new Exception('剪辑素材需要公网可访问的 HTTP 或 HTTPS 地址');
+        }
+        return $url;
     }
 
     private function normalizeFirstFrameCover(array $payload): array
