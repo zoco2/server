@@ -2,6 +2,8 @@
 
 namespace app\common\service\app\aigc_digital_human;
 
+use app\common\service\AvatarOutputGroupService;
+
 use app\common\model\app\AppCase;
 use app\common\model\app\aigc_digital_human\AigcDigitalHumanAvatar;
 use app\common\model\app\aigc_digital_human\AigcDigitalHumanBilling;
@@ -938,6 +940,7 @@ class AigcDigitalHumanService
             }
             self::checkQuota($tenantId, $userId, 1);
             PointService::assertCanConsumeAmounts($tenantId, $userId, (float)$estimate['tenant_cost_points'], (float)$estimate['user_charge_points']);
+            $groupId = AvatarOutputGroupService::validate($tenantId, $userId, $params['work_group_id'] ?? 0);
             $task = AigcDigitalHumanTask::create([
                 'tenant_id' => $tenantId,
                 'user_id' => $userId,
@@ -958,7 +961,7 @@ class AigcDigitalHumanService
                 'provider_stage' => $audioDriven ? 'lipsync_submitted' : 'created',
                 'tts_task_id' => '',
                 'tts_audio_uri' => $driverAudioUri,
-                'provider_payload_json' => ['market_selection'=>$selection, 'market_estimate'=>$estimate],
+                'provider_payload_json' => ['market_selection'=>$selection, 'market_estimate'=>$estimate, 'work_group_id' => $groupId],
                 'status' => 'running',
                 'progress' => $audioDriven ? 45 : 5,
                 'error' => '',
@@ -1261,6 +1264,9 @@ class AigcDigitalHumanService
             }
         }
         return self::generate($tenantId, (int)$task['user_id'], [
+            'work_group_id' => AvatarOutputGroupService::retryGroup(
+                $tenantId, (int)$task['user_id'], (int)($task['provider_payload_json']['work_group_id'] ?? 0)
+            ),
             'title' => $task['title'],
             'script_text' => $task['script_text'],
             'prompt' => $task['prompt'],
@@ -2237,6 +2243,7 @@ class AigcDigitalHumanService
 
     private static function mergeProviderPayload(AigcDigitalHumanTask $task, array $payload): array
     {
+        unset($payload['work_group_id']);
         $current = $task['provider_payload_json'] ?? [];
         if (!is_array($current)) {
             $current = [];
@@ -3326,6 +3333,7 @@ class AigcDigitalHumanService
                     'delete_time' => 0,
                     'create_time' => time(),
                 ]);
+                AvatarOutputGroupService::register((int)($task['provider_payload_json']['work_group_id'] ?? 0), 'digital_human', $task->toArray(), (int)$row['id']);
                 $sourceSn = $estimate['market_consume_no'] ?? (self::APP_CODE . '-' . (string)$task['id'] . '-' . ((int)$index + 1));
                 if (empty($estimate['market_settled'])) PointService::consumeBusinessAmountsInCurrentTransaction($tenantId, $userId, (float)$estimate['tenant_cost_points'], (float)$estimate['user_charge_points'], $sourceSn, '数字人合成消费', [
                     'app_code' => self::APP_CODE,

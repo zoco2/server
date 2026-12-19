@@ -17,6 +17,7 @@ use app\common\model\app\aigc_digital_human\AigcDigitalHumanVoice;
 use app\common\model\app\aigc_music\AigcMusicAsset;
 use app\common\service\app\aigc_music\AigcMusicAssetService;
 use app\common\service\MediaDurationService;
+use app\common\service\AvatarOutputGroupService;
 use Exception;
 use InvalidArgumentException;
 use think\facade\Db;
@@ -93,6 +94,7 @@ class AigcPicLipsyncService
         $prepared = self::prepare($tenantId, $params, true, $userId);
         $quote = MarketPicLipsyncAppRuntimeService::quote($tenantId, $prepared['selection'], $prepared['duration']);
         $snapshot = $prepared['request'];
+        $snapshot['work_group_id'] = AvatarOutputGroupService::validate($tenantId, $userId, $params['work_group_id'] ?? 0);
         $clip = self::autoClipOptions($params, $prepared);
         if ($clip !== null) {
             $text = self::normalizeAutoClipText($params['auto_clip']);
@@ -163,7 +165,7 @@ class AigcPicLipsyncService
         $task = AigcPicLipsyncTask::where(['tenant_id' => $tenantId, 'id' => $taskId, 'delete_time' => 0])->findOrEmpty();
         if ($task->isEmpty()) throw new Exception('任务不存在');
         if ((string)$task['status'] !== 'failed') throw new Exception('只有失败任务可以重试');
-        $params = ['avatar_id' => (int)$task['avatar_id'], 'audio_asset_id' => (int)$task['audio_asset_id'], 'voice_id' => (int)($task['request_snapshot']['voice_id'] ?? 0), 'driver_voice_id' => (int)($task['request_snapshot']['driver_voice_id'] ?? 0), 'title' => (string)$task['title'], 'quality' => (string)$task['quality'], 'mode' => (string)$task['drive_mode'], 'content' => (string)($task['request_snapshot']['content'] ?? ''), 'prompt' => (string)($task['request_snapshot']['prompt'] ?? ''), 'market_product_id' => (int)$task['market_product_id'], 'market_sku_id' => (int)$task['market_sku_id']];
+        $params = ['work_group_id' => AvatarOutputGroupService::retryGroup($tenantId, (int)$task['user_id'], (int)($task['request_snapshot']['work_group_id'] ?? 0)), 'avatar_id' => (int)$task['avatar_id'], 'audio_asset_id' => (int)$task['audio_asset_id'], 'voice_id' => (int)($task['request_snapshot']['voice_id'] ?? 0), 'driver_voice_id' => (int)($task['request_snapshot']['driver_voice_id'] ?? 0), 'title' => (string)$task['title'], 'quality' => (string)$task['quality'], 'mode' => (string)$task['drive_mode'], 'content' => (string)($task['request_snapshot']['content'] ?? ''), 'prompt' => (string)($task['request_snapshot']['prompt'] ?? ''), 'market_product_id' => (int)$task['market_product_id'], 'market_sku_id' => (int)$task['market_sku_id']];
         $clip = $task['request_snapshot']['auto_clip'] ?? null;
         if (is_array($clip)) {
             $params['auto_clip'] = [
@@ -185,7 +187,9 @@ class AigcPicLipsyncService
         $terminal = in_array((string)$consumption['run_status'], ['success', 'failed', 'canceled', 'cancelled'], true) || in_array((string)$consumption['billing_status'], ['settled', 'refunded'], true); if (!$terminal) return;
         $summary = $consumption['response_summary'] ?? []; if (is_string($summary)) $summary = json_decode($summary, true) ?: []; $videos = is_array($summary) ? (array)($summary['videos'] ?? []) : [];
         if ((string)$consumption['run_status'] === 'success' && $videos !== []) {
-            foreach ($videos as $video) { if (!is_array($video) || trim((string)($video['video_uri'] ?? '')) === '') continue; $exists = AigcPicLipsyncResult::where(['tenant_id' => (int)$task['tenant_id'], 'task_id' => $taskId, 'video_uri' => (string)$video['video_uri'], 'delete_time' => 0])->findOrEmpty(); if ($exists->isEmpty()) AigcPicLipsyncResult::create(['tenant_id' => (int)$task['tenant_id'], 'task_id' => $taskId, 'user_id' => (int)$task['user_id'], 'video_uri' => (string)$video['video_uri'], 'storage_scope' => (string)($video['storage_scope'] ?? 'tenant'), 'storage_engine' => (string)($video['storage_engine'] ?? 'local'), 'storage_domain' => (string)($video['storage_domain'] ?? ''), 'width' => (int)($video['width'] ?? 0), 'height' => (int)($video['height'] ?? 0), 'create_time' => time(), 'update_time' => time(), 'delete_time' => 0]); }
+            if (!PicLipsyncResultWriter::store($task, $videos)) {
+                return;
+            }
             $task->save(['actual_tenant_cost' => (float)$consumption['actual_tenant_cost'], 'actual_user_price' => (float)$consumption['actual_user_price'], 'status' => 'success', 'error' => '', 'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(), 'update_time' => time()]);
             self::submitAutoClip($task);
         } elseif (in_array((string)$consumption['run_status'], ['failed', 'canceled', 'cancelled'], true) || (string)$consumption['billing_status'] === 'refunded') $task->save(['status' => (string)$consumption['run_status'] === 'canceled' ? 'canceled' : 'failed', 'error' => (string)($consumption['error_message'] ?? '图片数字人任务失败'), 'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(), 'update_time' => time()]);
