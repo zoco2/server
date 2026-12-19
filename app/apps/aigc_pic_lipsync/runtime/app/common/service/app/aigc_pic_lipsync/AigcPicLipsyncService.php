@@ -18,7 +18,6 @@ use app\common\service\app\aigc_music\AigcMusicAssetService;
 use app\common\service\MediaDurationService;
 use app\common\service\AvatarOutputGroupService;
 use Exception;
-use think\facade\Db;
 
 class AigcPicLipsyncService
 {
@@ -151,43 +150,10 @@ class AigcPicLipsyncService
         $terminal = in_array((string)$consumption['run_status'], ['success', 'failed', 'canceled', 'cancelled'], true) || in_array((string)$consumption['billing_status'], ['settled', 'refunded'], true); if (!$terminal) return;
         $summary = $consumption['response_summary'] ?? []; if (is_string($summary)) $summary = json_decode($summary, true) ?: []; $videos = is_array($summary) ? (array)($summary['videos'] ?? []) : [];
         if ((string)$consumption['run_status'] === 'success' && $videos !== []) {
-            $owner = ['tenant_id' => (int)$task['tenant_id'], 'user_id' => (int)$task['user_id']];
-            Db::transaction(static function () use ($owner, $taskId, $videos, $consumption) {
-                $task = AigcPicLipsyncTask::where($owner + ['id' => $taskId, 'delete_time' => 0])->lock(true)->findOrEmpty();
-                if ($task->isEmpty()) {
-                    return;
-                }
-                $scope = $owner + ['task_id' => $taskId];
-                $groupId = (int)($task['request_snapshot']['work_group_id'] ?? 0);
-                foreach ($videos as $video) {
-                    if (!is_array($video) || trim((string)($video['video_uri'] ?? '')) === '') {
-                        continue;
-                    }
-                    $identity = $scope + ['video_uri' => (string)$video['video_uri']];
-                    if (AigcPicLipsyncResult::where($identity)->count()) {
-                        continue;
-                    }
-                    $row = AigcPicLipsyncResult::create($identity + [
-                        'delete_time' => 0,
-                        'storage_scope' => (string)($video['storage_scope'] ?? 'tenant'),
-                        'storage_engine' => (string)($video['storage_engine'] ?? 'local'),
-                        'storage_domain' => (string)($video['storage_domain'] ?? ''),
-                        'width' => (int)($video['width'] ?? 0),
-                        'height' => (int)($video['height'] ?? 0),
-                        'create_time' => time(),
-                        'update_time' => time(),
-                    ]);
-                    AvatarOutputGroupService::register($groupId, 'pic_lipsync', $task->toArray(), (int)$row['id']);
-                }
-                $task->save([
-                    'actual_tenant_cost' => (float)$consumption['actual_tenant_cost'],
-                    'actual_user_price' => (float)$consumption['actual_user_price'],
-                    'status' => 'success',
-                    'error' => '',
-                    'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(),
-                    'update_time' => time(),
-                ]);
-            });
+            if (!PicLipsyncResultWriter::store($task, $videos)) {
+                return;
+            }
+            $task->save(['actual_tenant_cost' => (float)$consumption['actual_tenant_cost'], 'actual_user_price' => (float)$consumption['actual_user_price'], 'status' => 'success', 'error' => '', 'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(), 'update_time' => time()]);
         } elseif (in_array((string)$consumption['run_status'], ['failed', 'canceled', 'cancelled'], true) || (string)$consumption['billing_status'] === 'refunded') $task->save(['status' => (string)$consumption['run_status'] === 'canceled' ? 'canceled' : 'failed', 'error' => (string)($consumption['error_message'] ?? '图片数字人任务失败'), 'finish_time' => self::timestampValue($consumption['finish_time'] ?? 0) ?: time(), 'update_time' => time()]);
     }
 
