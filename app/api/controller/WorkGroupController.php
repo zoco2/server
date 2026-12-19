@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace app\api\controller;
 
 use app\common\enum\FileEnum;
+use app\common\model\merchant\MerchantCopy;
+use app\common\model\merchant\MerchantTopic;
 use app\common\service\DefaultWorkGroup;
 use app\common\service\WorkspaceAssetService;
 use InvalidArgumentException;
@@ -111,6 +113,16 @@ final class WorkGroupController extends BaseApiController
 
     public function moveVideo()
     {
+        return $this->moveItem('video');
+    }
+
+    public function move()
+    {
+        return $this->moveItem($this->request->post('type', null, null));
+    }
+
+    private function moveItem(mixed $type)
+    {
         if (!$this->request->isPost()) {
             return $this->fail('请使用 POST 请求');
         }
@@ -120,22 +132,38 @@ final class WorkGroupController extends BaseApiController
         $from = filter_var($input['from_group_id'] ?? null, FILTER_VALIDATE_INT, $idOptions);
         $to = filter_var($input['to_group_id'] ?? null, FILTER_VALIDATE_INT, $idOptions);
         $ref = $input['ref'] ?? null;
-        if ($from === false || $to === false || $from === $to || !is_string($ref)
-            || !preg_match('/^(?:smart_edit:task:|upload:result:)[1-9][0-9]{0,9}$/D', $ref)) {
-            return $this->fail('请选择成片和不同的目标分组');
+        if ($from === false || $to === false || $from === $to || !is_string($ref)) {
+            return $this->fail('请选择作品和不同的目标分组');
         }
 
         try {
-            $scope = $this->scope('video');
+            $scope = $this->scope($type);
             $tenant = $scope['tenant_id'];
             $user = $scope['user_id'];
-            $asset = WorkspaceAssetService::visibleAsset($tenant, $user, $ref);
+            if ($type === 'video' && !preg_match('/^(?:smart_edit:task:|(?:upload|digital_human|image_human|pic_lipsync):result:)[1-9][0-9]{0,10}$/D', $ref)) {
+                throw new InvalidArgumentException('成片标识无效');
+            }
+            $asset = $type === 'video' ? WorkspaceAssetService::visibleAsset($tenant, $user, $ref) : null;
             $raw = $asset['raw'] ?? [];
-            if ($asset === null || ($asset['source'] === 'upload' && (
+            if ($type === 'video' && ($asset === null || (!in_array($asset['source'], ['upload', 'smart_edit'], true) && empty($raw['video_url']))
+                || ($asset['source'] === 'upload' && (
                 empty($raw['finished_upload']) || ($raw['type'] !== FileEnum::VIDEO_TYPE
                     && !($raw['type'] === FileEnum::FILE_TYPE && str_ends_with(strtolower($raw['uri']), '.webm')))
-            ))) {
+            )))) {
                 throw new InvalidArgumentException('成片不存在或不可用');
+            }
+            if ($type === 'finished_image') {
+                $raw = $this->groupImage($scope, $ref);
+            } elseif ($type === 'copy' || $type === 'topic') {
+                if (!preg_match('/^merchant_' . $type . ':([1-9][0-9]{0,10})$/D', $ref, $match)) {
+                    throw new InvalidArgumentException('作品标识无效');
+                }
+                $model = $type === 'copy' ? MerchantCopy::class : MerchantTopic::class;
+                $name = $model::where('user_id', $user)->where('id', (int)$match[1])->value('name');
+                $raw = $name === null ? null : ['title' => $name];
+            }
+            if ($raw === null) {
+                throw new InvalidArgumentException('作品不存在或不可用');
             }
 
             Db::transaction(static function () use ($scope, $from, $to, $ref, $raw): void {
@@ -144,14 +172,14 @@ final class WorkGroupController extends BaseApiController
                 foreach ($ids as $id) {
                     if (!Db::name('work_group')->where($scope + ['id' => $id])
                         ->whereNull('delete_time')->lock(true)->find()) {
-                        throw new InvalidArgumentException('成片组不存在或不可用');
+                        throw new InvalidArgumentException('分组不存在或不可用');
                     }
                 }
 
                 $identity = $scope + ['source_ref' => $ref];
                 $row = Db::name('work_item')->where($identity)->lock(true)->find();
                 if (($row && $row['delete_time'] !== null) || (int)($row['group_id'] ?? 0) !== $from) {
-                    throw new InvalidArgumentException('成片已不在原分组，请刷新后重试');
+                    throw new InvalidArgumentException('作品已不在原分组，请刷新后重试');
                 }
 
                 $now = time();
@@ -169,6 +197,75 @@ final class WorkGroupController extends BaseApiController
             return $this->fail($e->getMessage());
         }
         return $this->data(['moved' => true]);
+    }
+
+    public function groupedImages()
+    {
+        try {
+            $scope = $this->scope('finished_image');
+            $id = (int)$this->request->get('group_id', 0);
+            if ($id <= 0 || !Db::name('work_group')->where($scope + ['id' => $id])->whereNull('delete_time')->find()) {
+                throw new InvalidArgumentException('图片组不存在或不可用');
+            }
+            $page = max(1, (int)$this->request->get('page', 1));
+            $size = max(1, min(100, (int)$this->request->get('page_size', 48)));
+            $members = Db::name('work_item')->where($scope + ['group_id' => $id])->whereNull('delete_time')
+                ->where('source_ref', 'not like', 'upload:result:%');
+            $count = (clone $members)->count();
+            $lists = [];
+            foreach ($members->order('id', 'desc')->page($page, $size)->column('source_ref') as $ref) {
+                $image = $this->groupImage($scope, $ref);
+                if ($image !== null) {
+                    $lists[] = ['ref' => $ref] + $image;
+                }
+            }
+            return $this->data(['lists' => $lists, 'count' => $count]);
+        } catch (InvalidArgumentException $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
+
+    private function groupImage(array $scope, string $ref): ?array
+    {
+        $tenant = $scope['tenant_id'];
+        $user = $scope['user_id'];
+        if (preg_match('/^content_library_item:([1-9][0-9]{0,10})$/D', $ref, $match)) {
+            $query = Db::name('content_library_item');
+            if (!in_array($query->getTable(), Db::connect()->getTables(), true)) {
+                return null;
+            }
+            $item = $query->where([
+                'id' => (int)$match[1], 'tenant_id' => $tenant, 'user_id' => $user,
+                'kind' => 'finished_image', 'delete_time' => 0, 'hidden_time' => 0,
+            ])->field('name,file_ids')->find();
+            if (!$item) {
+                return null;
+            }
+            foreach (json_decode((string)$item['file_ids'], true) ?: [] as $id) {
+                $file = WorkspaceAssetService::visibleAsset($tenant, $user, 'upload:result:' . (int)$id);
+                if (($file['raw']['type'] ?? null) === FileEnum::IMAGE_TYPE && !empty($file['raw']['url'])) {
+                    return ['title' => $item['name'], 'image' => $file['raw']['url']];
+                }
+            }
+            return null;
+        }
+
+        try {
+            WorkspaceAssetService::normalize(['refs' => [$ref], 'favorite' => 0]);
+        } catch (InvalidArgumentException) {
+            return null;
+        }
+        $asset = WorkspaceAssetService::visibleAsset($tenant, $user, $ref);
+        $raw = $asset['raw'] ?? [];
+        $url = $raw['image_url'] ?? '';
+        if ($asset && $asset['source'] === 'upload' && ($raw['type'] ?? null) === FileEnum::IMAGE_TYPE
+            && !empty($raw['finished_upload'])) {
+            $url = $raw['url'] ?? '';
+        } elseif (($raw['asset_type'] ?? '') === 'canvas_image'
+            || str_starts_with((string)($raw['mime_type'] ?? ''), 'image/')) {
+            $url = $url ?: ($raw['url'] ?? '');
+        }
+        return $url ? ['title' => ($raw['title'] ?? '') ?: ($raw['prompt'] ?? '未命名图片'), 'image' => $url] : null;
     }
 
     /** 返回本次查询的作品中需要从默认分组排除的引用。历史作品没有 work_item 行。 */
