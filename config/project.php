@@ -82,6 +82,8 @@ return [
 
     // 商城用户token（登录令牌）配置
     'user_token' => [
+        'pc_expire_duration' => 30 * 86400, // PC 新签发的 token 有效期（秒）
+        'pc_renew_duration' => 8 * 86400, // PC 自动续期后的有效期（秒）
         'expire_duration' => 3600 * 8,//用户token过期时长(单位秒）
         'be_expire_duration' => 3600,//用户token临时过期前时长，自动续期
     ],
