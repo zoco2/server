@@ -111,7 +111,8 @@ final class ModelHubCatalogService
         string $size,
         int $imageCount,
         int $videoCount,
-        int $audioCount
+        int $audioCount,
+        ?float $referenceVideoSeconds = null
     ): array {
         $variant = self::videoVariant($provider, $model, $size);
         if ($variant === null || !ModelHubBillingClient::isRoute($provider, $model)) {
@@ -141,16 +142,42 @@ final class ModelHubCatalogService
                 if ($videoCount > 0 && (int)($limits['max_reference_video_seconds'] ?? 0) < 1) {
                     throw new InvalidArgumentException('所选 Model Hub 模型未配置参考视频时长');
                 }
+                if ($referenceVideoSeconds !== null && ($videoCount === 0 ||
+                    $referenceVideoSeconds > (int)$limits['max_reference_video_seconds'])) {
+                    throw new InvalidArgumentException('参考视频总时长超出所选模型限制');
+                }
                 if ($audioCount > 0 && $imageCount + $videoCount === 0 && ($features['reference_audio_only'] ?? false) !== true) {
                     throw new InvalidArgumentException('所选 Model Hub 模型的参考音频须搭配参考图或参考视频');
                 }
                 $sku = self::pickSku($snapshot, $model, 'video', $videoCount > 0 ? $variant . '-with-video' : $variant,
                     allowDefault: $videoCount === 0);
                 self::rates($sku, 'video', includeVideoInput: $videoCount > 0);
+                if ($videoCount > 0) {
+                    $sku['max_reference_video_seconds'] = (int)$limits['max_reference_video_seconds'];
+                }
                 return $sku;
             }
         }
         throw new InvalidArgumentException('所选 Model Hub 视频模型暂不可用');
+    }
+
+    /** 仅适用于按实际输入与输出总秒数计价的 SKU，自动时长和 Token 定价仍只展示预占。 */
+    public static function estimateReferenceVideo(array $sku, float $inputSeconds, int $outputSeconds): ?int
+    {
+        $price = self::rates($sku, 'video', includeVideoInput: true)['upstream_video_seconds'] ?? null;
+        if ($price === null || $outputSeconds <= 0) {
+            return null;
+        }
+        // 与网关的毫秒计量对齐，先拆出整秒，避免单价与总毫秒数直接相乘溢出。
+        $ms = (int)round($inputSeconds * 1000);
+        $remaining = $ms % 1000;
+        $amount = self::multiplyPrice($price, $outputSeconds + intdiv($ms, 1000))
+            + intdiv($price, 1000) * $remaining
+            + intdiv(($price % 1000) * $remaining + 500, 1000);
+        if ($amount > self::MAX_BILLING_AMOUNT_NANO) {
+            throw new RuntimeException('Model Hub 预估金额超出可计费范围');
+        }
+        return $amount;
     }
 
     public static function quote(string $provider, array $spec, ?ModelHubBillingClient $client = null): array

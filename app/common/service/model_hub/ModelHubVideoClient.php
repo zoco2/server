@@ -109,14 +109,15 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         array $spec,
         array $referenceImages = [],
         array $referenceVideos = [],
-        array $referenceAudios = []
+        array $referenceAudios = [],
+        ?float $referenceVideoSeconds = null
     ): array {
         $expectedSku = null;
         if ($referenceVideos !== [] || $referenceAudios !== []) {
             // Older versions silently ignore these JSON fields. Verify the live capability before quoting.
             $expectedSku = ModelHubCatalogService::videoReferenceSku(
                 $this->catalog(), $provider, $spec['model'], $spec['size'],
-                count($referenceImages), count($referenceVideos), count($referenceAudios)
+                count($referenceImages), count($referenceVideos), count($referenceAudios), $referenceVideoSeconds
             );
         }
         $quote = $this->quote($provider, $spec + self::referencePayload($referenceImages, $referenceVideos, $referenceAudios));
@@ -125,6 +126,24 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         }
         if ($expectedSku !== null && ($quote['sku_id'] !== $expectedSku['id'] || $quote['price_version'] !== $expectedSku['version'])) {
             throw new InvalidArgumentException('Model Hub 媒体报价规格已更新，请重新报价');
+        }
+        // 固定成片时长的 HappyWan 参考任务，询价和派单都校验足额预占。客户端即使少报或省略时长也不能降低预占。
+        if ($provider === 'bailian' && $spec['model'] === 'happywan' && $referenceVideos !== [] && $spec['seconds'] > 0) {
+            $required = ModelHubCatalogService::estimateReferenceVideo(
+                $expectedSku, $expectedSku['max_reference_video_seconds'], $spec['seconds']
+            );
+            if ($required === null || $required <= 0 || $quote['estimated_amount_nano'] < $required) {
+                throw new InvalidArgumentException('HappyWan 参考视频费率或预占金额异常，请重新核价');
+            }
+            // 随本单保存舍入规则，历史订单和其他模型仍沿用原结算方式。
+            $quote['round_up_points'] = true;
+        }
+        // 网关的 estimated_amount_nano 是预占额。用同一版本的实际售价另算展示值。
+        if ($expectedSku !== null && $referenceVideoSeconds !== null && $spec['seconds'] > 0) {
+            $amount = ModelHubCatalogService::estimateReferenceVideo($expectedSku, $referenceVideoSeconds, $spec['seconds']);
+            if ($amount !== null) {
+                $quote['preview_amount_nano'] = $amount;
+            }
         }
         return $quote;
     }

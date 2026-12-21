@@ -130,6 +130,12 @@ class ModelHubBillingClient
         return $amount >= 0 && (string)$amount === $value ? $amount : null;
     }
 
+    /** 展示预估与最终实扣共用本单的舍入规则，预占始终向上取整。 */
+    public static function chargePoints(int $nano, array $quote): float
+    {
+        return self::points($nano, ($quote['round_up_points'] ?? false) === true);
+    }
+
     /** 一分人民币等于一点，十万纳元等于 0.01 点；先做整数舍入。 */
     public static function points(int $nano, bool $reserve): float
     {
