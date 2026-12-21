@@ -118,6 +118,12 @@ class XhadminSmartClipProvider implements SmartClipProviderInterface
             'subtitle' => $request->subtitle ?: null,
             'callbackUrl' => $request->callbackUrl ?: null,
         ], $request->providerParams['extra_payload'] ?? []);
+        // 画布剪辑禁用标题时，通道或模板的默认配置也不能重新带入标题。
+        if (($request->source['app'] ?? '') === SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE
+            && ($request->packRules['headerSwitch'] ?? null) === false) {
+            unset($payload['title']);
+            $payload['packRules'] = $request->packRules + (array)($payload['packRules'] ?? []);
+        }
         $payload = $this->normalizeFirstFrameCover($payload);
         if (isset($payload['packRules']) && is_array($payload['packRules'])) {
             $payload['packRules'] = $this->normalizePackRules($payload['packRules']);
