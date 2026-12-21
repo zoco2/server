@@ -16,6 +16,7 @@
 namespace app\api\service;
 
 use app\common\cache\UserTokenCache;
+use app\common\enum\user\UserTerminalEnum;
 use app\common\model\user\UserSession;
 use app\common\service\tenant\MerchantImpersonationService;
 use think\facade\Config;
@@ -41,8 +42,9 @@ class UserTokenService
             ->where([['tenant_id', '=', $user->tenant_id], ['user_id', '=', $user->id], ['terminal', '=', $terminal]])
             ->find();
 
-        //获取token延长过期的时间
-        $expireTime = $time + Config::get('project.user_token.expire_duration');
+        $expireTime = $time + Config::get((int) $terminal === UserTerminalEnum::PC
+            ? 'project.user_token.pc_expire_duration'
+            : 'project.user_token.expire_duration');
         $userTokenCache = new UserTokenCache();
 
         // 临时允许同类终端多处登录，复用仍有效的会话。
@@ -98,7 +100,9 @@ class UserTokenService
             return false;
         }
         //延长token过期时间
-        $userSession->expire_time = $time + Config::get('project.user_token.expire_duration');
+        $userSession->expire_time = $time + Config::get((int) $userSession->terminal === UserTerminalEnum::PC
+            ? 'project.user_token.pc_renew_duration'
+            : 'project.user_token.expire_duration');
         $userSession->update_time = $time;
         UserSession::where(['id' => $userSession->id, 'tenant_id' => $userSession->tenant_id])->update([
             'expire_time' => $userSession->expire_time, 'update_time' => $time,
