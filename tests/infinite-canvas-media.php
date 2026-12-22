@@ -23,6 +23,8 @@ namespace think\facade {
             }
         }
         function find() { return $this->matches()->current(); }
+        function select() { return $this; }
+        function toArray() { return iterator_to_array($this->matches()); }
         function column($key) { return array_column(iterator_to_array($this->matches()), $key); }
         function value($key) { return $this->find()[$key] ?? null; }
         function count() { return iterator_count($this->matches()); }
@@ -31,8 +33,12 @@ namespace think\facade {
 }
 namespace app\common\service\storage {
     class StorageConfigService {
+        static bool $private = false;
+        static function withStoredFileConfigCache(callable $read) { return $read(); }
         static function getConfiguredStorageConfig(...$args) {
             return ['scope'=>'tenant','engine'=>['aliyun'=>[
+                'private_access'=>self::$private,
+                'domain'=>'https://cdn.example.org/',
                 'bucket'=>'test','access_key'=>'dummy','secret_key'=>'dummy','region'=>'oss-cn-beijing',
             ]]];
         }
@@ -45,12 +51,14 @@ namespace OSS {
         const OSS_CONTENT_TYPE='type', OSS_CHECK_MD5='check', OSS_HEADERS='headers',
             OSS_OBJECT_ACL='acl', OSS_RANGE='range';
         static array $data = [];
+        static array $headers = [];
         static bool $offline = false;
         function uploadFile($bucket,$uri,$path,$opts) {
-            if (self::$offline || $opts['headers']['acl'] !== 'private' || !$opts['check']) throw new \RuntimeException();
+            if (self::$offline || !$opts['check']) throw new \RuntimeException();
+            self::$headers[$uri] = $opts['headers'];
             self::$data[$uri] = file_get_contents($path);
         }
-        function getObjectAcl(...$args) { return 'private'; }
+        function getObjectAcl($bucket,$uri) { return self::$headers[$uri]['acl'] ?? 'default'; }
         function getObject($bucket,$uri,$opts) {
             if (self::$offline) throw new \RuntimeException();
             [$start,$end] = explode('-', $opts['range']);
@@ -98,7 +106,25 @@ namespace {
         check(!$upload(1,$b) && empty(Db::$rows['infinite_canvas_asset']), 'failed upload not indexed');
         OssClient::$offline=false;
         check($upload(1,$b) && empty(Db::$rows['infinite_canvas_media_chunk']), 'finish out of order without MySQL blobs');
+        $index = Db::$rows['infinite_canvas_asset'][0];
+        check($index['object_acl'] === 'default' && OssClient::$headers[$index['uri']] === ['x-oss-forbid-overwrite'=>'true'], 'inherit bucket ACL without private cache directives');
+        $index['object_acl'] = 'private';
+        check(app\common\service\InfiniteCanvasMedia::currentAcl($index) === 'default'
+            && app\common\service\InfiniteCanvasMedia::read($index, 2)['content'] === base64_encode('tail'), 'old private index still reads after ACL change');
         check(($c->save()['revision'] ?? 0)===1, 'save indexed history');
+        Db::$rows['infinite_canvas_asset'][0]['object_acl']='private';
+        $board=$c->detail()['board'];
+        check($board['media_urls']->x === 'https://cdn.example.org/'.$index['uri']
+            && !isset($board['doc']->media_urls), 'unsigned URL for migrated history outside the document');
+        $c->params['include_media']=0;
+        check(!isset($c->detail()['board']['media_urls']), 'skip URLs for revision checks');
+        unset($c->params['include_media']);
+        Db::$rows['infinite_canvas_asset'][0]['user_id']=10;
+        check(!(array)$c->detail()['board']['media_urls'], 'exclude another owner');
+        Db::$rows['infinite_canvas_asset'][0]=$index;
+        Db::$rows['infinite_canvas_asset'][0]['uri'].='/../other';
+        check(!(array)$c->detail()['board']['media_urls'], 'invalid URI cannot break board or supply a URL');
+        Db::$rows['infinite_canvas_asset'][0]=$index;
         check($upload(2,'tail') && !$upload(2,'different') && count(OssClient::$data)===1, 'final part idempotence');
         foreach ([$a,$b,'tail'] as $i=>$expected) {
             $c->params['part']=$i;
@@ -126,6 +152,11 @@ namespace {
         $r['size_bytes']=524291;
         Db::$rows['infinite_canvas_asset'][]=$r;
         check($c->mediaDetail()['chunk']['content']===base64_encode('end'), 'legacy fallback');
+        OssClient::$offline = false;
+        app\common\service\storage\StorageConfigService::$private = true;
+        check(!(array)$c->detail()['board']['media_urls'], 'no direct URLs for private storage');
+        $c->params['asset_id']='private-tenant'; $c->params['parts']=1;
+        check($upload(0,'data') && Db::$rows['infinite_canvas_asset'][2]['object_acl']==='private', 'honor explicit private storage');
     } finally {
         foreach (glob($dir.'/*') as $file) unlink($file);
         if (is_dir($dir)) rmdir($dir);
