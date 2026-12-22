@@ -23,6 +23,8 @@ namespace think\facade {
             }
         }
         function find() { return $this->matches()->current(); }
+        function select() { return $this; }
+        function toArray() { return iterator_to_array($this->matches()); }
         function column($key) { return array_column(iterator_to_array($this->matches()), $key); }
         function value($key) { return $this->find()[$key] ?? null; }
         function count() { return iterator_count($this->matches()); }
@@ -32,9 +34,11 @@ namespace think\facade {
 namespace app\common\service\storage {
     class StorageConfigService {
         static bool $private = false;
+        static function withStoredFileConfigCache(callable $read) { return $read(); }
         static function getConfiguredStorageConfig(...$args) {
             return ['scope'=>'tenant','engine'=>['aliyun'=>[
                 'private_access'=>self::$private,
+                'domain'=>'https://cdn.example.org/',
                 'bucket'=>'test','access_key'=>'dummy','secret_key'=>'dummy','region'=>'oss-cn-beijing',
             ]]];
         }
@@ -108,6 +112,19 @@ namespace {
         check(app\common\service\InfiniteCanvasMedia::currentAcl($index) === 'default'
             && app\common\service\InfiniteCanvasMedia::read($index, 2)['content'] === base64_encode('tail'), 'old private index still reads after ACL change');
         check(($c->save()['revision'] ?? 0)===1, 'save indexed history');
+        Db::$rows['infinite_canvas_asset'][0]['object_acl']='private';
+        $board=$c->detail()['board'];
+        check($board['media_urls']->x === 'https://cdn.example.org/'.$index['uri']
+            && !isset($board['doc']->media_urls), 'unsigned URL for migrated history outside the document');
+        $c->params['include_media']=0;
+        check(!isset($c->detail()['board']['media_urls']), 'skip URLs for revision checks');
+        unset($c->params['include_media']);
+        Db::$rows['infinite_canvas_asset'][0]['user_id']=10;
+        check(!(array)$c->detail()['board']['media_urls'], 'exclude another owner');
+        Db::$rows['infinite_canvas_asset'][0]=$index;
+        Db::$rows['infinite_canvas_asset'][0]['uri'].='/../other';
+        check(!(array)$c->detail()['board']['media_urls'], 'invalid URI cannot break board or supply a URL');
+        Db::$rows['infinite_canvas_asset'][0]=$index;
         check($upload(2,'tail') && !$upload(2,'different') && count(OssClient::$data)===1, 'final part idempotence');
         foreach ([$a,$b,'tail'] as $i=>$expected) {
             $c->params['part']=$i;
@@ -137,6 +154,7 @@ namespace {
         check($c->mediaDetail()['chunk']['content']===base64_encode('end'), 'legacy fallback');
         OssClient::$offline = false;
         app\common\service\storage\StorageConfigService::$private = true;
+        check(!(array)$c->detail()['board']['media_urls'], 'no direct URLs for private storage');
         $c->params['asset_id']='private-tenant'; $c->params['parts']=1;
         check($upload(0,'data') && Db::$rows['infinite_canvas_asset'][2]['object_acl']==='private', 'honor explicit private storage');
     } finally {

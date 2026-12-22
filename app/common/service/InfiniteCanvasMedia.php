@@ -29,7 +29,7 @@ final class InfiniteCanvasMedia
         return $client;
     }
 
-    private static function storedClient(array $row): OssClient
+    private static function storedStorage(array $row): array
     {
         $config = StorageConfigService::getStoredFileConfig((int)$row['tenant_id'], $row['storage_scope'], 'aliyun');
         $storage = $config['engine']['aliyun'] ?? [];
@@ -39,7 +39,40 @@ final class InfiniteCanvasMedia
             || !preg_match('/^[a-zA-Z0-9_-]+$/D', substr($row['uri'], strlen(self::prefix($row))))) {
             throw new RuntimeException('Canvas storage mismatch');
         }
-        return self::client($storage, $row['region']);
+        return $storage;
+    }
+
+    private static function storedClient(array $row): OssClient
+    {
+        return self::client(self::storedStorage($row), $row['region']);
+    }
+
+    public static function publicUrls(array $rows): array
+    {
+        return StorageConfigService::withStoredFileConfigCache(static function () use ($rows) {
+            $urls = [];
+            foreach ($rows as $row) {
+                try {
+                    $storage = self::storedStorage($row);
+                    // Historical indexes can still say private after the bucket ACL migration.
+                    // Only try those objects when storage is explicitly configured for public reads.
+                    $private = $storage['private_access'] ?? $storage['private'] ?? null;
+                    if ($private || ($row['object_acl'] === 'private' && !in_array($private, [false, 0, '0'], true))
+                        || !in_array($row['object_acl'], ['default', 'public-read', 'private'], true)) {
+                        continue;
+                    }
+                    $domain = rtrim((string)($storage['domain'] ?? ''), '/');
+                    if (filter_var($domain, FILTER_VALIDATE_URL)
+                        && preg_match('~^https://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9_./-]*)?$~D', $domain)) {
+                        $urls[$row['asset_id']] = $domain . '/' . $row['uri'];
+                    }
+                } catch (\Throwable $e) {
+                    // A stale storage binding must not prevent opening the rest of the board.
+                    continue;
+                }
+            }
+            return $urls;
+        });
     }
 
     public static function currentAcl(array $row): string

@@ -24,12 +24,40 @@ class InfiniteCanvasController extends BaseApiController
     {
         return $this->respond(function () {
             $record = $this->boards()->where('board_id', $this->key('board_id'))->find();
-            return ['board' => $record ? [
-                'doc' => json_decode($record['document'], false, 512, JSON_THROW_ON_ERROR),
+            if (!$record) {
+                return ['board' => null];
+            }
+            $doc = json_decode($record['document'], false, 512, JSON_THROW_ON_ERROR);
+            $board = [
+                'doc' => $doc,
                 'revision' => (int)$record['revision'],
                 'writer' => $record['writer'],
-            ] : null];
+            ];
+            if ((int)$this->request->param('include_media', 1) === 1) {
+                $board['media_urls'] = (object)$this->mediaUrls($record['board_id'], (array)($doc->nodes ?? []));
+            }
+            return ['board' => $board];
         });
+    }
+
+    private function mediaUrls(string $board, array $nodes): array
+    {
+        $ids = [];
+        foreach ($nodes as $node) {
+            foreach ([$node, ...(array)($node->generationHistory ?? [])] as $item) {
+                if (is_string($item->assetId ?? null) && $item->assetId !== '') {
+                    $ids[$item->assetId] = true;
+                }
+            }
+        }
+        if (!$ids) {
+            return [];
+        }
+        $rows = Db::name('infinite_canvas_asset')->where($this->owner())->where('board_id', $board)
+            ->whereIn('asset_id', array_map('strval', array_keys($ids)))
+            ->field('tenant_id,user_id,board_id,asset_id,storage_scope,storage_engine,bucket,uri,object_acl')
+            ->select()->toArray();
+        return InfiniteCanvasMedia::publicUrls($rows);
     }
 
     public function save()
