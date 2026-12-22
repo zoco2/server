@@ -250,11 +250,36 @@ final class VideoEditService
         return round((float)$value, 4);
     }
 
-    private static function describe(array $task): array
+    /** 已校验归属的历史快照。模板处理前的中间视频不可作为最终成片返回。 */
+    public static function historyStatus(SmartEditTask $task, array $storage, ?array $clip): array
+    {
+        $row = $task->getData();
+        $template = $row['params_json']['font_template'] ?? null;
+        $row['output_url'] = $template === null ? SmartEditService::outputUrl($row) : '';
+        $result = self::describe($row, $storage);
+        if ($template === null || in_array($result['status'], ['failed', 'canceled'], true)) {
+            return $result;
+        }
+        $result['stage'] = !empty($row['params_json']['source_video_url']) || !empty($row['output_uri'])
+            ? 'applying_template' : 'merging';
+        if (($clip['status'] ?? '') === 'success') {
+            $result['status'] = 'success';
+            $result['video_url'] = $clip['video_url'];
+            $result['charged_points'] += (float)$clip['user_charge_points'];
+        } elseif (in_array($clip['status'] ?? $template['state'] ?? '', ['failed', 'canceled'], true)) {
+            $result['status'] = 'failed';
+            $result['error_message'] = ($clip['error'] ?? '') ?: '字体模板处理失败';
+        } else {
+            $result['status'] = 'processing';
+        }
+        return $result;
+    }
+
+    private static function describe(array $task, ?array $storage = null): array
     {
         $url = $task['status'] === SmartEditTask::STATUS_SUCCESS ? (string)$task['output_url'] : '';
         if ($url !== '') {
-            $config = SmartEditImsConfigService::getPlatform();
+            $config = $storage ?? SmartEditImsConfigService::getPlatform();
             if ($config['private_access'] && $task['storage_domain'] === $config['domain']) {
                 try {
                     $url = SmartEditImsConfigService::objectUrl($config, (string)$task['output_uri']);

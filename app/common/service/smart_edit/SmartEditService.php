@@ -321,7 +321,9 @@ class SmartEditService
                 'audios' => $audioInputs,
                 'batch_no' => $batchNo,
                 'combo_index' => $comboIndex,
-            ] + array_intersect_key($shared, ['subtitle_mode' => true, 'reference_id' => true, 'font_template' => true]) + ($modelHubVideoIds === [] ? [] : [
+            ] + array_intersect_key($shared, [
+                'subtitle_mode' => true, 'auto_subtitle_style' => true, 'reference_id' => true, 'font_template' => true,
+            ]) + ($modelHubVideoIds === [] ? [] : [
                 'model_hub_video_ids' => $modelHubVideoIds, 'model_hub_clip_bucket' => $config['bucket'],
             ]),
             'timeline_json' => $timeline,

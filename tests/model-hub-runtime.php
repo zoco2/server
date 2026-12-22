@@ -1085,7 +1085,14 @@ PROMPT;
         // 新短剧人物与商品走独立资料库。HTTP、租户归属、计费和回调沿用真实运行时。
         $install = file_get_contents(dirname(__DIR__) . '/public/install/db/like.sql');
         preg_match_all('/^CREATE TABLE IF NOT EXISTS `la_minidrama_[a-z_]+` \([\s\S]*?^\) ENGINE=InnoDB[^;]*;/m', $install, $schema);
-        check(count($schema[0]) === 9, '短剧 V1 的安装快照包含模板分类和共享申请表');
+        $requiredTables = [
+            'role', 'product', 'asset', 'job', 'template_category', 'template', 'template_approval', 'project', 'shot',
+            'role_management', 'role_version', 'role_voice', 'voice_generation',
+        ];
+        foreach ($requiredTables as $table) {
+            check(count(preg_grep('/^CREATE TABLE IF NOT EXISTS `la_minidrama_' . $table . '`/', $schema[0])) === 1,
+                '短剧 V1 安装快照应包含唯一的 ' . $table . ' 表');
+        }
         // 分镜回调会检查等待中的自动成片计划，该表来自独立升级脚本。
         $autoEdit = file_get_contents(dirname(__DIR__) . '/upgrade/20261208_minidrama_auto_edit.sql');
         foreach ([...$schema[0], $autoEdit] as $statement) {
@@ -1096,6 +1103,7 @@ PROMPT;
                 '/UNIQUE KEY \x60[^\x60]+\x60/',
             ], ['', '', '', '', '', 'UNIQUE'], $statement);
             $sqlite = str_ireplace('bigint unsigned NOT NULL AUTO_INCREMENT', 'INTEGER PRIMARY KEY', $sqlite);
+            $sqlite = str_ireplace('decimal(10,4) unsigned', 'decimal(10,4)', $sqlite);
             // 移除索引声明后，紧贴右括号的最后一个逗号在 SQLite 中没有语义。
             $sqlite = preg_replace('/,\s*\)\s*$/', ')', $sqlite);
             $db->execute($sqlite);
@@ -1438,6 +1446,9 @@ PROMPT;
             'shots_json' => '[{"name":"商品特写"}]',
             'canvas_layout_json' => '{"zoom":1}',
         ]);
+        check($send($template, $token, path: $mini . 'saveTemplate')['code'] === 0,
+            '模板的表单或分镜发生变化后，旧版本不能覆盖更新');
+        $template = $send([], $token, 'GET', path: $mini . 'templates')['data']['items'][0];
         unset($template['shots']);
         $editedTemplate = $send(array_replace($template, ['category_id' => null, 'category' => '古装带货']),
             $token, path: $mini . 'saveTemplate')['data'];
@@ -1704,8 +1715,12 @@ PROMPT;
         $savedShots = $saveReply['data'];
         [$firstSaved, $secondSaved] = $savedShots['items'];
         $legacyItems = array_map(static fn(array $item): array => array_diff_key($item,
-            ['model' => true, 'model_options' => true, 'reference_file_ids' => true]), $savedShots['items']);
-        $legacyProject = array_diff_key($savedShots['project'], ['reference_materials' => true, 'source_template_id' => true]);
+            ['model' => true, 'model_options' => true, 'reference_file_ids' => true, 'use_store' => true]), $savedShots['items']);
+        $legacyProject = array_diff_key($savedShots['project'], [
+            'reference_materials' => true, 'source_template_id' => true, 'store' => true, 'store_id' => true,
+        ]);
+        check($savedShots['project']['store_id'] === null && $savedShots['project']['store'] === null
+            && !$firstSaved['use_store'] && !$secondSaved['use_store'], '旧项目没有门店时不自动绑定门店');
         check($savedShots['project']['source_template_id'] === 42 && $firstSaved['reference_file_ids'] === []
             && $savedShots['revision'] === hash('sha256',
             json_encode([$legacyProject, $legacyItems], JSON_THROW_ON_ERROR)),
@@ -2513,6 +2528,58 @@ PROMPT;
         $mismatch = $send(['request_id' => 'audio-mismatch'] + $withOptions, $token, path: $audioPath)['data'];
         check($mismatch['audio_status'] === 'failed' && $mismatch['audio_url'] === '' && $imageBalance() === [15.0, 15.0],
             '网关返回的格式与请求不一致时不交付音频，按释放账单退回积分');
+
+        // 公开音频接口先查模型和报价，再传图试音，最后仅按 call_id 查询。
+        $photoUrl = 'https://assets.test/role.png';
+        $audition = [
+            'request_id' => 'audio-role-image-001', 'provider' => 'ark', 'model' => $audioModel,
+            'prompt' => '根据参考图匹配角色音色，只说一句：欢迎光临。',
+            'extra_body' => ['output_format' => 'wav', 'reference_image' => $photoUrl],
+        ];
+        $beforePhoto = count($httpCalls);
+        $wallet = $imageBalance();
+        check($send($audition, $token, path: $audioPath)['code'] === 0 && count($httpCalls) === $beforePhoto
+            && $wallet === $imageBalance(), '纯文字渠道不能把传图请求降级成付费的文字生成');
+        $audioIndex = array_key_last($imageCatalog['models']);
+        $imageCatalog['models'][$audioIndex]['providers'][0]['model_metadata']['audio_generation'] = [
+            'features' => ['reference_image' => true], 'limits' => ['max_reference_images' => 1],
+        ];
+        $supported = $send([], $token, 'GET', path: $audioModelsPath)['data']['models'][0];
+        check($supported['provider'] === 'ark' && $supported['model'] === $audioModel
+            && $supported['reference_image'] === true && $supported['reserved_points'] === '2.50',
+            'audioModels 返回按次价格和图片能力');
+        foreach ([null, '', [], [$photoUrl]] as $invalidImage) {
+            $bad = $audition;
+            $bad['extra_body']['reference_image'] = $invalidImage;
+            check($send($bad, $token, path: $audioPath)['code'] === 0, '拒绝无效图片字段');
+        }
+        check($send($audition + ['reference_image' => $photoUrl], $token, path: $audioPath)['code'] === 0
+            && count($httpCalls) === $beforePhoto && $wallet === $imageBalance(), '禁止重复图片字段，校验失败不预占');
+
+        $replies[] = [200, 'req_audio_photo', '', [
+            'model' => $audioModel, 'content' => ['audios' => [['url' => $wavUrl]]], 'output_format' => 'wav',
+        ]];
+        $photoPending = $send($audition, $token, path: $audioPath)['data'];
+        [, $headers, $payload] = end($httpCalls);
+        check($photoPending['request_id'] === $audition['request_id'] && $photoPending['call_id'] > 0
+            && $photoPending['audio_url'] === '' && $headers['x-model-hub-provider'] === 'ark'
+            && $payload === ['model' => $audioModel, 'prompt' => $audition['prompt'],
+                'output_format' => 'wav', 'reference_image' => $photoUrl], 'audioGenerate 传入文字和单张参考图');
+        $charges['req_audio_photo'] = $bill('req_audio_photo', 'req_audio_photo', 'settled', 25_000_000);
+        $query = ['call_id' => $photoPending['call_id']];
+        $photoDone = $send([], $token, 'GET', path: $audioStatusPath, query: $query)['data'];
+        $replay = $audition;
+        unset($replay['extra_body']['reference_image']);
+        $replay['reference_image'] = $photoUrl;
+        check($photoDone['status'] === 'settled' && $photoDone['audio_status'] === 'success'
+            && $photoDone['audio_url'] === $wavUrl && $photoDone['output_format'] === 'wav'
+            && $photoDone['charged_points'] === '2.50'
+            && $send($replay, $token, path: $audioPath)['data'] === $photoDone
+            && $send([], $sameTenantOtherToken, 'GET', path: $audioStatusPath, query: $query)['code'] === 0,
+            'audioStatus 仅向本人按调用单返回结算后的音频，重试兼容两种传参方式');
+        $replay['reference_image'] .= '?changed=1';
+        check($send($replay, $token, path: $audioPath)['code'] === 0 && count($httpCalls) === $beforePhoto + 1
+            && $imageBalance() === [$wallet[0] - 2.5, $wallet[1] - 2.5], '同号不能换图，生成和扣费各一次');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);

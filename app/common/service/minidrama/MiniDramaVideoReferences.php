@@ -51,7 +51,38 @@ final class MiniDramaVideoReferences
         foreach ($aliases as $sourceKey => $tokens) {
             $sources[$sourceKey]['mention_aliases'] = $tokens;
         }
+        $storeId = $values['store_id'] ?? null;
+        $token = MiniDramaMaterialMentions::storeToken($shot['prompt_template'] . "\n" . $shot['dialogue'], $storeId);
+        if ($token !== null || !empty($bindings['use_store'])) {
+            if ($storeId === null) {
+                throw new InvalidArgumentException('请先为剧本关联门店');
+            }
+            $sources['store:' . $storeId] = self::storeSource($user, $storeId, (string)$shot['prompt_template'], $sources);
+        }
         return $sources;
+    }
+
+    public static function storeSource(int $user, int $storeId, string $prompt, array &$sources = []): array
+    {
+        $material = MiniDramaStores::generation($user, $storeId, $prompt);
+        [$store, $photo, $file] = $material;
+        $label = ($material[3] ?? '') ?: '门店实景';
+        $details = [$store, $file['uri'] ?? null, $file['storage_scope'] ?? null,
+            $file['storage_engine'] ?? null, $file['storage_domain'] ?? null];
+        $identity = [(int)($photo['id'] ?? 0), (int)($photo['file_id'] ?? 0),
+            hash('sha256', json_encode($details, JSON_THROW_ON_ERROR))];
+        foreach ($photo ? $sources : [] as $key => $source) {
+            $asset = $source['asset'];
+            if ($key === 'image:' . $photo['file_id'] || ($asset instanceof MiniDramaAsset
+                && (int)$asset['user_id'] === $user && (int)$asset['file_id'] === (int)$photo['file_id'])) {
+                $sources[$key]['name'] .= '（' . $label . '）';
+                $file = null;
+                break;
+            }
+        }
+        return [
+            'name' => $label, 'store' => $store, 'asset' => $file, 'store_identity' => $identity,
+        ];
     }
 
     private static function mentions(int $user, MiniDramaShot $shot, array $authorized, array $attached): array
@@ -101,6 +132,9 @@ final class MiniDramaVideoReferences
     {
         return array_map(static function (array $source): array {
             $asset = $source['asset'];
+            if (isset($source['store'])) {
+                return $source['store_identity'];
+            }
             $fileIdentity = $asset instanceof MiniDramaAsset ? (int)$asset['file_id'] : hash('sha256', json_encode([
                 $asset['uri'], $asset['storage_scope'], $asset['storage_engine'], $asset['storage_domain'],
             ], JSON_THROW_ON_ERROR));
@@ -117,7 +151,14 @@ final class MiniDramaVideoReferences
         $markers = [];
         $aliases = [];
         $names = [];
+        $store = null;
         foreach ($sources as $key => $source) {
+            if (isset($source['store'])) {
+                $store = $source['store'];
+                if (!$source['asset']) {
+                    continue;
+                }
+            }
             $kind = $source['kind'] ?? 'image';
             $marker = MiniDramaMaterialMentions::FILE_LABELS[$kind] . ++$counts[$kind];
             $markers[$key] = $marker;
@@ -132,15 +173,29 @@ final class MiniDramaVideoReferences
                 $kind = self::KINDS[$match[1]];
                 return $aliases[$match[0]] ?? $markers[$kind . ':' . $match[2]] ?? $match[0];
             }, $prompt) ?? $prompt;
+        if ($store) {
+            $prompt = preg_replace_callback(MiniDramaMaterialMentions::STORE, static fn(): string => $store['name'], $prompt);
+            $details = [];
+            foreach (['name' => '名称', 'address' => '地址', 'intro' => '简介', 'business_hours' => '营业时间', 'specialty_products' => '特色产品'] as $key => $label) {
+                if (($store[$key] ?? '') !== '' && ($key !== 'name' || !str_contains($prompt, $store[$key]))) {
+                    $details[] = $label . '：' . preg_replace('/\s+/u', ' ', $store[$key]);
+                }
+            }
+            if ($details) {
+                $prompt = '【门店资料】' . implode('；', $details) . "\n" . $prompt;
+            }
+        }
         $heading = $counts['video'] || $counts['audio'] ? '参考素材对应：' : '参考图对应：';
-        return $heading . implode('；', $names) . "。\n" . $prompt;
+        return ($names ? $heading . implode('；', $names) . "。\n" : '') . $prompt;
     }
 
     public static function counts(array $sources): array
     {
         $counts = array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), 0);
         foreach ($sources as $source) {
-            $counts[$source['kind'] ?? 'image']++;
+            if ($source['asset'] !== null) {
+                $counts[$source['kind'] ?? 'image']++;
+            }
         }
         return $counts;
     }
@@ -150,6 +205,9 @@ final class MiniDramaVideoReferences
         $urls = array_fill_keys(array_keys(MiniDramaMaterialMentions::FILE_LABELS), []);
         foreach ($sources as $source) {
             $asset = $source['asset'];
+            if ($asset === null) {
+                continue;
+            }
             $url = $asset instanceof MiniDramaAsset
                 ? MiniDramaLibrary::assetDto($asset, signedUrlTtlSeconds: self::URL_TTL_SECONDS)['url']
                 : FileService::getFileUrlByStorage((string)$asset['uri'], (string)$asset['storage_scope'],

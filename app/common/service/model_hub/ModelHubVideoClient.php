@@ -120,6 +120,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             );
         }
         $quote = $this->quote($provider, $spec + self::referencePayload($referenceImages, $referenceVideos, $referenceAudios));
+        if (isset($spec['first_frame_image']) && ($quote['first_frame_image_count'] ?? null) !== 1) {
+            throw new InvalidArgumentException('Model Hub 未确认首帧输入');
+        }
         if ($referenceImages !== [] && ($quote['reference_image_count'] ?? null) !== count($referenceImages)) {
             throw new InvalidArgumentException('Model Hub 未确认参考图片，请核对所选模型或网关版本');
         }
@@ -150,7 +153,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
 
     public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId,
         array $referenceImages = [], array $referenceVideos = [], array $referenceAudios = [],
-        ?string $referenceTaskType = null): array
+        ?string $referenceTaskType = null, ?string $firstFrameImage = null): array
     {
         $headers = $this->headers() + [
             'Content-Type' => 'application/json',
@@ -168,6 +171,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         ] + self::referencePayload($referenceImages, $referenceVideos, $referenceAudios);
         if ($referenceTaskType !== null) {
             $payload['reference_task_type'] = $referenceTaskType;
+        }
+        if ($firstFrameImage !== null) {
+            $payload['first_frame_image'] = $firstFrameImage;
         }
         $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode($payload, JSON_THROW_ON_ERROR), self::options());
         return $this->receipt($response, 202);

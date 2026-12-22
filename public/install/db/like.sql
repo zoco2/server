@@ -15061,6 +15061,92 @@ CREATE TABLE IF NOT EXISTS `la_minidrama_role` (
   KEY `idx_minidrama_role_owner` (`tenant_id`,`user_id`,`delete_time`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货人物库';
 
+-- 移出仅影响“我的角色”展示。AI 图片副本通过本人已有的归档资产取图，不复制生成任务。
+CREATE TABLE IF NOT EXISTS `la_minidrama_role_management` (
+  `tenant_id` int unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `role_id` bigint unsigned NOT NULL,
+  `archived` tinyint unsigned NOT NULL DEFAULT 0,
+  `copy_asset_id` bigint unsigned DEFAULT NULL,
+  `source_asset_id` bigint unsigned DEFAULT NULL,
+  `update_time` int unsigned NOT NULL,
+  PRIMARY KEY (`tenant_id`,`user_id`,`role_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货个人角色管理';
+
+-- 版本只记录资料和素材身份，预览时重新鉴权、签发地址。
+CREATE TABLE IF NOT EXISTS `la_minidrama_role_version` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `tenant_id` int unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `role_id` bigint unsigned NOT NULL,
+  `name` varchar(120) NOT NULL,
+  `description` text NOT NULL,
+  `asset_id` bigint unsigned DEFAULT NULL,
+  `voice_json` json DEFAULT NULL,
+  `snapshot_hash` char(64) NOT NULL,
+  `create_time` int unsigned NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_minidrama_role_version` (`tenant_id`,`user_id`,`role_id`,`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货个人角色版本';
+
+-- 仅保存个人角色与租户音频的关联，预览地址按需签发。
+CREATE TABLE IF NOT EXISTS `la_minidrama_role_voice` (
+  `tenant_id` int unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `role_id` bigint unsigned NOT NULL,
+  `file_id` int unsigned NOT NULL COMMENT '当前用户的租户音频文件 ID',
+  `duration_ms` int unsigned NOT NULL COMMENT '试听时长（毫秒）',
+  `source` varchar(16) NOT NULL COMMENT 'upload 或 generated',
+  `direction` varchar(300) NOT NULL DEFAULT '' COMMENT '声音要求',
+  `audition_text` varchar(80) NOT NULL DEFAULT '' COMMENT '试音台词',
+  `create_time` int unsigned NOT NULL DEFAULT 0,
+  `update_time` int unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`tenant_id`,`user_id`,`role_id`),
+  KEY `idx_minidrama_voice_file` (`tenant_id`,`user_id`,`file_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧带货个人角色声音';
+
+-- V1 个人角色试音回执。声音保存到角色前，仅关联当前用户自己的音频文件。
+CREATE TABLE IF NOT EXISTS `la_minidrama_voice_generation` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `tenant_id` int unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `role_id` bigint unsigned NOT NULL,
+  `asset_id` bigint unsigned NOT NULL,
+  `request_key` char(64) NOT NULL,
+  `input_hash` char(64) NOT NULL,
+  `status` varchar(16) NOT NULL,
+  `direction` varchar(300) NOT NULL DEFAULT '',
+  `text` varchar(80) NOT NULL,
+  `file_id` bigint unsigned DEFAULT NULL,
+  `duration` decimal(10,4) unsigned DEFAULT NULL,
+  `error` varchar(255) NOT NULL DEFAULT '',
+  `receipt` json DEFAULT NULL,
+  `create_time` int unsigned NOT NULL,
+  `update_time` int unsigned NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_voice_generation_request` (`tenant_id`,`user_id`,`request_key`),
+  KEY `idx_voice_generation_role` (`tenant_id`,`user_id`,`role_id`,`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `la_minidrama_store_profile` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `tenant_id` int unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `merchant_store_id` bigint unsigned DEFAULT NULL,
+  `name` varchar(100) NOT NULL,
+  `address` varchar(255) NOT NULL DEFAULT '',
+  `business_hours` varchar(64) NOT NULL DEFAULT '',
+  `intro` varchar(1000) NOT NULL DEFAULT '',
+  `logo_url` varchar(500) NOT NULL DEFAULT '',
+  `media_json` json NOT NULL,
+  `create_time` int unsigned NOT NULL,
+  `update_time` int unsigned NOT NULL,
+  `delete_time` int unsigned DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_minidrama_store_merchant` (`tenant_id`,`user_id`,`merchant_store_id`),
+  KEY `idx_minidrama_store_owner` (`tenant_id`,`user_id`,`delete_time`,`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='短剧门店资料';
+
 CREATE TABLE IF NOT EXISTS `la_minidrama_product` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '商品 ID',
   `tenant_id` int unsigned NOT NULL COMMENT '所属租户 ID',

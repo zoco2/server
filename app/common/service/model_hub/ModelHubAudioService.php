@@ -11,18 +11,38 @@ final class ModelHubAudioService
 {
     private const RECEIPT_WAIT_SECONDS = 190;
 
-    public static function submit(
-        int $user, string $requestId, string $provider, string $model, string $prompt, array $options = []
-    ): ModelHubCall
+    private static function generationRequest(string $provider, string $model, string $prompt, array $options): array
     {
-        $client = ModelHubAudioClient::configured();
-        [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, 'audio-generation:' . $requestId, [
+        return [
             'capability' => ModelHubAudioClient::CAPABILITY,
             'model' => $model,
             'estimated_units' => 1,
             'parameters' => ['provider' => $provider, 'prompt' => $prompt] + $options,
-        ], ['request_id' => $requestId, 'provider' => $provider],
-            static fn(): array => $client->generationQuote($provider, $model));
+        ];
+    }
+
+    public static function findSubmitted(
+        int $user, string $requestId, string $provider, string $model, string $prompt, array $options
+    ): ?ModelHubCall {
+        return ModelHubRuntimeService::findCallForUser($user, 'audio-generation:' . $requestId,
+            self::generationRequest($provider, $model, $prompt, $options));
+    }
+
+    public static function submit(
+        int $user, string $requestId, string $provider, string $model, string $prompt, array $options = [],
+        ?float $expectedPoints = null
+    ): ModelHubCall
+    {
+        $client = ModelHubAudioClient::configured();
+        [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, 'audio-generation:' . $requestId,
+            self::generationRequest($provider, $model, $prompt, $options), ['request_id' => $requestId, 'provider' => $provider],
+            static function () use ($client, $provider, $model, $options, $expectedPoints): array {
+                $quote = $client->generationQuote($provider, $model, isset($options['reference_image']));
+                if ($expectedPoints !== null && ModelHubBillingClient::points($quote['estimated_amount_nano'], true) !== $expectedPoints) {
+                    throw new InvalidArgumentException('声音生成费用已变化，请重新估价。');
+                }
+                return $quote;
+            });
 
         if (!$fresh) {
             return ModelHubMediaSettlement::reconcile($call, $client);

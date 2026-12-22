@@ -416,6 +416,7 @@ final class MiniDramaRoleImages
 
     private static function assetImageJob(MiniDramaAsset $asset): ?MiniDramaJob
     {
+        $asset = MiniDramaRoleManagement::originalAsset($asset);
         $kind = (string)$asset['target_kind'];
         if (!in_array($kind, ['role', 'product'], true)) {
             return null;

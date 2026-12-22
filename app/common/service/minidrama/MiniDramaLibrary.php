@@ -69,7 +69,22 @@ final class MiniDramaLibrary
         foreach (self::records($kind, $user, true)->order('id', 'desc')->select() as $item) {
             $items[] = self::describe($kind, $item);
         }
-        return $items;
+        return $kind === 'role' ? self::roleItems($user, $items) : $items;
+    }
+
+    private static function roleItems(int $user, array $items): array
+    {
+        return MiniDramaRoleManagement::attach($user, MiniDramaRoleVoices::attach($user, $items));
+    }
+
+    public static function roleDto(MiniDramaRole $role): array
+    {
+        return self::roleItems((int)$role['user_id'], [self::describe('role', $role)])[0];
+    }
+
+    public static function supportsRoleVoice(): bool
+    {
+        return MiniDramaRoleVoices::available();
     }
 
     /** 剧本可关联平台、本租户共享及当前用户的有效资料。 */
@@ -80,6 +95,20 @@ final class MiniDramaLibrary
         }
         if ($productId !== null && !self::records('product', $user, true)->where('id', $productId)->find()) {
             throw new InvalidArgumentException('请选择可用的商品资料');
+        }
+    }
+
+    /** 校验生图提示词对应的角色图，封面变更后不能把旧提示词绑定到新图。 */
+    public static function requireRoleCovers(int $user, array $covers): void
+    {
+        foreach (self::records('role', $user, true)->whereIn('id', array_keys($covers))->select() as $role) {
+            $id = (int)$role['id'];
+            if ((int)(self::currentRoleAsset($role)['id'] ?? 0) === $covers[$id]) {
+                unset($covers[$id]);
+            }
+        }
+        if ($covers) {
+            throw new InvalidArgumentException('角色图片已有变化，请刷新角色资料后重试');
         }
     }
 
@@ -241,11 +270,14 @@ final class MiniDramaLibrary
             throw new InvalidArgumentException('只能指定一张封面');
         }
 
-        $item = Db::transaction(static function () use ($kind, $user, $id, $data, $files, $coverId, $coverFile) {
+        $item = Db::transaction(static function () use ($kind, $user, $id, $data, $files, $coverId, $coverFile, $input) {
             if ($id !== null) {
                 $item = self::records($kind, $user)->where('id', $id)->lock(true)->findOrEmpty();
                 if ($item->isEmpty()) {
                     throw new InvalidArgumentException('资料不存在');
+                }
+                if ($item instanceof MiniDramaRole) {
+                    MiniDramaRoleManagement::record($item, true);
                 }
             } else {
                 $item = $kind === 'role' ? new MiniDramaRole() : new MiniDramaProduct();
@@ -278,9 +310,15 @@ final class MiniDramaLibrary
                 $data['cover_asset_id'] = $firstUpload;
             }
             $item->save($data);
+            if ($kind === 'role' && array_key_exists('voice_file_id', $input)) {
+                MiniDramaRoleVoices::save($user, $item, $input);
+            }
+            if ($item instanceof MiniDramaRole) {
+                MiniDramaRoleManagement::record($item);
+            }
             return $item;
         });
-        return self::describe($kind, $item);
+        return $item instanceof MiniDramaRole ? self::roleDto($item) : self::describe($kind, $item);
     }
 
     public static function assets(string $kind, int $user, int $itemId): Query
@@ -296,8 +334,9 @@ final class MiniDramaLibrary
         ])->whereNull('delete_time');
     }
 
-    public static function assetDto(MiniDramaAsset $asset, ?string $currentUrl = null, ?int $signedUrlTtlSeconds = null): array
-    {
+    public static function assetDto(
+        MiniDramaAsset $asset, ?string $currentUrl = null, ?int $signedUrlTtlSeconds = null, bool $includeUploadUri = false
+    ): array {
         $fileId = (int)$asset['file_id'];
         $owner = (int)$asset['user_id'];
         if ($owner === 0) {
@@ -311,7 +350,11 @@ final class MiniDramaLibrary
                 $file['uri'], $file['storage_scope'] ?? '', $file['storage_engine'] ?? '', $file['storage_domain'] ?? '',
                 $signedUrlTtlSeconds
             );
-            return ['id' => (int)$asset['id'], 'file_id' => $fileId, 'url' => $url];
+            $dto = ['id' => (int)$asset['id'], 'file_id' => $fileId, 'url' => $url];
+            if ($includeUploadUri && !$file->isEmpty() && str_starts_with((string)$file['uri'], 'uploads/')) {
+                $dto['uri'] = (string)$file['uri'];
+            }
+            return $dto;
         }
         return ['id' => (int)$asset['id'], 'url' => $currentUrl ?? MiniDramaRoleImages::imageUrl(
             $asset, $signedUrlTtlSeconds === null ? null : min(300, $signedUrlTtlSeconds)
@@ -327,7 +370,9 @@ final class MiniDramaLibrary
         } else {
             $role->where('cover_asset_id', $expectedId);
         }
-        $role->update(['cover_asset_id' => (int)$asset['id']]);
+        if ($role->update(['cover_asset_id' => (int)$asset['id']]) && MiniDramaRoleManagement::available()) {
+            MiniDramaRoleManagement::record(self::role((int)$asset['user_id'], (int)$asset['target_id']));
+        }
     }
 
     public static function isCurrentRoleImage(MiniDramaAsset $asset): bool
@@ -358,7 +403,7 @@ final class MiniDramaLibrary
             ->where('id', (int)$asset['target_id'])->value('cover_asset_id') === (int)$asset['id'];
     }
 
-    private static function currentRoleAsset(MiniDramaRole $role): MiniDramaAsset
+    public static function currentRoleAsset(MiniDramaRole $role): MiniDramaAsset
     {
         $assets = self::itemAssets('role', $role);
         $shared = (int)$role['user_id'] === 0;
@@ -384,8 +429,17 @@ final class MiniDramaLibrary
         return $chosen;
     }
 
+    public static function reusableRoleImage(MiniDramaAsset $asset): bool
+    {
+        $resource = (string)($asset['gateway_resource_id'] ?? '');
+        return (int)$asset['job_id'] > 0 && preg_match('/\Aimg_[a-zA-Z0-9_-]{1,76}\z/', $resource)
+            && MiniDramaRoleImages::hasArchivedImageSource($asset)
+            && (self::roleImageResult($asset)['images'][0]['id'] ?? null) === $resource;
+    }
+
     private static function roleImageResult(MiniDramaAsset $asset): array
     {
+        $asset = MiniDramaRoleManagement::originalAsset($asset);
         $jobId = (int)$asset['job_id'];
         if ($jobId <= 0) {
             return [];
@@ -400,6 +454,12 @@ final class MiniDramaLibrary
         return (array)($call['result'] ?? []);
     }
 
+    public static function roleImageDto(MiniDramaAsset $asset, bool $editable): array
+    {
+        $threeView = $editable && (self::roleImageResult($asset)['three_view'] ?? false) === true;
+        return self::assetDto($asset, includeUploadUri: $editable) + ($threeView ? ['three_view' => true] : []);
+    }
+
     private static function describe(string $kind, MiniDramaModel $item): array
     {
         $itemId = (int)$item['id'];
@@ -412,8 +472,7 @@ final class MiniDramaLibrary
             $current = self::currentRoleAsset($item);
             $coverId = $current->isEmpty() ? null : (int)$current['id'];
             if ($coverId !== null) {
-                $threeView = $editable && (self::roleImageResult($current)['three_view'] ?? false) === true;
-                $images[] = self::assetDto($current) + ($threeView ? ['three_view' => true] : []);
+                $images[] = self::roleImageDto($current, $editable);
             }
         } else {
             $query = self::itemAssets('product', $item);

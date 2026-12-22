@@ -25,6 +25,9 @@ final class MiniDramaPublishedTemplates
     {
         $template = new MiniDramaTemplate($row);
         $native = $template->nativeTemplate();
+        if (isset($native['store_id']) || preg_match(MiniDramaMaterialMentions::STORE, (string)($row['script_template'] ?? ''))) {
+            throw new InvalidArgumentException('请移除模板中的私人门店资料后再申请共享');
+        }
         if ($native === [] && $template->legacyTemplate() !== []) {
             throw new InvalidArgumentException('旧模板素材未独立保存，请从项目创建模板后重新申请');
         }

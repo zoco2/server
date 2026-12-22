@@ -313,7 +313,9 @@ final class MiniDramaTemplateReview
                 $schema = is_object($schema) ? $schema : (object)['fields' => $schema];
                 unset($schema->native_template, $schema->legacy_template);
                 $schema->published_template = $published;
-                Db::name('minidrama_template')->where('id', (int)$template['id'])->update([
+                // 审核通过后使用公共素材映射，不发布原作者的个人画布、素材编号或起草提示。
+                $removePrivateLayout = MiniDramaCanvasTemplates::stored($template) === null ? [] : ['canvas_layout_json' => null];
+                Db::name('minidrama_template')->where('id', (int)$template['id'])->update($removePrivateLayout + [
                     'tenant_id' => $tenant, 'user_id' => 0, 'category_id' => $category,
                     'form_schema_json' => json_encode($schema, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
                     'update_time' => time(),
