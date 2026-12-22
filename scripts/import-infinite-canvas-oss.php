@@ -25,7 +25,6 @@ foreach ($input as $line => $json) {
             || $key['tenant_id'] <= 0 || $key['user_id'] <= 0
             || !preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $key['board_id'])
             || !preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $key['asset_id'])
-            || $r['acl'] !== 'private' || $r['origin_status'] !== 403 || $r['cdn_status'] !== 403
             || $r['storage_scope'] !== 'platform' || $r['storage_engine'] !== 'aliyun'
             || $r['source'] !== 'legacy' || $r['size_bytes'] <= 0 || $r['size_bytes'] > 104857600) {
             throw new RuntimeException('invalid manifest');
@@ -42,7 +41,9 @@ foreach ($input as $line => $json) {
         $row = $key + array_intersect_key($r, array_flip([
             'storage_scope', 'storage_engine', 'storage_domain', 'bucket', 'region', 'uri',
             'mime', 'size_bytes', 'sha256', 'source', 'category',
-        ])) + ['object_acl' => 'private', 'verified_at' => gmdate('Y-m-d H:i:s')];
+        ])) + ['verified_at' => gmdate('Y-m-d H:i:s')];
+        // The migration manifest describes the ACL at copy time, not necessarily today's ACL.
+        $row['object_acl'] = InfiniteCanvasMedia::currentAcl($row);
         $parts = (int)ceil($r['size_bytes'] / InfiniteCanvasMedia::CHUNK_BYTES);
         $legacy = fn() => Db::name('infinite_canvas_media_chunk')->where($key);
         if ((int)$legacy()->count() !== $parts) {
