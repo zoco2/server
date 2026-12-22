@@ -5,13 +5,14 @@ namespace app\api\controller;
 use app\common\service\model_hub\CanvasVideoService;
 use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubVideoService;
+use app\common\service\InfiniteCanvasMedia;
 use InvalidArgumentException;
 use think\Response;
 use think\facade\Db;
 
 class InfiniteCanvasController extends BaseApiController
 {
-    private const CHUNK_BYTES = 524288;
+    private const CHUNK_BYTES = InfiniteCanvasMedia::CHUNK_BYTES;
     private const MAX_PARTS = 200;
 
     public function lists()
@@ -61,6 +62,13 @@ class InfiniteCanvasController extends BaseApiController
                     }
                 }
             }
+            if ($assetIds) {
+                $indexed = Db::name('infinite_canvas_asset')->where($this->owner())->where('board_id', $id)
+                    ->whereIn('asset_id', array_map('strval', array_keys($assetIds)))->column('asset_id');
+                foreach ($indexed as $assetId) {
+                    unset($assetIds[$assetId]);
+                }
+            }
             foreach (array_keys($assetIds) as $assetId) {
                 $parts = $this->media($id, (string)$assetId)->where('part', 0)->value('parts');
                 if (!$parts || (int)$this->media($id, (string)$assetId)->count() !== (int)$parts) {
@@ -83,8 +91,22 @@ class InfiniteCanvasController extends BaseApiController
     public function mediaDetail()
     {
         return $this->respond(function () {
-            $record = $this->media($this->key('board_id'), $this->key('asset_id'))
-                ->where('part', $this->integer('part', 0, self::MAX_PARTS - 1))->find();
+            $board = $this->key('board_id');
+            $asset = $this->key('asset_id');
+            $part = $this->integer('part', 0, self::MAX_PARTS - 1);
+            $index = $this->asset($board, $asset);
+            if ($index) {
+                try {
+                    return ['chunk' => InfiniteCanvasMedia::read($index, $part)];
+                } catch (\Throwable $error) {
+                    // Only migrated objects have a matching legacy copy.
+                    if ($index['source'] !== 'legacy') {
+                        throw $error;
+                    }
+                    \think\facade\Log::warning('Canvas OSS fallback: ' . get_class($error));
+                }
+            }
+            $record = $this->media($board, $asset)->where('part', $part)->find();
             return ['chunk' => $record ? [
                 'parts' => (int)$record['parts'],
                 'mime' => $record['mime'],
@@ -108,6 +130,17 @@ class InfiniteCanvasController extends BaseApiController
                 || !is_string($mime) || !preg_match('/\A[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+\z/', $mime)
                 || strlen($mime) > 128) {
                 throw new InvalidArgumentException('画布素材分片无效');
+            }
+            $key = $this->owner() + ['board_id' => $board, 'asset_id' => $asset];
+            $index = $this->asset($board, $asset);
+            if ($index) {
+                InfiniteCanvasMedia::checkRetry($index, $part, $parts, $mime, $content);
+                return ['stored' => true];
+            }
+            // Finish uploads begun before the switch with their original storage.
+            if (env('canvas.oss_write', false) && !$this->media($board, $asset)->where('part', 0)->value('id')) {
+                InfiniteCanvasMedia::store($key, $part, $parts, $mime, $content);
+                return ['stored' => true];
             }
             if ($part > 0) {
                 $first = $this->media($board, $asset)->where('part', 0)->field('parts,mime')->find();
@@ -258,6 +291,12 @@ class InfiniteCanvasController extends BaseApiController
     {
         return Db::name('infinite_canvas_media_chunk')->where($this->owner())
             ->where('board_id', $board)->where('asset_id', $asset);
+    }
+
+    private function asset(string $board, string $asset): ?array
+    {
+        return Db::name('infinite_canvas_asset')->where($this->owner())
+            ->where('board_id', $board)->where('asset_id', $asset)->find() ?: null;
     }
 
     private function key(string $field): string
