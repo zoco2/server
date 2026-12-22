@@ -71,8 +71,9 @@ class LoginController extends BaseApiController
      */
     public function account()
     {
-        $params = (new LoginAccountValidate())->post()->goCheck();
-        $result = LoginLogic::login($params);
+        $validator = new LoginAccountValidate();
+        $params = $validator->post()->goCheck();
+        $result = LoginLogic::login($params, $validator->getVerifiedUser());
         if (false === $result) {
             return $this->fail(LoginLogic::getError());
         }

@@ -32,6 +32,12 @@ use think\facade\Config;
  */
 class LoginAccountValidate extends BaseValidate
 {
+    private ?User $verifiedUser = null;
+
+    public function getVerifiedUser(): ?User
+    {
+        return $this->verifiedUser;
+    }
 
     protected $rule = [
         'terminal' => 'require|in:' . UserTerminalEnum::WECHAT_MMP . ',' . UserTerminalEnum::WECHAT_OA . ','
@@ -63,6 +69,7 @@ class LoginAccountValidate extends BaseValidate
      */
     public function checkConfig($scene, $rule, $data)
     {
+        $this->verifiedUser = null;
         $config = ConfigService::get('login', 'login_way');
         if (!in_array($scene, $config)) {
             return '不支持的登录方式';
@@ -112,7 +119,7 @@ class LoginAccountValidate extends BaseValidate
         }
 
         $userInfo = User::where($where)
-            ->field(['password,is_disable'])
+            ->field('id,tenant_id,password,is_disable')
             ->findOrEmpty();
 
         if ($userInfo->isEmpty()) {
@@ -135,6 +142,7 @@ class LoginAccountValidate extends BaseValidate
         }
 
         $userAccountSafeCache->relieve();
+        $this->verifiedUser = $userInfo;
 
         return true;
     }
