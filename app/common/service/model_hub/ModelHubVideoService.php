@@ -16,11 +16,11 @@ final class ModelHubVideoService
     /** 预占和业务任务提交后才调用网关。断连时保留原调用号和预占。 */
     public static function dispatch(ModelHubCall $call, string $provider, string $model, string $prompt, string $size, int $seconds,
         string $webhookId, array $referenceImages = [], array $referenceVideos = [], array $referenceAudios = [],
-        ?string $referenceTaskType = null): ModelHubCall
+        ?string $referenceTaskType = null, ?string $firstFrameImage = null): ModelHubCall
     {
         try {
             $receipt = ModelHubVideoClient::configured()->submit((string)$call['call_key'], $provider, $model, $prompt, $size,
-                $seconds, $webhookId, $referenceImages, $referenceVideos, $referenceAudios, $referenceTaskType);
+                $seconds, $webhookId, $referenceImages, $referenceVideos, $referenceAudios, $referenceTaskType, $firstFrameImage);
         } catch (Throwable) {
             $receipt = ['video_status' => 'submission_unknown'];
         }
@@ -45,7 +45,10 @@ final class ModelHubVideoService
             return ModelHubMediaSettlement::reconcile($call, ModelHubVideoClient::configured());
         }
         if (!ModelHubVideoClient::isVideoId($videoId)) {
-            if ($call['status'] === 'running' && time() - (int)$call['create_time'] >= self::SUBMISSION_STALE_AFTER) {
+            // 等待前段的视频尚未发往网关。提交超时只从实际派单时计算。
+            $sentAt = $call['result']['video_dispatch_at'] ?? $call['create_time'];
+            if ($call['status'] === 'running' && empty($call['result']['waiting_for_shot'])
+                && time() - (int)$sentAt >= self::SUBMISSION_STALE_AFTER) {
                 // PHP 进程可能在派单中退出。超时后显示待核对，不重新派单。
                 return self::applyReceipt((int)$call['id'], (int)$call['user_id'], ['video_status' => 'submission_unknown'], unboundOnly: true);
             }

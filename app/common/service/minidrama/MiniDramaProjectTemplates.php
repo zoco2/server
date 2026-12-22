@@ -31,6 +31,7 @@ final class MiniDramaProjectTemplates
             'source_project_id' => $source['project']['id'],
             'role_ids' => $source['project']['role_ids'],
             'product_id' => $source['project']['product_id'],
+            'store_id' => $source['project']['store_id'] ?? null,
             'reference_file_ids' => array_column($source['project']['reference_materials'], 'id'),
         ];
     }
@@ -63,18 +64,26 @@ final class MiniDramaProjectTemplates
         MiniDramaLibrary::requireScriptReferences($user, $roleIds, $productId);
         $files = $metadata['reference_file_ids'] ?? [];
         MiniDramaReferenceMaterials::requireOwned($user, $files);
+        $storeId = $metadata['store_id'] ?? null;
+        $stores = MiniDramaStores::lookup($user, [$storeId]);
         return [
             'role_ids' => $roleIds,
             'product_id' => $productId,
+            'store_id' => $storeId,
+            'store' => $stores[$storeId] ?? null,
             'reference_materials' => MiniDramaReferenceMaterials::describe($user, $files),
             'script_text' => (string)$template['script_template'],
             'shots' => MiniDramaTemplates::shotDefaults($template, true),
-        ];
+        ] + MiniDramaCanvasTemplates::settings($template, $metadata);
     }
 
     public static function checkShotBindings(array $shots, array $metadata): void
     {
         foreach ($shots as $shot) {
+            MiniDramaMaterialMentions::storeToken(($shot['prompt_template'] ?? '') . "\n" . ($shot['dialogue'] ?? ''), $metadata['store_id'] ?? null);
+            if (!empty($shot['use_store']) && empty($metadata['store_id'])) {
+                throw new InvalidArgumentException('请选择来源项目已关联的门店');
+            }
             if (array_diff($shot['role_ids'] ?? [], $metadata['role_ids'] ?? []) !== []
                 || array_diff($shot['reference_file_ids'] ?? [], $metadata['reference_file_ids'] ?? []) !== []
                 || ($shot['use_product'] && ($metadata['product_id'] ?? null) === null)) {

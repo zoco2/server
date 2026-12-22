@@ -59,11 +59,17 @@ final class MiniDramaVideoMerge
             $points = $state['reserved_points'];
             $task = SmartEditService::createTask($tenant, $user, [
                 'title' => (string)$project['name'], 'aspect_ratio' => $aspectRatio, 'unit_points' => $points,
+                'reference_id' => 'minidrama:' . $projectId,
             ], [], modelHubVideoIds: array_column($sources, 'video_id'));
             SmartEditBillingService::reserve($tenant, $user, $points, 1, (string)$task['task_no']);
 
             $values = (array)$project['form_values_json'];
-            $values[self::PROJECT_KEY] = ['task_id' => (int)$task['id'], 'source' => $fingerprint];
+            // 早期合并任务没有 reference_id，第一次替换时保留其唯一可核验的项目关联。
+            $prior = $values[self::PROJECT_KEY] ?? [];
+            $values[self::PROJECT_KEY] = [
+                'task_id' => (int)$task['id'], 'source' => $fingerprint,
+                'legacy_task_id' => (int)($prior['legacy_task_id'] ?? $prior['task_id'] ?? 0),
+            ];
             // 关联成片任务不会改变用户正在编辑的剧本版本。
             $project->isAutoWriteTimestamp(false)->save(['form_values_json' => $values]);
             return $task;

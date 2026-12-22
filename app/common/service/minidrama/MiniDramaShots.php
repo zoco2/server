@@ -14,7 +14,7 @@ final class MiniDramaShots
     public static function list(int $user, int $projectId, bool $lock = false): array
     {
         $project = MiniDramaScripts::describe(MiniDramaScripts::project($user, $projectId, $lock));
-        return self::snapshot($project, self::rows($user, $projectId));
+        return self::snapshot($project, self::rows($user, $projectId), $user);
     }
 
     public static function save(int $user, array $input): array
@@ -26,10 +26,23 @@ final class MiniDramaShots
 
         return Db::transaction(static function () use ($user, $projectId, $items, $revision): array {
             // 锁定剧本后比较最新内容，避免不同页面互相覆盖镜头。
-            $project = MiniDramaScripts::describe(MiniDramaScripts::project($user, $projectId, true));
+            $record = MiniDramaScripts::project($user, $projectId, true);
+            $project = MiniDramaScripts::describe($record);
             $existing = self::currentForEdit($user, $project, $revision);
             self::replace($user, $project, $items, $existing);
-            return self::snapshot($project, self::rows($user, $projectId));
+            $values = (array)$record['form_values_json'];
+            if (isset($project['visual_plan'])) {
+                $values['visual_plan'] = MiniDramaVisualPlan::reorder($project['visual_plan'], $existing, $items);
+            }
+            if (isset($project['draft_config']['shot_ratios'])) {
+                $values['draft_config'] = MiniDramaDraftConfig::reorder($project['draft_config'], $existing, $items);
+            }
+            if ($values !== (array)$record['form_values_json']) {
+                $record->save(['form_values_json' => $values]);
+                // 重新读取数据库规范化后的 JSON，保证本次返回的版本可直接用于下一次保存。
+                return self::list($user, $projectId);
+            }
+            return self::snapshot($project, self::rows($user, $projectId), $user);
         });
     }
 
@@ -91,6 +104,11 @@ final class MiniDramaShots
             $bindings = (array)($shot['bindings_json'] ?? []);
             $bindings['role_ids'] = $item['role_ids'];
             $bindings['use_product'] = $item['use_product'];
+            if (!empty($project['store_id']) && ($item['use_store'] ?? $bindings['use_store'] ?? false)) {
+                $bindings['use_store'] = true;
+            } else {
+                unset($bindings['use_store']);
+            }
             if (array_key_exists('reference_file_ids', $item)) {
                 $bindings['reference_file_ids'] = $item['reference_file_ids'];
             }
@@ -122,6 +140,28 @@ final class MiniDramaShots
         }
     }
 
+    public static function unlinkStore(int $user, int $projectId, int $storeId): void
+    {
+        foreach (self::rows($user, $projectId) as $shot) {
+            $bindings = (array)($shot['bindings_json'] ?? []);
+            $changes = [];
+            if (isset($bindings['use_store'])) {
+                unset($bindings['use_store']);
+                $changes['bindings_json'] = $bindings;
+            }
+            foreach (['prompt_template', 'dialogue'] as $field) {
+                $text = (string)$shot[$field];
+                $plain = MiniDramaMaterialMentions::detachStore($text, $storeId);
+                if ($plain !== $text) {
+                    $changes[$field] = $plain;
+                }
+            }
+            if ($changes) {
+                $shot->save($changes);
+            }
+        }
+    }
+
     /** @return array<int, MiniDramaShot> */
     private static function rows(int $user, int $projectId): array
     {
@@ -133,7 +173,7 @@ final class MiniDramaShots
         return $rows;
     }
 
-    private static function snapshot(array $project, array $rows): array
+    private static function snapshot(array $project, array $rows, ?int $user = null): array
     {
         $items = [];
         $revisionItems = [];
@@ -141,7 +181,10 @@ final class MiniDramaShots
         $projectFileIds = array_column($project['reference_materials'], 'id');
         $revisionProject = $project;
         // 签名链接会过期重签，快照只比较关联的素材 ID。旧项目没有素材时沿用原摘要。
-        unset($revisionProject['reference_materials'], $revisionProject['source_template_id']);
+        unset($revisionProject['reference_materials'], $revisionProject['source_template_id'], $revisionProject['store']);
+        if (empty($revisionProject['store_id'])) {
+            unset($revisionProject['store_id']);
+        }
         if ($projectFileIds !== []) {
             $revisionProject['reference_file_ids'] = $projectFileIds;
         }
@@ -158,19 +201,28 @@ final class MiniDramaShots
                 'duration_ms' => (int)$shot['duration_ms'],
                 'role_ids' => array_values($roleIds),
                 'use_product' => $project['product_id'] !== null && ($bindings['use_product'] ?? false) === true,
+                'use_store' => !empty($project['store_id']) && ($bindings['use_store'] ?? false) === true,
             ];
             $settings = self::modelSettings($shot['model'] ?? null, $shot['provider'] ?? null,
                 $shot['model_options_json']['size'] ?? null);
             $referenceIds = array_values(array_intersect($bindings['reference_file_ids'] ?? [], $projectFileIds));
             $items[] = $item + $settings + ['reference_file_ids' => $referenceIds];
             $revisionItem = $settings['model'] === null ? $item : $item + $settings;
+            if (!$item['use_store']) {
+                unset($revisionItem['use_store']);
+            }
             if ($referenceIds !== []) {
                 $revisionItem['reference_file_ids'] = $referenceIds;
             }
             $revisionItems[] = $revisionItem;
         }
+        // 未确认的图片只在项目详情中按当前所有者重新签名，临时地址不参与版本比较。
+        $pending = array_values(array_unique(array_column($project['visual_plan']['rows'] ?? [], 'file_id')));
         return [
             'project' => $project,
+            'supports_visual_plan' => true,
+            'supports_draft_config' => true,
+            'visual_files' => $pending && $user !== null ? MiniDramaReferenceMaterials::describe($user, $pending) : [],
             'revision' => hash('sha256', json_encode([$revisionProject, $revisionItems], JSON_THROW_ON_ERROR)),
             'items' => $items,
         ];
@@ -205,6 +257,15 @@ final class MiniDramaShots
             'role_ids' => $roles,
             'use_product' => $useProduct,
         ] + self::normalizeModelSettings($input);
+        if (array_key_exists('use_store', $input)) {
+            if (!is_bool($input['use_store'])) {
+                throw new InvalidArgumentException('镜头门店选择无效');
+            }
+            $item['use_store'] = $input['use_store'];
+        }
+        if (preg_match(MiniDramaMaterialMentions::STORE, $item['prompt_template'] . "\n" . $item['dialogue'])) {
+            $item['use_store'] = true;
+        }
         if (array_key_exists('reference_file_ids', $input)) {
             $item['reference_file_ids'] = MiniDramaReferenceMaterials::normalizeIds($input['reference_file_ids']);
         }
@@ -254,6 +315,10 @@ final class MiniDramaShots
         $productId = null;
         $projectFileIds = array_column($project['reference_materials'], 'id');
         foreach ($items as $item) {
+            MiniDramaMaterialMentions::storeToken($item['prompt_template'] . "\n" . $item['dialogue'], $project['store_id'] ?? null);
+            if (!empty($item['use_store']) && empty($project['store'])) {
+                throw new InvalidArgumentException('请先为剧本关联可用的门店');
+            }
             if (array_diff($item['reference_file_ids'] ?? [], $projectFileIds) !== []) {
                 throw new InvalidArgumentException('请选择剧本已关联的参考素材');
             }

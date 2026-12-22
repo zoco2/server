@@ -27,26 +27,40 @@ final class MiniDramaShotVideos
     private const RECORDS_PER_PAGE = 20;
     private const ACTIVE_STATES = ['queued', 'in_progress', 'needs_review'];
 
+    /** 报价、提交和延迟派单共用一份上下文，客户端不提供模型实际使用的提示词或媒体地址。 */
+    private static function material(int $user, array $options, bool $lock = false): array
+    {
+        [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id'], $lock);
+        $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
+        $raw = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
+        $manifest = MiniDramaVideoReferences::manifest($sources);
+        $store = $manifest['store:' . ($project['form_values_json']['store_id'] ?? '')] ?? null;
+        $context = MiniDramaVideoContinuity::context($user, $project, $options['shot_id'], $raw, $store);
+        if (mb_strlen($context['prompt'], 'UTF-8') > 5000) {
+            throw new InvalidArgumentException('分镜描述、台词及素材名称合计最多 5000 字，请精简后重试');
+        }
+        return [$context, $sources, $manifest];
+    }
+
     public static function quote(int $user, array $input): array
     {
         $options = self::options($input);
-        [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id']);
-        $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
-        $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
-        $manifest = MiniDramaVideoReferences::manifest($sources);
+        [$context, $sources, $manifest] = self::material($user, $options);
         $counts = MiniDramaVideoReferences::counts($sources);
         $quote = $counts['video'] || $counts['audio']
             ? self::liveQuote($options, MiniDramaVideoReferences::urls($sources))
             : ModelHubCatalogService::quote($options['provider'], self::quoteSpec($options) + [
                 'reference_image_count' => $counts['image'],
             ]);
+        $link = MiniDramaVideoContinuity::link($user, $input, $options, $context, $counts, $quote);
         return [
             'reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true)),
-            'quote_key' => self::quoteKey($user, $options, $prompt, $quote, $manifest),
+            'quote_key' => self::quoteKey($user, $options, $context['prompt'], $quote, $manifest, $link),
+            'continuity_mode' => $link['modes'][0] ?? 'text',
             'reference_image_count' => $counts['image'],
             'reference_video_count' => $counts['video'],
             'reference_audio_count' => $counts['audio'],
-        ];
+        ] + ($link && !$link['job_id'] ? ['wait_for_shot_id' => $link['shot_id']] : []);
     }
 
     public static function submit(int $user, array $input): array
@@ -61,7 +75,7 @@ final class MiniDramaShotVideos
             throw new InvalidArgumentException('请先获取报价');
         }
 
-        [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id']);
+        self::shot($user, $options['project_id'], $options['shot_id']);
         $key = 'minidrama-shot-video:' . $requestId;
         $callKey = hash('sha256', (int)request()->tenantId . ':' . $user . ':' . $key);
         $prior = self::jobs($user)->where('request_key', $callKey)->findOrEmpty();
@@ -70,38 +84,42 @@ final class MiniDramaShotVideos
             return self::refresh($prior);
         }
 
-        $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
-        $prompt = MiniDramaVideoReferences::prompt(self::prompt($shot), $sources);
-        $manifest = MiniDramaVideoReferences::manifest($sources);
+        [$context, $sources, $manifest] = self::material($user, $options);
+        $prompt = $context['prompt'];
         $references = MiniDramaVideoReferences::urls($sources);
         [$webhookId] = ModelHubMediaWebhook::config();
         $quote = self::liveQuote($options, $references);
-        if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote, $manifest), $quoteKey)) {
+        $link = MiniDramaVideoContinuity::link($user, $input, $options, $context, MiniDramaVideoReferences::counts($sources), $quote);
+        if (!hash_equals(self::quoteKey($user, $options, $prompt, $quote, $manifest, $link), $quoteKey)) {
             throw new InvalidArgumentException('镜头、参考素材或报价已更新，请重新获取报价');
         }
 
         // 报价在事务外获取。持有剧本和镜头锁时再核对文本，并一起提交任务和预占。
-        [$job, $call, $fresh] = Db::transaction(static function () use ($user, $options, $key, $callKey, $prompt, $quote, $quoteKey, $manifest): array {
-            [$project, $shot] = self::shot($user, $options['project_id'], $options['shot_id'], true);
+        [$job, $call, $fresh] = Db::transaction(static function () use (
+            $user, $input, $options, $key, $callKey, $prompt, $quote, $quoteKey, $manifest, $link
+        ): array {
+            [$current, , $assets] = self::material($user, $options, true);
             $prior = self::jobs($user)->where('request_key', $callKey)->findOrEmpty();
             if (!$prior->isEmpty()) {
                 self::checkReplay($prior, $options, $quoteKey);
                 return [$prior, self::call($prior), false];
             }
-            $sources = MiniDramaVideoReferences::sources($user, $project, $shot);
-            if (MiniDramaVideoReferences::prompt(self::prompt($shot), $sources) !== $prompt
-                || MiniDramaVideoReferences::manifest($sources) !== $manifest) {
+            if ($current['prompt'] !== $prompt || $assets !== $manifest) {
                 throw new InvalidArgumentException('镜头或参考素材已更新，请重新获取报价');
             }
             if (self::jobs($user)->where('shot_id', $options['shot_id'])->whereIn('status', self::ACTIVE_STATES)->find()) {
                 throw new InvalidArgumentException('此镜头已有生成中或待核对的任务');
             }
 
-            $referenceParams = $manifest === [] ? [] : ['reference_assets' => $manifest];
+            $dependency = MiniDramaVideoContinuity::bind($user, $input, $options, $current, $link);
+            $referenceParams = ['shot_signature' => $current['signature']]
+                + ($manifest === [] ? [] : ['reference_assets' => $manifest])
+                + ($dependency ? ['continuity' => $dependency] : []);
             [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, $key, [
                 'capability' => 'video', 'model' => $options['model'], 'estimated_units' => 1,
                 'parameters' => $options + ['prompt' => $prompt] + $referenceParams,
-            ], ['minidrama_shot_video' => true, 'video_status' => 'queued'], static fn() => $quote);
+            ], ['minidrama_shot_video' => true, 'video_status' => 'queued']
+                + ($dependency ? ['waiting_for_shot' => $dependency['job_id']] : []), static fn() => $quote);
             if (!$fresh) {
                 // 并发重放只能对应原任务。任务和调用单由同一事务创建。
                 $prior = self::jobs($user)->where('model_hub_call_id', (int)$call['id'])->findOrFail();
@@ -109,7 +127,7 @@ final class MiniDramaShotVideos
                 return [$prior, $call, false];
             }
             $job = MiniDramaJob::create([
-                'user_id' => $user, 'action' => self::ACTION,
+                'user_id' => $user, 'action' => self::ACTION, 'status' => 'queued', 'reason' => '',
                 'project_id' => $options['project_id'], 'shot_id' => $options['shot_id'],
                 'provider' => $options['provider'], 'model' => $options['model'], 'size' => $options['size'],
                 'request_key' => $callKey, 'model_hub_call_id' => (int)$call['id'],
@@ -118,7 +136,7 @@ final class MiniDramaShotVideos
             return [$job, $call, true];
         });
 
-        if (!$fresh) {
+        if (!$fresh || $link) {
             return self::refresh($job);
         }
         $call = ModelHubVideoService::dispatch($call, $options['provider'], $options['model'], $prompt,
@@ -378,13 +396,16 @@ final class MiniDramaShotVideos
             $references['image'], $references['video'], $references['audio']);
     }
 
-    private static function quoteKey(int $user, array $options, string $prompt, array $quote, array $manifest): string
+    private static function quoteKey(int $user, array $options, string $prompt, array $quote, array $manifest, array $link): string
     {
         $parts = [
             (int)request()->tenantId, $user, $options, $prompt, $quote['estimated_amount_nano'], $quote['sku_id'], $quote['price_version'],
         ];
         if ($manifest !== []) {
             $parts[] = $manifest;
+        }
+        if ($link) {
+            $parts[] = $link;
         }
         return hash('sha256', json_encode($parts, JSON_THROW_ON_ERROR));
     }
@@ -428,7 +449,15 @@ final class MiniDramaShotVideos
 
     private static function refresh(MiniDramaJob $job): array
     {
-        return self::finish($job, ModelHubVideoService::refresh(self::call($job)));
+        $call = self::call($job);
+        if (!empty($call['result']['waiting_for_shot'])) {
+            $next = MiniDramaVideoQueue::resume($job, $call, self::material(...));
+            if (!$next) {
+                return self::describe($job, $call, null);
+            }
+            return self::finish($job, $next);
+        }
+        return self::finish($job, ModelHubVideoService::refresh($call));
     }
 
     private static function output(MiniDramaJob $job): Query
@@ -474,7 +503,23 @@ final class MiniDramaShotVideos
         if ($archiveCall !== null) {
             MiniDramaVideoPlayback::directLinks((int)$job['user_id'], [$archiveCall]);
         }
+        // 回调和轮询均可唤醒下一段，先提交父任务事务及产物，耗时的抽帧在锁外进行。
+        if (in_array($description['status'], ['completed', 'failed'], true)) {
+            self::wakeFollowing($job);
+        }
         return $description;
+    }
+
+    private static function wakeFollowing(MiniDramaJob $parent): void
+    {
+        $jobs = self::jobs((int)$parent['user_id'])->where('project_id', $parent['project_id'])
+            ->where('id', '>', $parent['id'])->where('status', 'queued')->select();
+        foreach ($jobs as $child) {
+            $link = $child['input_json']['continuity'] ?? [];
+            if (($link['job_id'] ?? null) === (int)$parent['id'] && ($link['phase'] ?? '') !== 'sent') {
+                self::refresh($child);
+            }
+        }
     }
 
     private static function describe(MiniDramaJob $job, ?ModelHubCall $bill, ?MiniDramaAsset $asset): array

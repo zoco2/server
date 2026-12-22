@@ -183,8 +183,8 @@ final class MiniDramaTemplates
             $preview = MiniDramaShotVideos::templateVideo($user, $sourceId, $jobId);
         }
 
-        return Db::transaction(static function () use (
-            $user, $id, $name, $description, $categoryId, $categoryName, $changeCategory, $script, $rawShots,
+        [$template, $category, $approval] = Db::transaction(static function () use (
+            $user, $id, $name, $description, $categoryId, $categoryName, $changeCategory, $script, $rawShots, $input,
             $sourceId, $sourceRevision, $imageId, $videoId, $mergeId, $changeCover, $changeVideo, $preview
         ): array {
             $source = $sourceId === null ? null : MiniDramaProjectTemplates::source($user, $sourceId, $sourceRevision, true);
@@ -198,6 +198,7 @@ final class MiniDramaTemplates
                 if ($template->isEmpty()) {
                     throw new InvalidArgumentException('模板不存在');
                 }
+                MiniDramaCanvasTemplates::checkUpdate($template, $input);
             }
 
             $metadata = $id === null ? [] : MiniDramaProjectTemplates::ownedMetadata($user, $template);
@@ -205,6 +206,9 @@ final class MiniDramaTemplates
                 $bindings = MiniDramaProjectTemplates::bindings($source);
                 $metadata = $bindings + $metadata;
                 MiniDramaLibrary::requireScriptReferences($user, $bindings['role_ids'], $bindings['product_id']);
+                if ($bindings['store_id'] !== null) {
+                    MiniDramaStores::requireOwned($user, $bindings['store_id']);
+                }
                 MiniDramaReferenceMaterials::requireOwned($user, $bindings['reference_file_ids']);
             }
             $native = isset($metadata['source_project_id']);
@@ -248,6 +252,12 @@ final class MiniDramaTemplates
             if ($mergeId !== null) {
                 $metadata = array_replace($metadata, MiniDramaVideoMerge::templateOutput($user, $sourceId, $mergeId));
             }
+            if (isset($input['ratio']) && $input['ratio'] !== '' && $preview === null && $mergeId === null) {
+                $metadata['ratio'] = MiniDramaCanvasTemplates::ratio($input['ratio']);
+            }
+            if (MiniDramaCanvasTemplates::requested($input)) {
+                $template->canvas_layout_json = MiniDramaCanvasTemplates::encode($user, $input, $metadata, $shots ?? []);
+            }
             if ($metadata !== []) {
                 $schema = json_decode((string)$template->getData('form_schema_json'), flags: JSON_THROW_ON_ERROR);
                 $schema = (object)$schema;
@@ -260,8 +270,12 @@ final class MiniDramaTemplates
                 'script_template' => $script ?? $source['project']['script_text'] ?? (string)($template['script_template'] ?? ''),
             ]);
             $approval = MiniDramaTemplateApprovals::available() ? MiniDramaTemplateApprovals::latest($user, [(int)$template['id']]) : [];
-            return self::describe($user, $template, $category) + ['approval' => $approval[(int)$template['id']] ?? null];
+            // MySQL 会规范化 JSON 键序。以数据库实际内容签发版本，不将预览地址纳入版本。
+            $persisted = self::owned($user)->where('id', (int)$template['id'])->findOrFail();
+            return [$persisted, $category, $approval[(int)$template['id']] ?? null];
         });
+        // 解析角色预览可能需要刷新网关签名，在模板写事务结束后进行。
+        return self::describe($user, $template, $category) + ['approval' => $approval];
     }
 
     private static function optionalId(array $input, string $field, string $label): ?int
@@ -408,7 +422,7 @@ final class MiniDramaTemplates
                 (int)($shot['duration_ms'] ?? 3000), self::storedShots($template)));
             return $card;
         }
-        return $card + [
+        $detail = $card + [
             'description' => (string)$template['description'],
             'script_template' => (string)$template['script_template'],
             'shots' => self::shotDefaults($template, $projectBacked),
@@ -417,10 +431,13 @@ final class MiniDramaTemplates
             'source_project_id' => $native['source_project_id'] ?? null,
             'role_ids' => $native['role_ids'] ?? [],
             'product_id' => $native['product_id'] ?? null,
+            'store_id' => $native['store_id'] ?? null,
+            'store' => isset($native['store_id']) ? MiniDramaStores::lookup($user, [$native['store_id']])[$native['store_id']] ?? null : null,
             'reference_materials' => MiniDramaReferenceMaterials::describe($user, $native['reference_file_ids'] ?? []),
             'cover_file_id' => $native['cover_file_id'] ?? null,
             'example_video_file_id' => $native['example_video_file_id'] ?? null,
         ]);
+        return $detail + MiniDramaCanvasTemplates::describe($user, $template, $detail);
     }
 
     public static function shotDefaults(MiniDramaTemplate $template, bool $includeBindings = false): array
@@ -434,6 +451,7 @@ final class MiniDramaTemplates
             'use_product' => ($shot['use_product'] ?? false) === true,
         ] + ($includeBindings ? [
             'role_ids' => $shot['role_ids'] ?? [],
+            'use_store' => ($shot['use_store'] ?? false) === true,
             'reference_file_ids' => $shot['reference_file_ids'] ?? [],
         ] : []) + MiniDramaShots::modelSettings($shot['model'] ?? null, $shot['model_options']['provider'] ?? null,
             $shot['model_options']['size'] ?? null), self::storedShots($template)));
@@ -469,12 +487,13 @@ final class MiniDramaTemplates
             }
             $keys[$key] = true;
             if ($previous === null) {
-                unset($shot['reference_file_ids']);
+                unset($shot['reference_file_ids'], $shot['use_store']);
                 $shot['role_ids'] = [];
             } else {
                 $prior = $previous[$key] ?? [];
                 $shot += [
                     'role_ids' => $prior['role_ids'] ?? [],
+                    'use_store' => $prior['use_store'] ?? false,
                     'reference_file_ids' => $prior['reference_file_ids'] ?? [],
                 ];
             }

@@ -5,19 +5,25 @@ declare(strict_types=1);
 namespace app\api\controller\v1;
 
 use app\api\controller\BaseApiController;
+use app\common\service\minidrama\MiniDramaEditHistory;
 use app\common\service\minidrama\MiniDramaGenerationRecords;
 use app\common\service\minidrama\MiniDramaLibrary;
 use app\common\service\minidrama\MiniDramaProductImages;
 use app\common\service\minidrama\MiniDramaProductRewrite;
 use app\common\service\minidrama\MiniDramaRoleImages;
+use app\common\service\minidrama\MiniDramaRoleManagement;
+use app\common\service\minidrama\MiniDramaVoiceGeneration;
 use app\common\service\minidrama\MiniDramaScriptGeneration;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShots;
 use app\common\service\minidrama\MiniDramaShotVideos;
+use app\common\service\minidrama\MiniDramaStores;
+use app\common\service\minidrama\MiniDramaSubtitleSettings;
 use app\common\service\minidrama\MiniDramaAutoEdit;
 use app\common\service\minidrama\MiniDramaTemplateApprovals;
 use app\common\service\minidrama\MiniDramaTemplateMaterials;
 use app\common\service\minidrama\MiniDramaTemplates;
+use app\common\service\minidrama\MiniDramaCanvasTemplates;
 use app\common\service\minidrama\MiniDramaVideoMerge;
 use app\common\service\minidrama\MiniDramaVideoPlayback;
 use app\common\service\model_hub\ModelHubImageClient;
@@ -35,16 +41,81 @@ final class MinidramaController extends BaseApiController
     public function library(): Json
     {
         return $this->run(false, function (int $user): array {
-            return ['items' => MiniDramaLibrary::list((string)$this->request->get('kind', ''), $user)];
+            $kind = (string)$this->request->get('kind', '');
+            $result = ['items' => MiniDramaLibrary::list($kind, $user)];
+            if ($kind === 'role') {
+                $result['supports_role_voice'] = MiniDramaLibrary::supportsRoleVoice();
+                $result['supports_role_management'] = MiniDramaRoleManagement::available();
+            }
+            return $result;
         });
+    }
+
+    public function storeList(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaStores::list($user, $this->request->get()));
+    }
+
+    public function storePhotos(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaStores::photos($user, $this->request->post(false)));
+    }
+
+    public function storeSave(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaStores::save($user, $this->request->post(false)));
     }
 
     public function save(): Json
     {
         return $this->run(true, function (int $user): array {
             $data = $this->request->post();
+            if (($data['kind'] ?? '') === 'role') {
+                // 保留 null 解绑语义，语音字段交给角色服务按原始类型校验。
+                $data = array_intersect_key($this->request->post(false), array_flip([
+                    'voice_file_id', 'voice_duration', 'voice_source', 'voice_direction', 'voice_text',
+                ])) + $data;
+            }
             return MiniDramaLibrary::save((string)($data['kind'] ?? ''), $user, $data);
         });
+    }
+
+    public function roleVersions(): Json
+    {
+        return $this->run(false, fn(int $user): array => [
+            'items' => MiniDramaRoleManagement::versions($user, $this->request->get('id')),
+        ]);
+    }
+
+    public function archiveRole(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaRoleManagement::archive($user, $this->request->post(false)));
+    }
+
+    public function copyRole(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaRoleManagement::copy($user, $this->request->post(false)));
+    }
+
+    public function roleVoiceConfig(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaVoiceGeneration::config(
+            $user, $this->request->get('model_id') === MiniDramaVoiceGeneration::HUB_MODEL
+        ));
+    }
+
+    public function generateRoleVoice(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaVoiceGeneration::submit(
+            $user, $this->request->post(false)
+        ));
+    }
+
+    public function roleVoiceStatus(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaVoiceGeneration::status(
+            $user, MiniDramaLibrary::id($this->request->get('id')) ?? throw new InvalidArgumentException('请选择声音任务')
+        ));
     }
 
     public function scripts(): Json
@@ -82,7 +153,9 @@ final class MinidramaController extends BaseApiController
             $result = $this->request->get('view') === 'gallery'
                 ? MiniDramaTemplates::gallery($user, $this->request->get())
                 : MiniDramaTemplates::list($user);
-            return $result + ['supports_inline_shots' => true, 'supports_template_projects' => true, 'supports_template_delete' => true];
+            $canvas = MiniDramaCanvasTemplates::available();
+            return $result + ['supports_inline_shots' => true, 'supports_template_projects' => true,
+                'supports_template_delete' => true, 'supports_canvas_templates' => $canvas, 'supports_canvas_multishot' => $canvas];
         });
     }
 
@@ -227,6 +300,20 @@ final class MinidramaController extends BaseApiController
         });
     }
 
+    public function subtitleSettings(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaSubtitleSettings::read(
+            $user, $this->request->get('project_id')
+        ));
+    }
+
+    public function saveSubtitleSettings(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaSubtitleSettings::save(
+            $user, $this->request->post(false)
+        ));
+    }
+
     public function videoModels(): Json
     {
         return $this->run(false, static fn(): array => ['models' => ModelHubVideoClient::configured()->textVideoModels(includeReferenceLimits: true)]);
@@ -269,6 +356,21 @@ final class MinidramaController extends BaseApiController
     public function projectVideoRecords(): Json
     {
         return $this->run(false, fn(int $user): array => MiniDramaShotVideos::projectRecords($user, $this->request->get()));
+    }
+
+    public function projectEditHistory(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaEditHistory::list($user, $this->request->get()));
+    }
+
+    public function hideProjectEdit(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaEditHistory::hide($user, $this->request->post(false)));
+    }
+
+    public function saveProjectEditNotes(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaEditHistory::saveNotes($user, $this->request->post(false)));
     }
 
     public function projectVideoMerge(): Json

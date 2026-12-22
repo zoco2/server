@@ -21,10 +21,13 @@ final class ModelHubAudioClient extends ModelHubBillingClient
         }, $this->pricedOffers());
     }
 
-    public function generationQuote(string $provider, string $model): array
+    public function generationQuote(string $provider, string $model, bool $withImage = false): array
     {
         foreach ($this->pricedOffers() as $offer) {
             if ($offer['provider'] === $provider && $offer['model'] === $model) {
+                if ($withImage && empty($offer['reference_image'])) {
+                    throw new InvalidArgumentException('此音频模型暂不支持图片参考，请重新估价。');
+                }
                 return $offer['quote'];
             }
         }
@@ -67,7 +70,8 @@ final class ModelHubAudioClient extends ModelHubBillingClient
                 if (!self::isRoute($provider, $model) || !in_array(self::CAPABILITY, (array)($offer['capabilities'] ?? []), true)) {
                     continue;
                 }
-                $offers[] = [
+                $features = $offer['model_metadata'][self::CAPABILITY]['features'] ?? [];
+                $offers[] = (($features['reference_image'] ?? false) === true ? ['reference_image' => true] : []) + [
                     'provider' => $provider,
                     'provider_name' => $offer['name'] ?? $provider,
                     'model' => $model,
@@ -100,6 +104,10 @@ final class ModelHubAudioClient extends ModelHubBillingClient
                 'user_id', 'tenant_id', 'token', 'api_key', 'authorization', 'cookie',
             ], true)) {
                 throw new InvalidArgumentException('音频扩展参数不能覆盖路由、身份或提示词字段');
+            }
+            if (strtolower($key) === 'reference_image'
+                && ($key !== 'reference_image' || !is_string($value) || trim($value) === '')) {
+                throw new InvalidArgumentException('reference_image 必须是单张图片地址或 Base64 图片');
             }
             if (strtolower($key) === 'output_format'
                 && ($key !== 'output_format' || !is_string($value) || trim($value) === '')) {

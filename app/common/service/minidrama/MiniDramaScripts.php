@@ -14,8 +14,11 @@ final class MiniDramaScripts
     public static function list(int $user): array
     {
         $items = [];
-        foreach (self::owned($user)->order('update_time', 'desc')->order('id', 'desc')->select() as $project) {
-            $items[] = self::describe($project);
+        $projects = self::owned($user)->order('update_time', 'desc')->order('id', 'desc')->select()->all();
+        $ids = array_map(static fn(MiniDramaProject $project): ?int => $project['form_values_json']['store_id'] ?? null, $projects);
+        $stores = MiniDramaStores::lookup($user, $ids);
+        foreach ($projects as $project) {
+            $items[] = self::describe($project, false, $stores);
         }
         return $items;
     }
@@ -54,6 +57,8 @@ final class MiniDramaScripts
             $user, $id, $templateId, $name, $script, $roleIds, $productId, $referenceIds, $shots, $revision, $input
         ): array {
             $existing = null;
+            $templateStore = null;
+            $storeId = MiniDramaLibrary::id($input['store_id'] ?? null);
             if ($id === null) {
                 self::owned($user);
                 $project = new MiniDramaProject();
@@ -67,9 +72,13 @@ final class MiniDramaScripts
                     $metadata = MiniDramaProjectTemplates::ownedMetadata($user, $template);
                     $projectTemplate = isset($metadata['source_project_id']);
                     if ($projectTemplate) {
+                        $templateStore = $metadata['store_id'] ?? null;
                         $script = array_key_exists('script_text', $input) ? $script : (string)$template['script_template'];
                         $roleIds = array_key_exists('role_ids', $input) ? $roleIds : ($metadata['role_ids'] ?? []);
                         $productId = array_key_exists('product_id', $input) ? $productId : ($metadata['product_id'] ?? null);
+                        if (!array_key_exists('store_id', $input)) {
+                            $storeId = $templateStore;
+                        }
                         $referenceIds ??= $metadata['reference_file_ids'] ?? [];
                     }
                     if ($shots === null) {
@@ -77,6 +86,7 @@ final class MiniDramaScripts
                         foreach ($defaults as &$shot) {
                             $shot['role_ids'] = array_values(array_intersect($shot['role_ids'] ?? [], $roleIds));
                             $shot['use_product'] = $productId !== null && $shot['use_product'];
+                            $shot['use_store'] = $storeId !== null && !empty($shot['use_store']);
                             if ($projectTemplate) {
                                 $shot['reference_file_ids'] = array_values(array_intersect($shot['reference_file_ids'], $referenceIds));
                             }
@@ -87,7 +97,11 @@ final class MiniDramaScripts
                 }
             } else {
                 $project = self::project($user, $id, true);
-                if ($shots !== null) {
+                if (!array_key_exists('store_id', $input)) {
+                    $storeId = $project['form_values_json']['store_id'] ?? null;
+                }
+                if ($shots !== null || $revision !== null || array_key_exists('visual_plan', $input)
+                    || array_key_exists('draft_config', $input)) {
                     $existing = MiniDramaShots::currentForEdit($user, self::describe($project), $revision);
                 }
             }
@@ -95,6 +109,31 @@ final class MiniDramaScripts
             MiniDramaLibrary::requireScriptReferences($user, $roleIds, $productId);
             // 只合并本页管理的关联字段，保留模板或画布已保存的其他数据。
             $values = (array)($project['form_values_json'] ?? []);
+            $oldStore = $values['store_id'] ?? $templateStore;
+            if ($storeId !== null) {
+                MiniDramaStores::requireOwned($user, $storeId, true);
+                $values['store_id'] = $storeId;
+            } else {
+                unset($values['store_id']);
+            }
+            if ($oldStore !== null && $storeId !== $oldStore) {
+                $script = MiniDramaMaterialMentions::detachStore($script, $oldStore);
+                if ($shots !== null) {
+                    foreach ($shots as &$item) {
+                        foreach (['prompt_template', 'dialogue'] as $field) {
+                            $item[$field] = MiniDramaMaterialMentions::detachStore($item[$field], $oldStore);
+                        }
+                        if ($storeId === null) {
+                            $item['use_store'] = false;
+                        }
+                    }
+                    unset($item);
+                } elseif ($id !== null) {
+                    MiniDramaShots::unlinkStore($user, $id, $oldStore);
+                }
+            }
+            MiniDramaMaterialMentions::storeToken($script, $storeId);
+            $removedRoles = array_diff($values['role_ids'] ?? [], $roleIds);
             $values['role_ids'] = $roleIds;
             $values['product_id'] = $productId;
             if ($referenceIds !== null) {
@@ -104,6 +143,11 @@ final class MiniDramaScripts
                     MiniDramaShots::unlinkReferenceFiles($user, $id, $removed, $existing);
                 }
                 $values['reference_file_ids'] = $referenceIds;
+            }
+            MiniDramaDraftConfig::merge($values, $input, $existing ?? [], $shots);
+            MiniDramaVisualPlan::merge($user, $values, $input, count($shots ?? $existing ?? []), $removedRoles);
+            if ($shots !== null && isset($values['visual_plan']) && !array_key_exists('visual_plan', $input)) {
+                $values['visual_plan'] = MiniDramaVisualPlan::reorder($values['visual_plan'], $existing, $shots);
             }
             $project->save(['name' => trim($name), 'script_text' => $script, 'form_values_json' => $values]);
             $result = self::describe($project);
@@ -132,20 +176,28 @@ final class MiniDramaScripts
         return MiniDramaProject::where('user_id', $user)->whereNull('delete_time');
     }
 
-    public static function describe(MiniDramaProject $project): array
+    public static function describe(MiniDramaProject $project, bool $withSettings = true, ?array $stores = null): array
     {
         $values = (array)($project['form_values_json'] ?? []);
         $sourceTemplate = MiniDramaLibrary::id($project['template_id'] ?? null);
+        $storeId = $values['store_id'] ?? null;
+        if ($storeId !== null && $stores === null) {
+            $stores = MiniDramaStores::lookup((int)$project['user_id'], [$storeId]);
+        }
         return [
             'id' => (int)$project['id'],
             'name' => (string)$project['name'],
             'script_text' => (string)$project['script_text'],
             'role_ids' => $values['role_ids'] ?? [],
             'product_id' => $values['product_id'] ?? null,
+            'store_id' => $storeId,
+            'store' => $stores[$storeId] ?? null,
             'update_time' => (int)$project->getData('update_time'),
             'reference_materials' => MiniDramaReferenceMaterials::describe(
                 (int)$project['user_id'], $values['reference_file_ids'] ?? []
             ),
-        ] + ($sourceTemplate === null ? [] : ['source_template_id' => $sourceTemplate]);
+        ] + ($sourceTemplate === null ? [] : ['source_template_id' => $sourceTemplate])
+            + ($withSettings && isset($values['visual_plan']) ? ['visual_plan' => $values['visual_plan']] : [])
+            + ($withSettings && isset($values['draft_config']) ? ['draft_config' => $values['draft_config']] : []);
     }
 }
