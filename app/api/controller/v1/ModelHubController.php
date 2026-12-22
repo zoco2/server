@@ -322,7 +322,15 @@ final class ModelHubController extends BaseApiController
             return $this->fail('供应商或模型名称无效');
         }
         try {
-            $call = ModelHubAudioService::submit($userId, $requestId, $provider, $model, trim($prompt));
+            // ThinkPHP 的 post() 会把 JSON 空对象转成数组，扩展参数需保留两者的区别。
+            $body = str_contains($this->request->contentType(), 'json')
+                ? json_decode($this->request->getInput())
+                : (object)$this->request->post(false);
+            if (!$body instanceof \stdClass) {
+                return $this->fail('音频请求体必须是对象');
+            }
+            $options = ModelHubAudioClient::generationOptions((array)$body);
+            $call = ModelHubAudioService::submit($userId, $requestId, $provider, $model, trim($prompt), $options);
         } catch (InvalidArgumentException | RuntimeException $error) {
             return $this->fail($error->getMessage());
         }

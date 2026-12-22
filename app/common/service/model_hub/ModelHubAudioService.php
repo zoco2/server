@@ -11,14 +11,16 @@ final class ModelHubAudioService
 {
     private const RECEIPT_WAIT_SECONDS = 190;
 
-    public static function submit(int $user, string $requestId, string $provider, string $model, string $prompt): ModelHubCall
+    public static function submit(
+        int $user, string $requestId, string $provider, string $model, string $prompt, array $options = []
+    ): ModelHubCall
     {
         $client = ModelHubAudioClient::configured();
         [$call, $fresh] = ModelHubRuntimeService::reserveCall($user, 'audio-generation:' . $requestId, [
             'capability' => ModelHubAudioClient::CAPABILITY,
             'model' => $model,
             'estimated_units' => 1,
-            'parameters' => ['provider' => $provider, 'prompt' => $prompt],
+            'parameters' => ['provider' => $provider, 'prompt' => $prompt] + $options,
         ], ['request_id' => $requestId, 'provider' => $provider],
             static fn(): array => $client->generationQuote($provider, $model));
 
@@ -26,7 +28,7 @@ final class ModelHubAudioService
             return ModelHubMediaSettlement::reconcile($call, $client);
         }
 
-        $receipt = $client->submit($provider, $model, $prompt);
+        $receipt = $client->submit($provider, $model, $prompt, $options);
         $canReconcile = !empty($receipt['submission_rejected']) || !empty($receipt['model_hub_request_id']);
         $call->save([
             'result' => (array)$call['result'] + $receipt,
