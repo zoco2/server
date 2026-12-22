@@ -89,22 +89,19 @@ class LoginLogic extends BaseLogic
     /**
      * @notes 账号/手机号登录，手机号验证码
      * @param $params
+     * @param User|null $verifiedUser 本次通过密码校验的用户
      * @return array|false
      * @author 段誉
      * @date 2022/9/6 19:26
      */
-    public static function login($params)
+    public static function login($params, ?User $verifiedUser)
     {
         try {
-            // 账号/手机号 密码登录
-            $where = ['account|mobile' => $params['account']];
-            if ($params['scene'] == LoginEnum::MOBILE_CAPTCHA) {
-                //手机验证码登录
-                $where = ['mobile' => $params['account']];
-            }
-
-            $user = User::where($where)->findOrEmpty();
-            if ($user->isEmpty()) {
+            // 密码登录复用本次校验通过的租户用户，验证码登录才需要按手机号查询。
+            $user = $params['scene'] == LoginEnum::MOBILE_CAPTCHA
+                ? User::where('mobile', $params['account'])->find()
+                : $verifiedUser;
+            if (!$user || $user->isEmpty()) {
                 throw new \Exception('用户不存在');
             }
 
@@ -117,16 +114,27 @@ class LoginLogic extends BaseLogic
             $userInfo = UserTokenService::setToken($user, $params['terminal']);
 
             //返回登录信息
-            $avatar = $user->avatar ?: Config::get('project.default_image.user_avatar');
-            $avatar = FileService::getFileUrl($avatar);
+            if (empty($userInfo['token'])) {
+                throw new \Exception('登录失败，请稍后重试');
+            }
+            $avatar = $userInfo['avatar'] ?: FileService::getFileUrl(Config::get('project.default_image.user_avatar'));
 
-            return [
+            $result = [
                 'nickname' => $userInfo['nickname'],
                 'sn' => $userInfo['sn'],
                 'mobile' => $userInfo['mobile'],
                 'avatar' => $avatar,
                 'token' => $userInfo['token'],
             ];
+            if ((int)$params['terminal'] === UserTerminalEnum::PC) {
+                $result['id'] = $userInfo['user_id'];
+                if (empty($userInfo['mobile'])) {
+                    $result['coerce_mobile'] = (int)ConfigService::get(
+                        'login', 'coerce_mobile', Config::get('project.login.coerce_mobile')
+                    );
+                }
+            }
+            return $result;
         } catch (\Exception $e) {
             self::setError($e->getMessage());
             return false;

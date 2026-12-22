@@ -98,7 +98,8 @@ class UserTokenCache extends BaseCache
 
         $ttl = new \DateTime(Date('Y-m-d H:i:s', $userSession->expire_time));
         $this->set($this->prefix . $token, $userInfo, $ttl);
-        return $this->getUserInfo($token);
+        // 本次查询已校验会话和用户，避免回读缓存或写入失败时递归重建。
+        return $userInfo;
     }
 
 
