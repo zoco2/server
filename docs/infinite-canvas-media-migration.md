@@ -1,5 +1,11 @@
 # 无限画布媒体迁移到 OSS
 
+## 本机验证直链
+
+如果开发环境仍连接旧版 API，可按 PC 的 `.env.development.example` 设置 `PC_CANVAS_DEV_*` 并重启开发服务。使用 PHP CLI 和本地 server 源码，安装 Composer 依赖并启用 PDO SQLite、mbstring。清单须与目标环境的桶和域名对应，每行包含 `uri`、`acl`、`origin`、`cdn`。只有源站和 CDN 匿名 Range 检查均为 206 且 ACL 为 default 或 public-read 的记录会进入本地索引。
+
+开发代理只处理回环地址的画布详情 GET。上游鉴权成功且缺少 `media_urls` 字段时，代理将该画布交给 `scripts/dev-infinite-canvas-detail.php`，在内存 SQLite 中运行详情控制器并只取回直链。响应头 `X-Canvas-Dev-Index: local-php` 表明本次使用了本机索引。保存仍走原接口。移除配置并重启即可关闭。该流程不导入线上索引，也不能验证线上索引是否完整。
+
 ## 当前实现与上线顺序
 
 先部署服务端，再发布配套 PC 端。已有索引和公开对象的环境无需重复导入。画布项目文档仍由鉴权后的 `detail` 返回。响应中的 `board.media_urls` 按素材 ID 提供当前节点及历史版本的 HTTPS 直链，不签名，不写入画布文档。传 `include_media=0` 可跳过地址查询。
