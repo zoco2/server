@@ -1,0 +1,21 @@
+CREATE TABLE IF NOT EXISTS la_infinite_canvas_asset (
+  tenant_id INT UNSIGNED NOT NULL,
+  user_id INT UNSIGNED NOT NULL,
+  board_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  asset_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  storage_scope VARCHAR(16) NOT NULL,
+  storage_engine VARCHAR(16) NOT NULL,
+  storage_domain VARCHAR(255) NOT NULL,
+  bucket VARCHAR(128) NOT NULL,
+  region VARCHAR(64) NOT NULL,
+  uri VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  mime VARCHAR(128) NOT NULL,
+  size_bytes BIGINT UNSIGNED NOT NULL,
+  sha256 CHAR(64) CHARACTER SET ascii NOT NULL,
+  source VARCHAR(16) NOT NULL,
+  category VARCHAR(32) NOT NULL,
+  object_acl VARCHAR(16) NOT NULL,
+  verified_at DATETIME(3) NOT NULL,
+  PRIMARY KEY (tenant_id,user_id,board_id,asset_id),
+  UNIQUE KEY object_uri (uri)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
