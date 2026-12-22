@@ -1086,7 +1086,9 @@ PROMPT;
         $install = file_get_contents(dirname(__DIR__) . '/public/install/db/like.sql');
         preg_match_all('/^CREATE TABLE IF NOT EXISTS `la_minidrama_[a-z_]+` \([\s\S]*?^\) ENGINE=InnoDB[^;]*;/m', $install, $schema);
         check(count($schema[0]) === 9, '短剧 V1 的安装快照包含模板分类和共享申请表');
-        foreach ($schema[0] as $statement) {
+        // 分镜回调会检查等待中的自动成片计划，该表来自独立升级脚本。
+        $autoEdit = file_get_contents(dirname(__DIR__) . '/upgrade/20261208_minidrama_auto_edit.sql');
+        foreach ([...$schema[0], $autoEdit] as $statement) {
             // 在无需 MySQL 服务的本地测试中使用相同列、唯一约束和检查约束。
             $sqlite = preg_replace([
                 "/ COMMENT '[^']*'/", '/ ENGINE=InnoDB.*$/s', '/ CHARACTER SET ascii COLLATE ascii_bin/',
@@ -2463,6 +2465,54 @@ PROMPT;
             path: $audioPath)['data'];
         check($audioFailed['status'] === 'refunded' && $audioFailed['audio_status'] === 'failed'
             && $imageBalance() === [17.5, 17.5], '上游明确失败且网关账单释放时退回音频预占');
+
+        $beforeOptions = count($httpCalls);
+        $custom = ['request_id' => 'audio-options', 'provider' => 'ark'] + $audioRequest;
+        $withEmptyObject = $audioRequest + ['extra_body' => (object)[]];
+        check($send($withEmptyObject, $token, path: $audioPath)['data'] === $audioDone,
+            '空扩展对象可重放旧版音频请求');
+        foreach ([
+            ['extra_body' => null], ['extra_body' => []], ['extra_body' => ['model' => 'other']],
+            ['extra_body' => ['provider' => 'other']], ['extra_body' => ['prompt' => 'other']],
+            ['content' => []], ['extra_body' => ['Content' => []]], ['output_format' => false],
+            ['output_format' => 'wav', 'extra_body' => ['output_format' => 'mp3']],
+            ['extra_body' => ['request_id' => 'other']], ['extra_body' => ['token' => 'other']],
+        ] as $invalid) {
+            check($send($custom + $invalid, $token, path: $audioPath)['code'] === 0, '拒绝无效音频参数');
+        }
+        check(count($httpCalls) === $beforeOptions && $imageBalance() === [17.5, 17.5],
+            '非法参数在派单和积分预占之前被拒绝');
+
+        $mp3Url = 'https://assets.test/seed-audio.mp3';
+        $replies[] = [200, 'req_audio_options', '', [
+            'model' => $audioModel, 'content' => ['audios' => [['url' => $mp3Url]]], 'output_format' => 'mp3',
+        ]];
+        $charges['req_audio_options'] = $bill('req_audio_options', 'req_audio_options', 'settled', 25_000_000);
+        $settings = ['values' => [false, null, 0], 'gain' => 0.5];
+        $withOptions = $custom + ['seed' => 9007199254740993,
+            'extra_body' => ['settings' => $settings, 'output_format' => 'mp3']];
+        $generated = $send($withOptions, $token, path: $audioPath)['data'];
+        [, $headers, $payload] = end($httpCalls);
+        check($generated['audio_url'] === $mp3Url && $generated['output_format'] === 'mp3'
+            && $headers['x-model-hub-provider'] === 'ark'
+            && $payload === ['model' => $audioModel, 'prompt' => '海浪和海鸥', 'output_format' => 'mp3',
+                'seed' => 9007199254740993, 'settings' => array_reverse($settings, true)],
+            '顶层和 extra_body 参数合并透传，保留数值和嵌套类型，返回请求指定的格式');
+        $retryOptions = $custom + ['output_format' => 'mp3', 'settings' => array_reverse($settings, true),
+            'extra_body' => ['seed' => 9007199254740993]];
+        check($send($retryOptions, $token, path: $audioPath)['data'] === $generated
+            && $send(array_replace($retryOptions, ['output_format' => 'wav']), $token, path: $audioPath)['code'] === 0
+            && $send(array_replace($retryOptions, ['extra_body' => ['seed' => 1]]), $token, path: $audioPath)['code'] === 0
+            && count($httpCalls) === $beforeOptions + 1 && $imageBalance() === [15.0, 15.0],
+            '相同扩展参数可跨写法重试，变更格式或参数必须更换请求号，积分只扣一次');
+
+        $replies[] = [200, 'req_audio_mismatch', '', [
+            'model' => $audioModel, 'content' => ['audios' => [['url' => $wavUrl]]], 'output_format' => 'wav',
+        ]];
+        $charges['req_audio_mismatch'] = $bill('req_audio_mismatch', 'req_audio_mismatch', 'released', 0);
+        $mismatch = $send(['request_id' => 'audio-mismatch'] + $withOptions, $token, path: $audioPath)['data'];
+        check($mismatch['audio_status'] === 'failed' && $mismatch['audio_url'] === '' && $imageBalance() === [15.0, 15.0],
+            '网关返回的格式与请求不一致时不交付音频，按释放账单退回积分');
 
         $db->name('tenant')->where('id', 2)->update(['tactics' => 1]);
         $own = ModelHubCall::findOrEmpty($data['call_id']);

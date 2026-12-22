@@ -79,13 +79,55 @@ final class ModelHubAudioClient extends ModelHubBillingClient
         return $offers;
     }
 
-    public function submit(string $provider, string $model, string $prompt): array
+    /** 将两种传参方式归一为同一份网关请求和幂等校验参数。 */
+    public static function generationOptions(array $body): array
+    {
+        unset($body['request_id'], $body['provider'], $body['model'], $body['prompt']);
+        if (array_key_exists('extra_body', $body)) {
+            $extra = $body['extra_body'];
+            unset($body['extra_body']);
+            if (!$extra instanceof \stdClass && !(is_array($extra) && !array_is_list($extra))) {
+                throw new InvalidArgumentException('extra_body 必须是对象');
+            }
+            if (array_intersect_key($body, (array)$extra)) {
+                throw new InvalidArgumentException('extra_body 与顶层参数不能重名');
+            }
+            $body += (array)$extra;
+        }
+        foreach ($body as $key => $value) {
+            if (!is_string($key) || in_array(strtolower($key), [
+                'request_id', 'provider', 'model', 'prompt', 'content', 'extra_body',
+                'user_id', 'tenant_id', 'token', 'api_key', 'authorization', 'cookie',
+            ], true)) {
+                throw new InvalidArgumentException('音频扩展参数不能覆盖路由、身份或提示词字段');
+            }
+            if (strtolower($key) === 'output_format'
+                && ($key !== 'output_format' || !is_string($value) || trim($value) === '')) {
+                throw new InvalidArgumentException('output_format 必须是非空字符串');
+            }
+        }
+        ksort($body);
+        return array_map(self::normalizeOption(...), $body);
+    }
+
+    // 对象键顺序不影响重试，列表元素顺序有意义。
+    private static function normalizeOption(mixed $value): mixed
+    {
+        if ($value instanceof \stdClass) {
+            $fields = (array)$value;
+            ksort($fields);
+            return (object)array_map(self::normalizeOption(...), $fields);
+        }
+        return is_array($value) ? array_map(self::normalizeOption(...), $value) : $value;
+    }
+
+    public function submit(string $provider, string $model, string $prompt, array $options = []): array
     {
         try {
             $response = Requests::post($this->baseUrl . '/audio/generations', $this->headers() + [
                 'Content-Type' => 'application/json',
                 'X-Model-Hub-Provider' => $provider,
-            ], json_encode(['model' => $model, 'prompt' => $prompt], JSON_THROW_ON_ERROR), [
+            ], json_encode(['model' => $model, 'prompt' => $prompt] + $options, JSON_THROW_ON_ERROR), [
                 'timeout' => 180,
             ] + self::options());
         } catch (RequestException) {
@@ -102,9 +144,10 @@ final class ModelHubAudioClient extends ModelHubBillingClient
 
         if ($status === 200) {
             $url = $body['content']['audios'][0]['url'] ?? null;
-            if (($body['model'] ?? null) === $model && ($body['output_format'] ?? null) === 'wav'
+            $format = $options['output_format'] ?? 'wav';
+            if (($body['model'] ?? null) === $model && ($body['output_format'] ?? null) === $format
                 && self::isAudioUrl($url)) {
-                return $receipt + ['audio_status' => 'success', 'audio_url' => $url, 'output_format' => 'wav'];
+                return $receipt + ['audio_status' => 'success', 'audio_url' => $url, 'output_format' => $format];
             }
             return $receipt + ['audio_status' => 'failed', 'error_code' => 'invalid_audio_response'];
         }
