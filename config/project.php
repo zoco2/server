@@ -117,7 +117,7 @@ return [
 
     // 文件上传限制 (视频)
     'file_video' => [
-        'wmv', 'avi', 'mpg', 'mpeg', '3gp', 'mov', 'mp4', 'flv', 'f4v', 'rmvb', 'mkv'
+        'wmv', 'avi', 'mpg', 'mpeg', '3gp', 'mov', 'mp4', 'flv', 'f4v', 'rmvb', 'mkv', 'webm'
     ],
 
     // 文件上传限制 (音频)：与图片、视频同级，独立类型 type=40

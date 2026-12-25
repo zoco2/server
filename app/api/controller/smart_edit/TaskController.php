@@ -21,6 +21,8 @@ class TaskController extends BaseApiController
     {
         return $this->success('获取成功', [
             'unit_points' => SmartEditBillingService::unitPoints(),
+            'supports_template_title_control' => true,
+            'supports_remix_dedup' => true,
         ]);
     }
 

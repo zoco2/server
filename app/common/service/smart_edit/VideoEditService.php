@@ -51,7 +51,14 @@ final class VideoEditService
             if (!is_string($templateId) || trim($templateId) === '' || strlen($templateId) > 128) {
                 throw new InvalidArgumentException('请选择 AI 字体模板');
             }
-            $template = ['font_template' => ['id' => trim($templateId), 'state' => 'waiting']];
+            $showTitle = $input['subtitle_template_show_title'] ?? true;
+            if (!is_bool($showTitle)) {
+                throw new InvalidArgumentException('subtitle_template_show_title 必须是布尔值');
+            }
+            $template = ['font_template' => [
+                'id' => trim($templateId), 'state' => 'waiting',
+                'show_title' => $showTitle && !str_starts_with(trim($referenceId ?? ''), 'canvas:'),
+            ]];
             if (count($clips) === 1 && $clips[0]['in'] === 0.0 && $clips[0]['out'] === 0.0
                 && !isset($input['aspect_ratio'])) {
                 $duration = SmartClipService::estimateInputDuration(['duration' => $input['video_duration'] ?? 0]);
@@ -129,11 +136,7 @@ final class VideoEditService
         }
         if ($advance && $sourceUrl !== '' && $clipId === 0 && self::claimTemplate($tenant, $user, $id)) {
             try {
-                $clip = SmartClipService::generate($tenant, $user, [
-                    'api' => SmartClipService::API_REALMAN, 'styleId' => $template['id'],
-                    'title' => $task['title'], 'videoUrl' => $sourceUrl, 'duration' => (float)$task['duration'],
-                    'source_app' => SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, 'source_result_id' => $id,
-                ]);
+                $clip = SmartClipService::generate($tenant, $user, self::templateClipParams($task, $sourceUrl));
                 $clipId = (int)$clip['task_id'];
                 self::saveTemplate($tenant, $user, $id, ['state' => 'submitted', 'task_id' => $clipId]);
             } catch (\Throwable $error) {
@@ -167,6 +170,24 @@ final class VideoEditService
             }
         }
         return $result;
+    }
+
+    private static function templateClipParams(array $task, string $sourceUrl): array
+    {
+        $template = $task['params_json']['font_template'];
+        $params = [
+            'api' => SmartClipService::API_REALMAN, 'styleId' => $template['id'],
+            'videoUrl' => $sourceUrl, 'duration' => (float)$task['duration'],
+            'source_app' => SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, 'source_result_id' => (int)$task['id'],
+        ];
+        // 旧接口入队的画布任务可能还没有 show_title。任务名称只用于归档。
+        $canvas = str_starts_with(trim($task['params_json']['reference_id'] ?? ''), 'canvas:');
+        if (!$canvas && ($template['show_title'] ?? true)) {
+            $params['title'] = $task['title'];
+        } else {
+            $params['packRules'] = ['headerSwitch' => false, 'subtitleSwitch' => true];
+        }
+        return $params;
     }
 
     private static function claimTemplate(int $tenant, int $user, int $id): bool
