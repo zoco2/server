@@ -39,7 +39,7 @@ final class ModelHubChatClient
 
     /**
      * @param list<array{role: string, content: string|list<array>, tool_calls?: array, tool_call_id?: string}> $messages
-     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array} $options
+     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array, remix_vision?: bool} $options
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */
     public function completeMessages(
@@ -69,7 +69,7 @@ final class ModelHubChatClient
             'Content-Type' => 'application/json',
             'Accept' => 'application/json',
             'X-Model-Hub-Provider' => $provider,
-        ], json_encode($payload, JSON_THROW_ON_ERROR), [
+        ] + (!empty($options['remix_vision']) ? ['X-Remix-Vision' => '1'] : []), json_encode($payload, JSON_THROW_ON_ERROR), [
             'connect_timeout' => 5,
             'timeout' => $options['timeout_seconds'] ?? 30,
             'follow_redirects' => false,

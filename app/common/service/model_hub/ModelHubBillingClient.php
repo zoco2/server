@@ -68,7 +68,11 @@ class ModelHubBillingClient
         if (!is_array($catalog->models ?? null) || !is_array($catalog->skus ?? null)) {
             throw new RuntimeException('Model Hub 计费目录格式无效');
         }
-        return json_decode($response->body, true, flags: JSON_THROW_ON_ERROR);
+        $data = json_decode($response->body, true, flags: JSON_THROW_ON_ERROR);
+        if (($response->headers['x-local-model-hub'] ?? '') === 'catalog-and-quote') {
+            $data['catalog_only'] = true;
+        }
+        return $data;
     }
 
     public function quote(string $provider, array $spec): array
@@ -86,16 +90,25 @@ class ModelHubBillingClient
             $detail = is_string($code) && preg_match('/\A[a-zA-Z0-9_.-]{1,48}\z/', $code) ? '，' . $code : '';
             throw new RuntimeException('Model Hub 报价失败（HTTP ' . (int)$response->status_code . $detail . '）');
         }
-        $amount = self::parseNano($body['estimated_amount_nano'] ?? null);
+        $review = ($spec['capability'] ?? '') === 'video_prompt'
+            && ($body['billing_mode'] ?? '') === 'upstream_bill_review';
+        $field = $review ? 'reserved_amount_nano' : 'estimated_amount_nano';
+        $amount = self::parseNano($body[$field] ?? null);
         if ($amount === null
             || !is_string($body['sku_id'] ?? null) || $body['sku_id'] === ''
             || !is_int($body['price_version'] ?? null) || $body['price_version'] < 1 || ($body['provider'] ?? null) !== $provider) {
             throw new RuntimeException('Model Hub 未返回有效报价');
         }
-        $body['estimated_amount_nano'] = $amount;
-        return array_intersect_key($body, array_flip([
-            'estimated_amount_nano', 'sku_id', 'price_version', 'provider', 'reference_image_count', 'first_frame_image_count',
+        $body[$field] = $amount;
+        $result = array_intersect_key($body, array_flip([
+            $field, 'sku_id', 'price_version', 'provider', 'reference_image_count', 'first_frame_image_count',
         ]));
+        if (isset($body['reference_video_duration_ms']) && is_int($body['reference_video_duration_ms']) && $body['reference_video_duration_ms'] > 0
+            && isset($body['reference_video_reserved_seconds']) && is_int($body['reference_video_reserved_seconds']) && $body['reference_video_reserved_seconds'] > 0) {
+            $result['reference_video_duration_ms'] = $body['reference_video_duration_ms'];
+            $result['reference_video_reserved_seconds'] = $body['reference_video_reserved_seconds'];
+        }
+        return $result;
     }
 
     /** 只接受本网关账号对应调用的终态账单；暂缺、非终态或数据不一致均保留预占。 */

@@ -31,7 +31,15 @@ final class CanvasVideoService
             'options' => ['min_range' => $taskType === 'edit' ? -1 : 1, 'max_range' => 4294967295],
         ]);
         if (!ModelHubVideoClient::isRoute($provider, $model) || !ModelHubVideoClient::isSize($size)
-            || $seconds === false || !is_string($prompt) || trim($prompt) === '' || strlen($prompt) > 32000) {
+            || $seconds === false || !is_string($prompt) || trim($prompt) === '') {
+            throw new InvalidArgumentException('视频生成参数无效');
+        }
+        if ($provider === 'bailian' && $model === 'happywan') {
+            // HappyWan 按 Unicode 字符计数，包含换行。报价前拒绝超限输入，避免上游静默截断。
+            if (preg_match('/\A.{1,25000}\z/us', $prompt) !== 1) {
+                throw new InvalidArgumentException('HappyWan 视频提示词最多 25000 个字符，请精简后重试');
+            }
+        } elseif (strlen($prompt) > 32000) {
             throw new InvalidArgumentException('视频生成参数无效');
         }
         $options = ['provider' => $provider, 'model' => $model, 'size' => $size, 'seconds' => $seconds, 'prompt' => trim($prompt)];

@@ -23,10 +23,12 @@ namespace app\common\service\smart_edit {
     {
         public static array $submissions = [];
         public static bool $failJob = false;
+        public static bool $failSubmit = false;
 
         public function submit(array $timeline, string $url, int $width, int $height): string
         {
             self::$submissions[] = $timeline;
+            if (self::$failSubmit) throw new \RuntimeException('Fixture submission failure');
             return 'fixture-edit-job';
         }
 
@@ -417,4 +419,47 @@ namespace {
     check($blocked, 'A single task exceeded the shared quota');
 
     echo "PASS success-only material quotas and stable references\n";
+
+    // 本机复刻按原账单和任务流程提交，只省去 MNS 投递。请求重放不能重复提交 IMS。
+    Db::name('user')->where('id', 8)->update(['user_money' => 100]);
+    $ref = 'viral-remix:merge:12345678-1234-4321-8123-123456789abc';
+    $merge = ['videos' => [$one, $two], 'reference_id' => $ref, 'aspect_ratio' => '16:9'];
+    $queued = count(LightMqService::$messages);
+    $submitted = count(ImsClient::$submissions);
+    $normal = editController($app, 'POST', $merge)->submit()->getData()['data'];
+    $queued++;
+    check($normal['status'] === Task::STATUS_SUBMITTING && count(LightMqService::$messages) === $queued,
+        'Remix must use the queue by default');
+    Tasks::cancel(3, 8, $normal['id']);
+    balance(100);
+    Config::set(['remix_inline' => true], 'mns');
+    $merge['reference_id'] = substr($ref, 0, -1) . 'd';
+    $local = editController($app, 'POST', $merge)->submit()->getData()['data'];
+    $again = editController($app, 'POST', $merge)->submit()->getData()['data'];
+    check($local['status'] === Task::STATUS_PROCESSING && $local['id'] === $again['id']
+        && count(ImsClient::$submissions) === $submitted + 1 && count(LightMqService::$messages) === $queued,
+        'A local merge must submit once without MNS');
+    $track = ImsClient::$submissions[$submitted]['VideoTracks'][0]['VideoTrackClips'];
+    check(array_column($track, 'MediaURL') === [$one, $two] && !array_column($track, 'Effects'),
+        'A merge must preserve the selected clips without adding subtitles');
+    Task::where('id', $local['id'])->update(['next_poll_time' => 0]);
+    $done = editController($app, 'GET', ['id' => $local['id']])->status()->getData()['data'];
+    check($done['status'] === Task::STATUS_SUCCESS && $done['video_url'] !== '', 'Local merge could not be read');
+    balance(91);
+    ImsClient::$failSubmit = true;
+    $merge['reference_id'] = substr($ref, 0, -1) . 'e';
+    $failed = editController($app, 'POST', $merge)->submit()->getData()['data'];
+    check($failed['status'] === Task::STATUS_FAILED && count(LightMqService::$messages) === $queued
+        && count(ImsClient::$submissions) === $submitted + 2, 'A local submission failure must not enqueue retries');
+    balance(91);
+    ImsClient::$failSubmit = false;
+    $caption = editController($app, 'POST', [
+        'videos' => [$one], 'subtitle_mode' => 'AI_ASR', 'reference_id' => 'viral-remix:result:merge-' . $local['id'],
+    ])->submit()->getData()['data'];
+    check($caption['status'] === Task::STATUS_PROCESSING && count(LightMqService::$messages) === $queued,
+        'An explicit local result subtitle request should also work without MNS');
+    $other = editController($app, 'POST', ['videos' => [$one, $two], 'reference_id' => 'canvas:123'])->submit()->getData()['data'];
+    check($other['status'] === Task::STATUS_SUBMITTING && count(LightMqService::$messages) === $queued + 1,
+        'Local remix configuration must not affect other edits');
+    echo "PASS local remix submission, replay, polling, refunds, optional result captions and queue isolation\n";
 }

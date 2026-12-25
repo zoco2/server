@@ -26,6 +26,11 @@ return [
     'development' => $development,
     // Endpoint，例如 https://1234567890123456.mns.cn-hangzhou.aliyuncs.com
     'endpoint' => trim((string)env($section . '.endpoint', '')),
+    // 仅本机 PHP 开发服可选择在请求内向 IMS 提交复刻剪辑。实际渲染仍异步进行。
+    'remix_inline' => PHP_SAPI === 'cli-server'
+        && ($_SERVER['REMOTE_ADDR'] ?? '') === '127.0.0.1'
+        && env('mns.remix_inline', false) === true
+        && trim((string)env($section . '.endpoint', '')) === '',
     'access_key_id' => trim((string)env($section . '.access_key_id', '')),
     'access_key_secret' => trim((string)env($section . '.access_key_secret', '')),
     'default_queue' => trim((string)env($section . '.default_queue', $development ? '' : 'zoco')),

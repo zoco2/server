@@ -129,10 +129,29 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         if ($expectedSku !== null && ($quote['sku_id'] !== $expectedSku['id'] || $quote['price_version'] !== $expectedSku['version'])) {
             throw new InvalidArgumentException('Model Hub 媒体报价规格已更新，请重新报价');
         }
-        // 固定成片时长的 HappyWan 参考任务，询价和派单都校验足额预占。客户端即使少报或省略时长也不能降低预占。
+        $probedRefSeconds = null;
+        $reservedRefSeconds = null;
+        if ($referenceVideos !== [] && $expectedSku !== null
+            && isset($quote['reference_video_duration_ms'], $quote['reference_video_reserved_seconds'])) {
+            $maxRefSeconds = (int)$expectedSku['max_reference_video_seconds'];
+            $probedMs = $quote['reference_video_duration_ms'];
+            $gatewayReserved = $quote['reference_video_reserved_seconds'];
+            // 网关实测参考视频时长超过模型上限时直接拦截（保留 500ms 封装容差），防止客户端少报时长绕过限制。
+            if ($probedMs > $maxRefSeconds * 1000 + 500) {
+                throw new InvalidArgumentException('参考视频总时长超出所选模型限制');
+            }
+            $minReserved = min(intdiv($probedMs + 999, 1000) + 1, $maxRefSeconds);
+            if ($gatewayReserved < $minReserved || $gatewayReserved > $maxRefSeconds) {
+                throw new InvalidArgumentException('Model Hub 参考视频预占时长异常，请重新核价');
+            }
+            $probedRefSeconds = $probedMs / 1000;
+            $reservedRefSeconds = $gatewayReserved;
+        }
+        // 固定成片时长的 HappyWan 参考任务，询价和派单都校验足额预占。仅采信网关实测时长，客户端少报不能降低预占。
         if ($provider === 'bailian' && $spec['model'] === 'happywan' && $referenceVideos !== [] && $spec['seconds'] > 0) {
+            $requiredRefSeconds = $reservedRefSeconds ?? (int)$expectedSku['max_reference_video_seconds'];
             $required = ModelHubCatalogService::estimateReferenceVideo(
-                $expectedSku, $expectedSku['max_reference_video_seconds'], $spec['seconds']
+                $expectedSku, $requiredRefSeconds, $spec['seconds']
             );
             if ($required === null || $required <= 0 || $quote['estimated_amount_nano'] < $required) {
                 throw new InvalidArgumentException('HappyWan 参考视频费率或预占金额异常，请重新核价');
@@ -140,9 +159,10 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             // 随本单保存舍入规则，历史订单和其他模型仍沿用原结算方式。
             $quote['round_up_points'] = true;
         }
-        // 网关的 estimated_amount_nano 是预占额。用同一版本的实际售价另算展示值。
-        if ($expectedSku !== null && $referenceVideoSeconds !== null && $spec['seconds'] > 0) {
-            $amount = ModelHubCatalogService::estimateReferenceVideo($expectedSku, $referenceVideoSeconds, $spec['seconds']);
+        // 网关的 estimated_amount_nano 是预占额。优先用网关实测时长另算展示值，无实测时回退到客户端上报时长。
+        $previewRefSeconds = $probedRefSeconds ?? $referenceVideoSeconds;
+        if ($expectedSku !== null && $previewRefSeconds !== null && $spec['seconds'] > 0) {
+            $amount = ModelHubCatalogService::estimateReferenceVideo($expectedSku, $previewRefSeconds, $spec['seconds']);
             if ($amount !== null) {
                 $quote['preview_amount_nano'] = $amount;
             }
@@ -178,6 +198,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             'Idempotency-Key' => $key,
             'X-Model-Hub-Provider' => $provider,
         ];
+        if (defined('LOCAL_REMIX_VIDEO_SUBMIT') && LOCAL_REMIX_VIDEO_SUBMIT && $this->baseUrl === 'http://127.0.0.1:18090/v1') {
+            $headers['X-Remix-Video'] = '1';
+        }
         if ($webhookId !== '') {
             $headers['X-Model-Hub-Webhook-ID'] = $webhookId;
         }
