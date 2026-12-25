@@ -107,6 +107,16 @@ namespace app\common\service\app\aigc_micro_video {
     }
 }
 
+namespace app\common\service\app\aigc_music {
+    final class AigcMusicAssetService {
+        public static array $writes = [];
+        public static function persistGeneratedAudio(string $url, int $tenantId, int $userId): array {
+            self::$writes[] = [$url, $tenantId, $userId];
+            return ['stored' => true, 'uri' => 'uploads/test.wav', 'duration' => 99];
+        }
+    }
+}
+
 namespace app\common\service\open_platform {
     use app\common\service\app\aigc_micro_video\MicroVideoMedia;
     final class OpenSafeHttp {
@@ -164,6 +174,7 @@ namespace {
     use app\common\enum\AdminTerminalEnum;
     use app\common\enum\FileEnum;
     use app\common\service\app\aigc_micro_video\MicroVideoMedia;
+    use app\common\service\app\aigc_music\AigcMusicAssetService;
     use app\common\service\minidrama\MiniDramaLibrary;
     use app\common\service\minidrama\MiniDramaReferenceMaterials;
     use app\common\service\minidrama\MiniDramaVoiceGeneration as Voice;
@@ -403,5 +414,23 @@ namespace {
         verify(Voice::submit(17, ['request_id' => 'bad-local-' . $i] + $input)['status'] === 'failed', '本地图片不可越界读取');
     }
     verify(Transport::$calls === $calls, '越界路径在发出试音前即被拒绝');
+    $writes = MicroVideoMedia::$writes;
+    foreach ([8000, 33920, 120000] as $frames) {
+        $sample = Transport::wav($frames);
+        $offline = Voice::persistOfflineAudition(7, 17, $sample);
+        verify($offline['duration'] === $frames / 8000.0 && $offline['uri'] === 'uploads/test.wav'
+            && array_pop(AigcMusicAssetService::$writes) === ['data:audio/wav;base64,' . base64_encode($sample), 7, 17],
+            '离线试音按实际帧数计时，忽略带填充的 JUNK 块并保留原始字节和归属');
+    }
+    $sample = Transport::wav();
+    foreach ([Transport::wav(7999), Transport::wav(120001), substr($sample, 0, -2),
+        substr_replace($sample, pack('V', 0), 28, 4), substr_replace($sample, pack('v', 3), 32, 2)] as $badWav) {
+        $invalid = Voice::persistOfflineAudition(7, 17, $badWav);
+        verify(!isset($invalid['uri']) && ($invalid['duration'] < 1 || $invalid['duration'] > 15),
+            '离线试音拒绝越界时长、截断、错误字节率和错误帧对齐');
+    }
+    verify(!AigcMusicAssetService::$writes && MicroVideoMedia::$writes === $writes, 'PCM 无需 ffprobe，无效文件未送入存储');
+    Voice::persistOfflineAudition(7, 17, substr_replace($sample, pack('v', 3), 20, 2));
+    verify(!AigcMusicAssetService::$writes && MicroVideoMedia::$writes === $writes + 1, '非整型 PCM 仍交给原媒体探测流程');
     echo "V1 Seed voice generation OK (SQLite, no external service)\n";
 }

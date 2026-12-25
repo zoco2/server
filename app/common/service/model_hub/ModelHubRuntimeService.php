@@ -15,7 +15,12 @@ use think\facade\Db;
 final class ModelHubRuntimeService
 {
     private const TEST_PRICES = [
-        'chat' => ['qwen3.8-flash' => 0.001],
+        // 美拓对话按实报总 Token 计点，Model Hub 另按渠道 SKU 向服务账号结算。
+        'chat' => [
+            'qwen3.8-flash' => 0.001,
+            'doubao-seed-2-1-pro-260915' => 0.001,
+            'gemini-helium' => 0.001,
+        ],
     ];
 
     /** @return array{unit_price:float,reserved_points:float} */
@@ -153,14 +158,25 @@ final class ModelHubRuntimeService
         return [$call, true];
     }
 
-    public static function findCallForUser(int $userId, string $requestKey, array $request): ?ModelHubCall
+    public static function findCallForUser(int $userId, string $requestKey, array $request, string|array|null $previousModel = null): ?ModelHubCall
     {
         [, $callKey, $requestHash] = self::callIdentity($userId, $requestKey, $request);
         $existing = ModelHubCall::where('user_id', $userId)->where('call_key', $callKey)->find();
+        // 切换模型前的调用只允许按原参数重放，不为新请求回退渠道。
+        if ($existing !== null && in_array($existing['model'], (array)$previousModel, true)) {
+            $request['model'] = $existing['model'];
+            [, , $requestHash] = self::callIdentity($userId, $requestKey, $request);
+        }
         return $existing === null ? null : self::replay($existing, $requestHash);
     }
 
-    private static function callIdentity(int $userId, string $requestKey, array $request): array
+    public static function findReceiptForUser(int $userId, string $requestKey, string $capability): ?ModelHubCall
+    {
+        $key = self::scopedCallKey($userId, $requestKey);
+        return ModelHubCall::where('user_id', $userId)->where('capability', $capability)->where('call_key', $key)->find();
+    }
+
+    private static function scopedCallKey(int $userId, string $requestKey): string
     {
         $tenantId = (int)(request()->tenantId ?? 0);
         if ($tenantId <= 0 || $userId <= 0) {
@@ -169,7 +185,13 @@ final class ModelHubRuntimeService
         if (trim($requestKey) === '') {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
-        $callKey = hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
+        return hash('sha256', $tenantId . ':' . $userId . ':' . $requestKey);
+    }
+
+    private static function callIdentity(int $userId, string $requestKey, array $request): array
+    {
+        $callKey = self::scopedCallKey($userId, $requestKey);
+        $tenantId = (int)request()->tenantId;
         $requestHash = hash('sha256', json_encode([
             $request['capability'], $request['model'], $request['estimated_units'], $request['parameters'],
         ], JSON_THROW_ON_ERROR));

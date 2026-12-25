@@ -90,6 +90,28 @@ class SmartEditImsConfigService
         ];
     }
 
+    /** 后台读写直连 OSS。播放域名可能经过 CDN，回源时改写 HEAD 会导致签名失效。 */
+    public static function originClient(array $config): OssClient
+    {
+        $region = (string)($config['region'] ?? '');
+        if (!preg_match('/\A[a-z0-9]+(?:-[a-z0-9]+)*\z/', $region)) {
+            throw new Exception('智能剪辑 OSS 地域无效');
+        }
+        return new OssClient(
+            (string)$config['access_key'],
+            (string)$config['secret_key'],
+            "https://oss-{$region}.aliyuncs.com"
+        );
+    }
+
+    /** 只在提交 IMS 时签发，分镜转存后即可读取，无需等待 CDN 缓存更新。 */
+    public static function signedOriginUrl(array $config, string $uri): string
+    {
+        return self::originClient($config)->signUrl(
+            (string)$config['bucket'], ltrim($uri, '/'), self::SIGNED_URL_TTL, OssClient::OSS_HTTP_GET
+        );
+    }
+
     /**
      * 上传内容到这套配置指向的 Bucket。
      *
@@ -112,13 +134,7 @@ class SmartEditImsConfigService
         }
 
         try {
-            $client = new OssClient(
-                (string)$config['access_key'],
-                (string)$config['secret_key'],
-                (string)$config['domain'],
-                true
-            );
-            $client->putObject((string)$config['bucket'], $key, $content, [
+            self::originClient($config)->putObject((string)$config['bucket'], $key, $content, [
                 OssClient::OSS_CONTENT_TYPE => $mime,
             ]);
         } catch (\OSS\Core\OssException $e) {

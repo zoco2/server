@@ -53,23 +53,36 @@ namespace OSS {
         public const OSS_HTTP_GET = 'GET';
         public const OSS_CONTENT_TYPE = 'Content-Type';
         public static array $uploads = [];
+        public static array $storageRequests = [];
+
+        public function __construct(
+            string $accessKey, string $secretKey, private string $endpoint, private bool $isCName = false
+        ) {}
 
         public function setConnectTimeout(int $seconds): void {}
         public function setTimeout(int $seconds): void {}
 
         public function doesObjectExist(string $bucket, string $key): bool
         {
+            self::$storageRequests[] = ['HEAD', $this->endpoint, $this->isCName, $bucket];
             return isset(self::$uploads[$key]);
         }
 
         public function uploadFile(string $bucket, string $key, string $filename, array $options): void
         {
-            self::$uploads[$key] = file_get_contents($filename);
+            $this->putObject($bucket, $key, file_get_contents($filename), $options);
+        }
+
+        public function putObject(string $bucket, string $key, string $content, array $options): void
+        {
+            self::$storageRequests[] = ['PUT', $this->endpoint, $this->isCName, $bucket];
+            self::$uploads[$key] = $content;
         }
 
         public function signUrl(string $bucket, string $key, int $timeout, string $method): string
         {
-            return 'https://oss.test/' . $key . '?signed';
+            $domain = $this->isCName ? $this->endpoint : 'https://' . $bucket . '.' . parse_url($this->endpoint, PHP_URL_HOST);
+            return $domain . '/' . $key . '?signed';
         }
     }
 }
@@ -158,8 +171,10 @@ namespace {
     use app\common\service\point\PointService;
     use app\common\service\smart_edit\ImsClient;
     use app\common\service\smart_edit\SmartEditBillingService;
+    use app\common\service\smart_edit\SmartEditImsConfigService;
     use app\common\service\smart_edit\SmartEditModelHubClips;
     use app\common\service\smart_edit\SmartEditService;
+    use app\common\service\smart_edit\VideoEditService;
     use OSS\OssClient;
     use think\facade\Config;
     use think\facade\Db;
@@ -272,6 +287,23 @@ namespace {
     rejects(fn() => MiniDramaVideoMerge::status(1, 10));
     $request->tenantId = 1;
     seed(44, 21, 'completed', 'settled', '1920x1080', 'vid_second');
+    foreach ([41 => '台词：这句已裁去。', 42 => '台词：订了顿狠的！', 44 => '小林：“二十九块九？”'] as $job => $line) {
+        Db::name('minidrama_job')->where('id', $job)->update(['input_json' => json_encode(['prompt' => $line])]);
+    }
+    $manual = static fn($ids, $clips, $tenant = 1, $user = 1, $ref = 'minidrama:10') => VideoEditService::submit(
+        $tenant, $user, [
+            'videos' => $clips, 'reference_id' => $ref, 'subtitle_mode' => 'AI_ASR',
+            'subtitle_job_ids' => $ids, 'subtitle_font' => 'library:douyin-meihao',
+            'subtitle_options' => ['align_dialogue' => true, 'highlight' => true, 'bold' => true],
+        ]
+    );
+    $full = 'https://1.1.1.1/clip.mp4';
+    rejects(fn() => $manual([42], [$full, $full]));
+    rejects(fn() => $manual([42], [$full], 2));
+    rejects(fn() => $manual([42], [$full], 1, 2));
+    rejects(fn() => $manual([42], [$full], 1, 1, 'minidrama:22'));
+    rejects(fn() => $manual([43], [$full]));
+    rejects(fn() => $manual([99], [$full]));
     $ready = MiniDramaVideoMerge::status(1, 10);
     check($ready['ready'] && $ready['total_shots'] === 2 && $ready['reserved_points'] === 7 && $ready['job'] === null, 'Ordered current shots are ready');
     check(Db::name('smart_edit_task')->count() === 0 && LightMqService::$queue === [] && PointService::$reserved === [], 'GET does not start assembly');
@@ -301,15 +333,20 @@ namespace {
         'An expired message cannot fail an assembly whose clip cursor has advanced');
     drainQueue();
     $clips = ImsClient::$submissions[0][0]['VideoTracks'][0]['VideoTrackClips'];
+    $head = ['HEAD', 'https://oss-cn-test.aliyuncs.com', false, 'clips'];
+    $put = ['PUT', 'https://oss-cn-test.aliyuncs.com', false, 'clips'];
+    check(OssClient::$storageRequests === [$head, $put, $head, $put],
+        'Clip existence checks and uploads must bypass the playback CDN and use the configured OSS region');
     check(count(ImsClient::$submissions) === 1 && array_column($clips, 'MediaURL') === [
-        'https://oss.test/' . SmartEditModelHubClips::objectKey(1, 1, 'vid_first') . '?signed',
-        'https://oss.test/' . SmartEditModelHubClips::objectKey(1, 1, 'vid_second') . '?signed',
+        'https://clips.oss-cn-test.aliyuncs.com/' . SmartEditModelHubClips::objectKey(1, 1, 'vid_first') . '?signed',
+        'https://clips.oss-cn-test.aliyuncs.com/' . SmartEditModelHubClips::objectKey(1, 1, 'vid_second') . '?signed',
     ], 'One IMS submission in saved shot order with signed media');
     check(array_values(OssClient::$uploads) === ['vid_first', 'vid_second'] && ImsClient::$submissions[0][2] === 1080
         && ImsClient::$submissions[0][3] === 1920, 'Ordered gateway clips and first-shot format');
     Db::name('smart_edit_task')->where('id', $id)->update(['next_poll_time' => 1]);
     $completed = MiniDramaVideoMerge::status(1, 10);
-    check($completed['job']['status'] === 'completed' && str_ends_with($completed['job']['video_url'], '.mp4?signed')
+    check($completed['job']['status'] === 'completed' && str_starts_with($completed['job']['video_url'], 'https://oss.test/')
+        && str_ends_with($completed['job']['video_url'], '.mp4?signed')
         && PointService::$settled[0][5] === 7, 'Playable private output and Smart Edit settlement');
     check(MiniDramaVideoMerge::submit(1, 10, $ready['revision'])['job']['id'] === $id && count(PointService::$reserved) === 1, 'Same already merged footage is reused');
 
@@ -351,6 +388,8 @@ namespace {
         'Template media and script survive metadata edits and later changes to the source clips');
     $nextId = MiniDramaVideoMerge::submit(1, 10, $fresh['revision'])['job']['id'];
     drainQueue();
+    check(array_slice(OssClient::$storageRequests, 4) === [$head, $head, $put] && count(Requests::$downloads) === 3,
+        'Reusing a staged clip only checks OSS and does not repeat the download or upload');
     ImsClient::$status = 'failed';
     Db::name('smart_edit_task')->where('id', $nextId)->update(['next_poll_time' => 1]);
     $failed = MiniDramaVideoMerge::status(1, 10);
@@ -378,6 +417,27 @@ namespace {
     check(Requests::$downloads === $reads && array_column($regularClips, 'MediaURL') === [
         'https://oss.test/regular-one.mp4?signed', 'https://oss.test/regular-two.mp4?signed',
     ], 'Ordinary Smart Edit still uses its own material library');
+
+    $edit = $manual([44, 41, 42], [$full, ['url' => $full, 'in' => 1, 'out' => 5], $full]);
+    drainQueue();
+    $asrClips = end(ImsClient::$submissions)[0]['VideoTracks'][0]['VideoTrackClips'];
+    check(array_map(static fn($clip) => $clip['Effects'][0]['AlignmentText'] ?? '', $asrClips)
+        === ['二十九块九？', '', '订了顿狠的！'], 'Align selected takes in order and skip the cut clip');
+    $fx = $asrClips[0]['Effects'][0];
+    check($fx['NeedHighlighting'] && $fx['FontFace']['Bold'] && str_ends_with($fx['FontUrl'], '.otf'),
+        'The edit worker forwards the custom font and highlighting');
+    $savedStyle = SmartEditTask::find($edit['id'])['params_json']['auto_subtitle_style'];
+    check($savedStyle['options']['align_dialogue'] && !isset($savedStyle['alignment_texts']),
+        'Raw dialogue stays out of the reusable style');
+
+    $public = array_replace(SmartEditImsConfigService::requirePlatform(), [
+        'private_access' => false, 'domain' => 'https://cdn.test', 'region' => 'cn-beijing',
+    ]);
+    SmartEditImsConfigService::putObject($public, 'generated.txt', 'test');
+    check(end(OssClient::$storageRequests) === ['PUT', 'https://oss-cn-beijing.aliyuncs.com', false, 'clips']
+        && SmartEditImsConfigService::signedOriginUrl($public, 'clip.mp4') === 'https://clips.oss-cn-beijing.aliyuncs.com/clip.mp4?signed'
+        && SmartEditImsConfigService::objectUrl($public, 'result.mp4') === 'https://cdn.test/result.mp4',
+        'Server writes and staged IMS inputs use OSS even when playback uses a public CDN');
 
     check($restored['source_template_id'] === $template['id'] && MiniDramaScriptGeneration::options()['supports_template_product_rewrite'],
         'Existing projects can recognize the source template and rewrite capability');

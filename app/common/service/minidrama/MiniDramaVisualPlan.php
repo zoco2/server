@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\common\service\minidrama;
 
 use InvalidArgumentException;
+use think\facade\Db;
 
 /** 项目私有的生图设定。只保存可恢复的文字和绑定，不接收图片地址、任务凭证或报价。 */
 final class MiniDramaVisualPlan
@@ -114,6 +115,7 @@ final class MiniDramaVisualPlan
             $result['scenes'][] = ['file_id' => $id, 'note' => self::text($scene, 'note', 300)];
         }
 
+        $taskIds = [];
         $covers = [];
         foreach ($rows as $row) {
             $item = self::binding($row, $roles, $scenes, $shotCount);
@@ -123,6 +125,10 @@ final class MiniDramaVisualPlan
                 throw new InvalidArgumentException('请核对生图设定与项目素材的关联');
             }
             $item['prompt'] = self::text($row, 'prompt', 2000);
+            // 旧稿没有此字段。显式空串表示角色无台词，不发起自动试音。
+            if ($item['kind'] === 'role' && array_key_exists('voice_direction', $row)) {
+                $item['voice_direction'] = trim(self::text($row, 'voice_direction', 300));
+            }
             if ($fileId) {
                 $item['file_id'] = $fileId;
             }
@@ -145,7 +151,43 @@ final class MiniDramaVisualPlan
                     $item[$flag] = true;
                 }
             }
+            $task = MiniDramaLibrary::id($row['image_task_id'] ?? null);
+            if ($task !== null) {
+                if ($applied || $fileId || isset($item['reference_id']) || isset($taskIds[$task])) {
+                    throw new InvalidArgumentException('生图任务和待生成素材不匹配');
+                }
+                $taskIds[$task] = true;
+                $item['image_task_id'] = (string)$task;
+                $item['review'] = true;
+            }
+            $voice = $row['voice_state'] ?? null;
+            if ($voice !== null) {
+                if ($applied || $item['kind'] !== 'role' || !in_array($voice, ['planned', 'pending', 'incomplete'], true)
+                    || ($voice === 'planned' && !$task) || ($voice === 'pending' && !$assetId)
+                    || ($voice !== 'planned' && (empty($item['generated']) || (!$fileId && !$assetId)))) {
+                    throw new InvalidArgumentException('配音任务和角色不匹配');
+                }
+                $item['voice_state'] = $voice;
+                $item['review'] = true;
+            }
             $result['rows'][] = $item;
+        }
+        if ($taskIds) {
+            $tenantId = \function_exists('request') ? (int)(\request()->tenantId ?? 0) : 0;
+            $requestedIds = array_keys($taskIds);
+            $hubIds = Db::name('model_hub_call')
+                ->where('tenant_id', $tenantId)
+                ->where('user_id', $user)
+                ->where('capability', 'image')
+                ->whereIn('id', $requestedIds)
+                ->column('id');
+            $remainingIds = array_values(array_diff($requestedIds, array_map('intval', $hubIds)));
+            if ($remainingIds !== [] && Db::name('aigc_image_task')->where('tenant_id', $tenantId)
+                ->where('user_id', $user)->whereIn('id', $remainingIds)
+                ->where(static fn($q) => $q->whereNull('delete_time')->whereOr('delete_time', 0))
+                ->count() !== count($remainingIds)) {
+                throw new InvalidArgumentException('生图任务不可用');
+            }
         }
         if ($covers) {
             MiniDramaLibrary::requireRoleCovers($user, $covers);

@@ -28,7 +28,7 @@
 
 任务和执行记录分别存放在共用表 `publish_task` 和 `publish_task_run`，模型按 `tenant_id` 隔离数据。建表定义见 `upgrade/20261112_publish_task.sql`。
 
-创建计划时保存首轮的 `next_run_at` 和 `tasksn`。启动 `php think workerman` 后，调度器查询到期计划，在事务内用 `lock(true)` 锁住对应计划行。已有相同 `tasksn` 的执行记录就跳过，否则创建 `pending` 记录并立即投递到 `mns.default_queue`。Job 消费时锁住同一行，同一用户的不同计划可以分别处理。
+创建计划时保存首轮的 `next_run_at` 和 `tasksn`。生产环境启动 `php think workerman` 后，调度器查询到期计划，在事务内用 `lock(true)` 锁住对应计划行。已有相同 `tasksn` 的执行记录就跳过，否则创建 `pending` 记录并立即投递到 `mns.default_queue`。Job 消费时锁住同一行，同一用户的不同计划可以分别处理。
 
 Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结果写入 `recipient_results`。发送进度由独立连接提交，发送中断且无法确认结果时，该接收人标为 `unknown`，重试继续处理没有发送记录的人。本轮处理完记为 `completed`，超过结束日期记为 `skipped`，MNS 重试耗尽记为 `failed`。同时更新计划的 `next_run_at` 和 `tasksn`，没有下一轮时清空这两个字段。
 
@@ -61,3 +61,13 @@ Job 开始处理时将记录改为 `running`，逐个发送并把每个人的结
 部署时执行 `upgrade/20261205_storefront_kuaishou_session.sql`，并部署配套 PC。门店沿用上述快手网站应用、权限和 FFmpeg。授权直接返回发起授权的租户域名下的 HTTPS `/pc/storefront/{store_id}?tenant_id={tenant_id}`。该域名须获快手网站应用允许。
 
 快手视频沿用网页登录授权。用户核对已选视频、标题和话题并确认后，Server 提交同一份素材。发布会话与员工任务分开，绑定租户、门店、成片组和固定素材，快手受理后保留作品 ID 供同一会话重试查询。快手图片与任务页一致，使用系统分享或打开素材后在 App 内发布。
+
+## 开发环境的 MNS
+
+在 Server 本机的 `.env` 文件中，将现有 `[APP]` 段的 `ENV` 设为 `local`。使用 [.example.env](../.example.env) 中的 `[DEV_MNS]` 配置项，填写开发专用的队列名、HTTPS Endpoint 和仅授权该队列的凭据。不要提交或分发真实配置文件。
+
+- 地址与两项凭据全部留空时，可以先填好队列名。Workerman 保留数据库任务和智能剪辑轮询，暂停 MNS 消费。开始填写连接信息后，配置缺项或队列名冲突会阻止启动。
+- 本地收发与删除只能操作指定的开发队列。系统拒绝 `zoco`、已配置的生产队列和不匹配的 `--queue` 参数。开发环境不读取存储服务的密钥。
+- 本地不调度历史发布计划。即使队列收到发布任务，消费端也会阻止发送员工微信通知。生成、剪辑等任务仍可能调用已配置的外部服务。
+- 配置后运行 `php think mns:check development`。通过后重启本项目的 Workerman，使用 `php think workerman status` 确认进程状态。检查命令只核对配置和 SDK，不会操作云端队列。
+- 生产环境使用 `[MNS]`，未声明环境时沿用生产配置。生产发布前执行 [MNS 检查](system-release-checklist.md#mns-preflight)。两种环境均无本地模拟队列，也不会在消息服务异常时切换到另一环境。

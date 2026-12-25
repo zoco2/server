@@ -18,3 +18,6 @@
 
 # Tenant-authored local decoration artwork is exported separately.
 /public/resource/image/decoration/logic-ai/
+
+# Private source videos for platform analysis jobs.
+/storage/minidrama-plot/

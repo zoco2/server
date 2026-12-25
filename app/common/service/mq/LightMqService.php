@@ -25,21 +25,72 @@ class LightMqService
 
     private Client $client;
 
+    /** SDK 1.x 在 PHP 8.4 延迟加载隐式可空参数。仅在同步 SDK 调用内兼容此诊断。 */
+    private static function sdk(callable $operation): mixed
+    {
+        if (PHP_VERSION_ID < 80400) {
+            return $operation();
+        }
+        $previous = set_error_handler(static function (int $level, string $message, string $file, int $line) use (&$previous) {
+            if ($level === E_DEPRECATED && str_starts_with($message, 'AliyunMNS\\')
+                && str_contains($message, 'Implicitly marking parameter')) {
+                return true;
+            }
+            return $previous ? $previous($level, $message, $file, $line) : false;
+        });
+        try {
+            return $operation();
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    /** 在构造 SDK、解析命令行覆盖和实际收发时校验，避免显式队列绕开环境隔离。 */
+    public static function assertQueue(string $queueName): void
+    {
+        $development = (bool)config('mns.development');
+        $environment = (string)config('mns.environment');
+        if ($environment !== ($development ? 'development' : 'production')) {
+            throw new \RuntimeException('MNS 环境标识无效，请核对 APP_ENV');
+        }
+        if ($queueName === '' || trim($queueName) !== $queueName) {
+            throw new \RuntimeException('未指定有效的 MNS 队列名');
+        }
+        if (!$development) {
+            if (strcasecmp($queueName, 'zoco-test') === 0
+                || strcasecmp($queueName, (string)config('mns.development_queue')) === 0) {
+                throw new \RuntimeException('生产环境禁止使用开发队列');
+            }
+            if (!config('mns.endpoint')) {
+                throw new \RuntimeException('生产 MNS 未配置 ENDPOINT，不能启动消息收发');
+            }
+            return;
+        }
+
+        if ($queueName !== config('mns.default_queue')
+            || !preg_match('/\A[A-Za-z][A-Za-z0-9-]{0,255}\z/', $queueName)
+            || strcasecmp($queueName, 'zoco') === 0
+            || strcasecmp($queueName, (string)config('mns.production_queue')) === 0) {
+            throw new \RuntimeException('开发环境仅允许访问独立的 DEV_MNS 队列，禁止使用生产队列');
+        }
+        if (!preg_match('~\Ahttps://[0-9]+\.mns\.[a-z0-9-]+\.aliyuncs\.com/?\z~i', (string)config('mns.endpoint'))
+            || !config('mns.access_key_id') || !config('mns.access_key_secret')) {
+            throw new \RuntimeException('请补齐 DEV_MNS 的 HTTPS 地址和开发专用凭据');
+        }
+    }
+
     /**
      * @throws \RuntimeException MNS 未安装或配置不完整
      */
     public function __construct()
     {
-        if (!class_exists(Client::class)) {
-            throw new \RuntimeException('未安装 MNS SDK，请执行 composer require aliyun/aliyun-mns-php-sdk');
-        }
-
+        self::assertQueue((string)config('mns.default_queue'));
         $endpoint = (string)config('mns.endpoint');
         $accessKeyId = (string)config('mns.access_key_id');
         $accessKeySecret = (string)config('mns.access_key_secret');
 
-        // 未单独配置 AccessKey 时回退到平台阿里云存储配置，避免重复维护密钥。
-        if ($accessKeyId === '' || $accessKeySecret === '') {
+        // 仅保留生产站点原有的存储凭据兼容。开发库可能含有从线上导入的配置。
+        if (!config('mns.development') && $endpoint !== '' && ($accessKeyId === '' || $accessKeySecret === '')) {
             $aliyun = ConfigService::get('storage', 'aliyun', []);
             if (is_array($aliyun)) {
                 $accessKeyId = $accessKeyId !== '' ? $accessKeyId : (string)($aliyun['access_key'] ?? '');
@@ -51,7 +102,12 @@ class LightMqService
             throw new \RuntimeException('MNS 配置不完整，请配置 mns.endpoint、mns.access_key_id、mns.access_key_secret');
         }
 
-        $this->client = new Client($endpoint, $accessKeyId, $accessKeySecret);
+        $this->client = self::sdk(static function () use ($endpoint, $accessKeyId, $accessKeySecret) {
+            if (!class_exists(Client::class)) {
+                throw new \RuntimeException('未安装 MNS SDK，请执行 composer require aliyun/aliyun-mns-php-sdk');
+            }
+            return new Client($endpoint, $accessKeyId, $accessKeySecret);
+        });
     }
 
     /**
@@ -64,15 +120,14 @@ class LightMqService
      */
     public function sendMessage(string $queueName, $body, int $delaySeconds = 0): array
     {
+        self::assertQueue($queueName);
         $payload = is_string($body) ? $body : json_encode($body, JSON_UNESCAPED_UNICODE);
         if ($payload === false || $payload === null) {
             throw new \RuntimeException('消息序列化失败');
         }
         try {
-            $queue = $this->client->getQueueRef($queueName);
-            // 优先级 8 为 MNS 默认值
-            $request = new SendMessageRequest($payload, $delaySeconds, 8);
-            $response = $queue->sendMessage($request);
+            $response = self::sdk(fn () => $this->client->getQueueRef($queueName)
+                ->sendMessage(new SendMessageRequest($payload, $delaySeconds, 8)));
             return [
                 'queue' => $queueName,
                 'message_id' => (string)$response->getMessageId(),
@@ -115,12 +170,12 @@ class LightMqService
      */
     public function receiveMessage(string $queueName, int $waitSeconds = 3, bool $autoDelete = true): ?array
     {
+        self::assertQueue($queueName);
         try {
-            $queue = $this->client->getQueueRef($queueName);
-            $response = $queue->receiveMessage($waitSeconds);
+            $response = self::sdk(fn () => $this->client->getQueueRef($queueName)->receiveMessage($waitSeconds));
             $receiptHandle = (string)$response->getReceiptHandle();
             if ($autoDelete && $receiptHandle !== '') {
-                $queue->deleteMessage($receiptHandle);
+                $this->deleteMessage($queueName, $receiptHandle);
             }
             $rawBody = $response->getMessageBody();
             $messageBody = is_string($rawBody)
@@ -153,8 +208,9 @@ class LightMqService
      */
     public function deleteMessage(string $queueName, string $receiptHandle): void
     {
+        self::assertQueue($queueName);
         try {
-            $this->client->getQueueRef($queueName)->deleteMessage($receiptHandle);
+            self::sdk(fn () => $this->client->getQueueRef($queueName)->deleteMessage($receiptHandle));
         } catch (MnsException $e) {
             Log::channel('mns')->error(sprintf('[mns.delete] fail queue=%s error=%s', $queueName, $e->getMessage()));
             throw new \RuntimeException('删除消息失败: ' . $e->getMessage());

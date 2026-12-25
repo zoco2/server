@@ -313,6 +313,8 @@ class SmartEditService
             ($shared['subtitle_mode'] ?? '') === 'AI_ASR',
             $shared['auto_subtitle_style'] ?? []
         );
+        // 每段对白已写入对应的时间线，通用剪辑参数只保存可复用的样式。
+        unset($shared['auto_subtitle_style']['alignment_texts']);
 
         $task = SmartEditTask::create([
             'tenant_id' => $tenantId,

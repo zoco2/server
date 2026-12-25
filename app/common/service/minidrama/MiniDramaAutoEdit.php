@@ -7,6 +7,7 @@ namespace app\common\service\minidrama;
 use app\common\model\minidrama\MiniDramaAutoEditPlan;
 use app\common\service\smart_edit\SmartEditBillingService;
 use app\common\service\smart_edit\SmartEditService;
+use app\common\service\smart_edit\SmartEditSubtitleStyle;
 use app\common\service\smart_edit\VideoEditService;
 use InvalidArgumentException;
 use think\facade\Db;
@@ -90,7 +91,9 @@ final class MiniDramaAutoEdit
                     return [];
                 }
                 $options = $current['options'];
-                $sources = MiniDramaShotVideos::autoEditSources($user, $projectId, $options['job_ids']);
+                $sources = MiniDramaShotVideos::autoEditSources(
+                    $user, $projectId, $options['job_ids'], !empty($options['style']['options']['align_dialogue'])
+                );
                 if (in_array('failed', array_column($sources, 'state'), true)) {
                     $current->save(['status' => 'failed', 'error_message' => '部分分镜生成失败，已停止自动成片']);
                     return [];
@@ -115,7 +118,7 @@ final class MiniDramaAutoEdit
                         'aspect_ratio' => MiniDramaVideoMerge::aspectRatio($batch[0]['size']),
                         'unit_points' => $points, 'reference_id' => 'minidrama:' . $projectId,
                         'subtitle_mode' => $options['subtitles'] ? 'AI_ASR' : '',
-                        'auto_subtitle_style' => $options['style'],
+                        'auto_subtitle_style' => SmartEditSubtitleStyle::withDialogue($options['style'], $batch),
                     ], [], workGroupId: $group, modelHubVideoIds: array_column($batch, 'video_id'));
                     SmartEditBillingService::reserve($tenant, $user, $points, 1, (string)$task['task_no']);
                     $tasks[] = $task;

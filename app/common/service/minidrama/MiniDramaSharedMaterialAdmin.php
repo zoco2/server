@@ -68,6 +68,21 @@ final class MiniDramaSharedMaterialAdmin
         return self::itemDetail($kind, $tenant, self::find($kind, $tenant, self::requiredId($id)));
     }
 
+    /** 平台分镜只引用共享的文字资料，提交事务内不解析或签发图片链接。 */
+    public static function platformText(string $kind, int $id): array
+    {
+        $item = self::find($kind, 0, $id);
+        $fields = ['name', 'description'];
+        if ($kind === 'product') {
+            $fields = array_merge($fields, array_keys(self::PRODUCT_FIELDS));
+        }
+        $text = [];
+        foreach ($fields as $field) {
+            $text[$field] = (string)$item[$field];
+        }
+        return $text;
+    }
+
     public static function add(string $kind, int $tenant, array $input): array
     {
         return self::save($kind, $tenant, null, $input);

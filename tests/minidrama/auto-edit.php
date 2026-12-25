@@ -43,10 +43,10 @@ namespace app\common\service\minidrama {
     }
     final class MiniDramaShotVideos {
         public static array $states = [];
-        public static function autoEditSources(int $user, int $projectId, array $ids): array {
+        public static function autoEditSources(int $user, int $projectId, array $ids, bool $withDialogue = false): array {
             return array_map(static fn(int $id) => [
                 'state' => self::$states[$id] ?? 'waiting', 'video_id' => 'video-' . $id, 'size' => '720x1280',
-            ], $ids);
+            ] + ($withDialogue ? ['dialogue' => $id === 19 ? '' : "line-$id"] : []), $ids);
         }
     }
     final class MiniDramaVideoMerge {
@@ -85,6 +85,7 @@ namespace {
     use app\common\service\smart_edit\SmartEditBillingService;
     use app\common\service\smart_edit\SmartEditService;
 
+    require __DIR__ . '/../../app/common/service/smart_edit/SmartEditSubtitleStyle.php';
     require __DIR__ . '/../../app/common/service/smart_edit/VideoEditService.php';
     require __DIR__ . '/../../app/common/service/minidrama/MiniDramaAutoEdit.php';
 
@@ -121,5 +122,23 @@ namespace {
     expectSame([1, 2, 3], SmartEditService::$dispatched);
     expectSame(3, count(SmartEditBillingService::$charges));
     expectSame(4, count(MiniDramaAutoEditPlan::$rows));
+    SmartEditBillingService::$points = 5;
+    MiniDramaShotVideos::$states += array_fill_keys(range(17, 23), 'ready');
+    $aligned = $input + ['subtitle_options' => ['align_dialogue' => true, 'highlight' => true]];
+    $aligned['job_ids'] = [18, 19, 17];
+    expectSame([4], MiniDramaAutoEdit::register(8, $aligned)['task_ids']);
+    expectSame([4], MiniDramaAutoEdit::register(8, $aligned)['task_ids']);
+    expectSame(['line-18', '', 'line-17'], SmartEditService::$tasks[4]['options']['auto_subtitle_style']['alignment_texts']);
+    $aligned['job_ids'] = [21, 20];
+    $aligned['merge'] = false;
+    expectSame([5, 6], MiniDramaAutoEdit::register(8, $aligned)['task_ids']);
+    expectSame(['line-21'], SmartEditService::$tasks[5]['options']['auto_subtitle_style']['alignment_texts']);
+    expectSame(['line-20'], SmartEditService::$tasks[6]['options']['auto_subtitle_style']['alignment_texts']);
+    $aligned['job_ids'] = [22, 23];
+    $aligned['merge'] = true;
+    $aligned['subtitles'] = false;
+    expectSame([7], MiniDramaAutoEdit::register(8, $aligned)['task_ids']);
+    expectSame([], SmartEditService::$tasks[7]['options']['auto_subtitle_style']);
+    expectSame(7, count(SmartEditBillingService::$charges));
     echo "Auto-edit callback, replay, ordering, subtitles, grouped outputs, and billing checks passed.\n";
 }

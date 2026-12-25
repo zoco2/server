@@ -53,8 +53,14 @@ final class MiniDramaDraftConfig
             || !is_string($style) || mb_strlen($style, 'UTF-8') > 2000) {
             throw new InvalidArgumentException('起草内容最多 6000 字，画面风格最多 2000 字');
         }
-        if (!is_string($seconds) || strlen($seconds) > 32 || !preg_match('/\A[0-9]{0,16}\z/', trim($seconds))) {
-            throw new InvalidArgumentException('请检查起草总时长，按整数秒填写');
+        $trimmedSeconds = is_string($seconds) ? trim($seconds) : '';
+        $validSeconds = is_string($seconds) && preg_match('/\A[0-9]{0,16}\z/', $trimmedSeconds) === 1;
+        if (!$validSeconds && is_string($seconds)
+            && preg_match('/\A([1-9]\d{0,2})-([1-9]\d{0,2})\z/', $trimmedSeconds, $rangeMatch) === 1) {
+            $validSeconds = (int)$rangeMatch[1] < (int)$rangeMatch[2] && (int)$rangeMatch[2] <= 600;
+        }
+        if (!is_string($seconds) || strlen($seconds) > 32 || !$validSeconds) {
+            throw new InvalidArgumentException('请检查起草总时长，按整数秒或如 30-120 的秒数区间填写');
         }
         if (!is_string($ratio) || !preg_match('/\A(?:auto|adaptive|[1-9]\d{0,3}:[1-9]\d{0,3})?\z/', $ratio)) {
             throw new InvalidArgumentException('起草画面比例无效');
@@ -72,6 +78,27 @@ final class MiniDramaDraftConfig
             }
         }
         $saved = ['version' => 1] + compact('prompt', 'seconds', 'provider', 'model', 'topics', 'style', 'ratio');
+        if (array_key_exists('plot_mode', $config) && $config['plot_mode'] !== null && $config['plot_mode'] !== '') {
+            if ($config['plot_mode'] !== 'smart') {
+                throw new InvalidArgumentException('所选爆款剧情模式无效');
+            }
+            $saved['plot_mode'] = 'smart';
+        } elseif (array_key_exists('skill_id', $config) && $config['skill_id'] !== null && $config['skill_id'] !== '') {
+            $skillId = MiniDramaLibrary::id($config['skill_id']);
+            if ($skillId === null) {
+                throw new InvalidArgumentException('所选爆款剧情无效');
+            }
+            $saved['skill_id'] = $skillId;
+        }
+        if (array_key_exists('operation_advice', $config) && $config['operation_advice'] !== null && $config['operation_advice'] !== '') {
+            if (!is_string($config['operation_advice']) || mb_strlen($config['operation_advice'], 'UTF-8') > 6000) {
+                throw new InvalidArgumentException('运营建议最多 6000 字');
+            }
+            $advice = trim($config['operation_advice']);
+            if ($advice !== '') {
+                $saved['operation_advice'] = $advice;
+            }
+        }
         if (array_key_exists('shot_ratios', $config)) {
             $ratios = $config['shot_ratios'];
             if (!is_array($ratios) || !array_is_list($ratios) || count($ratios) !== count($shots ?? $existing)) {

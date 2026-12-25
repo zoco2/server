@@ -168,7 +168,7 @@ class SmartEditSubmitJob extends Job
                 SmartEditModelHubClips::checkConfig($task, $config);
                 foreach ($params['clips'] as $index => $clip) {
                     $timeline['VideoTracks'][0]['VideoTrackClips'][$index]['MediaURL'] =
-                        SmartEditImsConfigService::objectUrl($config, $clip['uri']);
+                        SmartEditImsConfigService::signedOriginUrl($config, $clip['uri']);
                 }
             }
             [$outputWidth, $outputHeight] = SmartEditService::resolveOutputSize((string)($params['aspect_ratio'] ?? ''));

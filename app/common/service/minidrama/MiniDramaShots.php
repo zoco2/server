@@ -31,6 +31,7 @@ final class MiniDramaShots
             $existing = self::currentForEdit($user, $project, $revision);
             self::replace($user, $project, $items, $existing);
             $values = (array)$record['form_values_json'];
+            unset($values['pending_script']);
             if (isset($project['visual_plan'])) {
                 $values['visual_plan'] = MiniDramaVisualPlan::reorder($project['visual_plan'], $existing, $items);
             }
@@ -220,6 +221,7 @@ final class MiniDramaShots
         $pending = array_values(array_unique(array_column($project['visual_plan']['rows'] ?? [], 'file_id')));
         return [
             'project' => $project,
+            'supports_generation_progress' => true,
             'supports_visual_plan' => true,
             'supports_draft_config' => true,
             'visual_files' => $pending && $user !== null ? MiniDramaReferenceMaterials::describe($user, $pending) : [],

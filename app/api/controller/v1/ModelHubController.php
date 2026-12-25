@@ -301,6 +301,8 @@ final class ModelHubController extends BaseApiController
 
     public function audioGenerate(): Json
     {
+        @ini_set('max_execution_time', '190');
+        @set_time_limit(190);
         if (!$this->request->isPost()) {
             return $this->fail('仅支持 POST 请求');
         }
@@ -352,6 +354,33 @@ final class ModelHubController extends BaseApiController
             return $this->fail($error->getMessage());
         }
         return $this->data(ModelHubAudioService::describe($call))->header(['Cache-Control' => 'no-store']);
+    }
+
+    public function audioContent(): Response
+    {
+        if (!$this->request->isGet()) {
+            return $this->fail('仅支持 GET 请求')->code(405);
+        }
+        $userId = (int)($this->request->userId ?? 0);
+        if ($userId <= 0 || (int)($this->request->tenantId ?? 0) <= 0) {
+            return $this->fail('请先登录')->code(401);
+        }
+        $callId = filter_var($this->request->get('call_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($callId === false) {
+            return $this->fail('音频调用单编号无效')->code(400);
+        }
+        try {
+            $media = ModelHubAudioService::content($userId, $callId);
+        } catch (InvalidArgumentException $error) {
+            return $this->fail($error->getMessage())->code(404);
+        } catch (RuntimeException $error) {
+            return $this->fail($error->getMessage())->code(502);
+        }
+        return response($media['body'], 200, [
+            'Content-Type' => $media['type'],
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
+        ]);
     }
 
     public function notify(): Response

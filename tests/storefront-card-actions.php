@@ -1,5 +1,16 @@
 <?php
 // php tests/storefront-card-actions.php
+namespace app\api\logic\merchant {
+    final class StoreLotteryLogic
+    {
+        public static array $enabled = [];
+        public static function enabledStores(int $tenant, int $owner, array $ids): array
+        {
+            return $tenant === 1 && $owner === 7 ? array_intersect($ids, self::$enabled) : [];
+        }
+    }
+}
+
 namespace app\common\logic {
     class BaseLogic
     {
@@ -36,6 +47,10 @@ namespace app\common\model\merchant {
     }
     class MerchantStore
     {
+        public static function query(): StorefrontQuery
+        {
+            return self::where('tenant_id', \request()->tenantId);
+        }
         public static int $status = 1;
         public static function where(...$args): StorefrontQuery
         {
@@ -60,6 +75,10 @@ namespace app\common\model\merchant {
     }
     class MerchantStoreDesign
     {
+        public static function query(): StorefrontQuery
+        {
+            return self::where('tenant_id', \request()->tenantId);
+        }
         public static array $record = [];
         public static function create(array $data): void { self::$record = $data + ['tenant_id' => \request()->tenantId]; }
         public static function where(...$args): StorefrontQuery
@@ -121,6 +140,10 @@ namespace {
     check($saved['link']['title'] === '旧版通用链接', '原有通用链接字段应保留');
     check($saved['link']['service_wifi']['password'] === ' guest ', 'Wi-Fi 密码需保留空格');
     MerchantStoreDesign::$record = ['config' => json_encode($saved), 'files' => '[]', 'tenant_id' => 1, 'user_id' => 7, 'store_id' => 40, 'revision' => 1];
+    check(!isset(StoreDesignLogic::storefront(40)['lottery_features']), '不开启时保留原种草卡');
+    \app\api\logic\merchant\StoreLotteryLogic::$enabled = [40];
+    check(StoreDesignLogic::storefront(40)['lottery_features'] === ['review_dianping'], '仅开放已配置链接的评价卡抽奖');
+    \app\api\logic\merchant\StoreLotteryLogic::$enabled = [];
     $scope = ['tenant_id' => 1, 'store_id' => 40, 'user_id' => 7];
     check(StoreDesignLogic::storefrontPublishContext(40, 'kuaishou') === $scope + ['groups' => ['video' => 18]],
         '未设置新投稿素材组的门店沿用旧视频组');

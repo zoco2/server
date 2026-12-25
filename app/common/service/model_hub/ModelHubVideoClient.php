@@ -19,10 +19,9 @@ final class ModelHubVideoClient extends ModelHubBillingClient
     /** 公开目录按供应商分别声明规格，同一模型在不同供应商可以有不同的尺寸或时长。 */
     public function textVideoModels(bool $includeReferenceLimits = false): array
     {
-        $catalog = ModelHubCatalogService::snapshot($this);
-        if ($includeReferenceLimits && ($catalog['synced_at'] ?? 0) < time() - 300) {
-            $catalog = ModelHubCatalogService::sync($this);
-        }
+        $catalog = $includeReferenceLimits
+            ? ModelHubCatalogService::videoPickerSnapshot($this)
+            : ModelHubCatalogService::snapshot($this);
         $models = [];
         foreach ($catalog['models'] as $entry) {
             $model = $entry['id'] ?? null;

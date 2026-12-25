@@ -9,6 +9,7 @@ use app\common\model\file\TenantFile;
 use app\common\model\minidrama\MiniDramaAsset;
 use app\common\service\app\aigc_micro_video\MicroVideoMedia;
 use app\common\service\app\aigc_micro_video\MicroVideoSeedVoice as Seed;
+use app\common\service\app\aigc_music\AigcMusicAssetService;
 use app\common\service\model_hub\ModelHubAudioClient;
 use app\common\service\model_hub\ModelHubAudioService;
 use app\common\service\open_platform\OpenSafeHttp;
@@ -439,13 +440,40 @@ final class MiniDramaVoiceGeneration
         }
     }
 
-    /** 写入素材库之前核对原始 WAV 帧数。跳过带填充的附加块，避免把元数据算入时长。 */
     private static function validAudition(string $wav): bool
+    {
+        $seconds = self::auditionDuration($wav);
+        return $seconds !== null && $seconds >= 1 && $seconds <= 15;
+    }
+
+    /** 短剧离线试音只对已确认的整型 PCM 直接计帧，其他编码沿用媒体探测。 */
+    public static function persistOfflineAudition(int $tenantId, int $userId, string $wav): array
+    {
+        if ($tenantId <= 0 || $userId <= 0 || strlen($wav) > 30 * 1024 * 1024) {
+            throw new InvalidArgumentException('角色试音文件或归属无效');
+        }
+        $seconds = self::auditionDuration($wav, true);
+        if ($seconds === null) {
+            return MicroVideoMedia::persistRoleAudition($tenantId, $userId, $wav);
+        }
+        // 调用方将无效试音标记为未完成，避免写入不可绑定的素材。
+        if ($seconds < 1 || $seconds > 15) {
+            return ['duration' => $seconds];
+        }
+        $stored = AigcMusicAssetService::persistGeneratedAudio('data:audio/wav;base64,' . base64_encode($wav), $tenantId, $userId);
+        if (empty($stored['stored']) || empty($stored['uri'])) {
+            throw new RuntimeException('角色声音保存失败');
+        }
+        return ['uri' => $stored['uri'], 'duration' => $seconds];
+    }
+
+    /** 跳过带填充的附加块。损坏的文件返回 0，仅在需要原媒体探测时返回 null。 */
+    private static function auditionDuration(string $wav, bool $pcmOnly = false): ?float
     {
         $end = strlen($wav);
         if ($end < 44 || substr($wav, 0, 4) !== 'RIFF' || substr($wav, 8, 4) !== 'WAVE'
             || !in_array(unpack('V', $wav, 4)[1], [$end - 8, 0xffffffff], true)) {
-            return false;
+            return 0.0;
         }
         $format = null;
         $data = null;
@@ -458,28 +486,33 @@ final class MiniDramaVoiceGeneration
                 $size = $end - $offset;
             }
             if ($size > $end - $offset) {
-                return false;
+                return 0.0;
             }
             if ($kind === 'fmt ') {
                 if ($format !== null || $size < 16) {
-                    return false;
+                    return 0.0;
                 }
                 $format = unpack('vtag/vchannels/Vrate/Vbytes/valign/vbits', $wav, $offset);
+                if ($pcmOnly && ($format['tag'] !== 1 || !in_array($format['bits'], [8, 16, 24, 32], true))) {
+                    return null;
+                }
                 if ($format['tag'] === 0xfffe && $size >= 40) {
                     $format['tag'] = unpack('V', $wav, $offset + 24)[1];
                 }
             } elseif ($kind === 'data') {
                 if ($data !== null) {
-                    return false;
+                    return 0.0;
                 }
                 $data = $size;
             }
             $offset += $size + ($size % 2);
         }
-        return $offset === $end && $format && $data && in_array($format['tag'], [1, 3], true)
-            && $format['align'] > 0 && $format['align'] === $format['channels'] * intdiv($format['bits'] + 7, 8)
-            && $format['bytes'] === $format['rate'] * $format['align'] && $data % $format['align'] === 0
-            && $data >= $format['bytes'] && $data <= 15 * $format['bytes'];
+        if ($offset !== $end || !$format || !$data || !in_array($format['tag'], [1, 3], true)
+            || $format['align'] <= 0 || $format['align'] !== $format['channels'] * intdiv($format['bits'] + 7, 8)
+            || $format['bytes'] <= 0 || $format['bytes'] !== $format['rate'] * $format['align'] || $data % $format['align'] !== 0) {
+            return 0.0;
+        }
+        return $data / $format['bytes'];
     }
 
     private static function saveAudio(array $job, string $wav, array $receipt): void

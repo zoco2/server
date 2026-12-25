@@ -13,6 +13,7 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 $app = new App(dirname(__DIR__, 2));
 $app->setRuntimePath(sys_get_temp_dir() . '/seed-card-stores-' . bin2hex(random_bytes(5)) . '/');
 $app->initialize();
+error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 set_exception_handler(static function (Throwable $error): void {
     fwrite(STDERR, (string)$error . PHP_EOL);
     exit(1);
@@ -21,8 +22,12 @@ $app->config->set(['default' => 'test', 'connections' => ['test' => [
     'type' => 'sqlite', 'database' => ':memory:', 'prefix' => 'la_',
 ]]], 'database');
 Db::execute('CREATE TABLE la_tenant(id INTEGER PRIMARY KEY, sn TEXT, tactics INTEGER, delete_time INTEGER)');
-Db::connect()->getPdo()->sqliteCreateFunction('CONCAT_WS', static fn ($separator, ...$values) =>
-    implode($separator, array_filter($values, static fn ($value) => $value !== null)));
+if (method_exists(Db::connect()->getPdo(), 'sqliteCreateFunction')) {
+    Db::connect()->getPdo()->sqliteCreateFunction('CONCAT_WS', static fn ($separator, ...$values) =>
+        implode($separator, array_filter($values, static fn ($value) => $value !== null)));
+}
+Db::execute('CREATE TABLE la_merchant_store_lottery(tenant_id INTEGER,user_id INTEGER,store_id INTEGER,enabled INTEGER)');
+Db::execute('INSERT INTO la_merchant_store_lottery VALUES (2,7,4,1),(1,7,3,1),(2,8,3,1),(2,7,2,0)');
 Db::execute("INSERT INTO la_tenant VALUES (1, 'shared', 0, NULL), (2, 'separate', 1, NULL)");
 foreach (['', '_separate'] as $suffix) {
     Db::execute("CREATE TABLE la_merchant_store{$suffix} (
@@ -88,6 +93,8 @@ checkStores(array_column($page2['lists'], 'id') === [2, 1], 'Second page uses of
 checkStores(array_column($page1['lists'], 'staff_count') === [0, 2], 'Zero count and grouped count');
 checkStores(array_column($page2['lists'], 'staff_count') === [1, 2], 'Staff count uses tenant, owner and soft-delete scope');
 
+checkStores(array_column($page1['lists'], 'lottery_enabled') === [true, false], 'Only enable the current merchant and tenant store');
+checkStores(array_column($page2['lists'], 'lottery_enabled') === [false, false], 'Disabled and unconfigured stores stay off');
 $day = ['start_date' => '2026-12-14', 'end_date' => '2026-12-14'];
 $sameDay = fetchStores($app, $day + $scene);
 checkStores($sameDay['count'] === 2 && array_column($sameDay['lists'], 'id') === [2, 1], 'Date range includes both ends and excludes the following day');
@@ -111,6 +118,7 @@ checkStores($workspaceStores['count'] === 2 && array_column($workspaceStores['li
 checkStores(array_column($workspaceStores['lists'], 'staff_count') === [2], 'Workspace returns per-store staff counts');
 checkStores($workspaceStores['extend'] === ['store_count' => 4, 'open_store_count' => 2], 'Workspace store totals are independent of the page and filters');
 
+checkStores(!isset($workspaceStores['lists'][0]['lottery_enabled']), 'Lottery is specific to seed cards');
 $workspaceStaff = fetchStores($app, ['store_id' => '1'] + $workspace, StaffController::class);
 checkStores($workspaceStaff['count'] === 2 && array_column($workspaceStaff['lists'], 'id') === [1], 'Workspace staff results retain store filter and pagination');
 checkStores($workspaceStaff['extend'] === [

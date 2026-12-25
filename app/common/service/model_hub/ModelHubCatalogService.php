@@ -57,6 +57,24 @@ final class ModelHubCatalogService
         return $snapshot['synced_at'] === null ? self::sync($client) : $snapshot;
     }
 
+    public static function videoPickerSnapshot(ModelHubBillingClient $client): array
+    {
+        $catalog = self::cached();
+        $age = time() - (int)$catalog['synced_at'];
+        if ($age <= 300) {
+            return $catalog;
+        }
+        try {
+            return self::sync($client);
+        } catch (RuntimeException $error) {
+            // 只供选择器显示规格，不改写同步时间。实际报价和扣费仍走原校验。
+            if ($age > 1800 || !$catalog['models'] || !$catalog['skus']) {
+                throw $error;
+            }
+            return $catalog;
+        }
+    }
+
     public static function sync(?ModelHubBillingClient $client = null): array
     {
         $catalog = ($client ?? ModelHubBillingClient::configured())->catalog();

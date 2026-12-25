@@ -101,7 +101,7 @@ final class MiniDramaScripts
                     $storeId = $project['form_values_json']['store_id'] ?? null;
                 }
                 if ($shots !== null || $revision !== null || array_key_exists('visual_plan', $input)
-                    || array_key_exists('draft_config', $input)) {
+                    || array_key_exists('draft_config', $input) || array_key_exists('pending_script', $input)) {
                     $existing = MiniDramaShots::currentForEdit($user, self::describe($project), $revision);
                 }
             }
@@ -145,6 +145,7 @@ final class MiniDramaScripts
                 $values['reference_file_ids'] = $referenceIds;
             }
             MiniDramaDraftConfig::merge($values, $input, $existing ?? [], $shots);
+            MiniDramaGenerationProgress::mergeScript($values, $input);
             MiniDramaVisualPlan::merge($user, $values, $input, count($shots ?? $existing ?? []), $removedRoles);
             if ($shots !== null && isset($values['visual_plan']) && !array_key_exists('visual_plan', $input)) {
                 $values['visual_plan'] = MiniDramaVisualPlan::reorder($values['visual_plan'], $existing, $shots);
@@ -197,6 +198,7 @@ final class MiniDramaScripts
                 (int)$project['user_id'], $values['reference_file_ids'] ?? []
             ),
         ] + ($sourceTemplate === null ? [] : ['source_template_id' => $sourceTemplate])
+            + ($withSettings && isset($values['pending_script']) ? ['pending_script' => $values['pending_script']] : [])
             + ($withSettings && isset($values['visual_plan']) ? ['visual_plan' => $values['visual_plan']] : [])
             + ($withSettings && isset($values['draft_config']) ? ['draft_config' => $values['draft_config']] : []);
     }

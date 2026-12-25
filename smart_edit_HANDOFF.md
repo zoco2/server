@@ -5,6 +5,15 @@
 
 ---
 
+## 短剧带货分镜转存与剪辑（2026-12-24）
+
+- 短剧带货沿用平台智能剪辑配置。Workerman 消费 `SmartEditSubmitJob` 时，由 `SmartEditModelHubClips` 按分镜顺序检查和转存视频。检查和上传共用 `SmartEditImsConfigService::originClient()`，按配置地域直连 OSS。若将带签名的 HEAD 请求发给 CDN，回源时可能因请求方法改变而返回 403。
+- 已转存的分镜可直接复用。提交 IMS 时才生成有效期 6 小时的 OSS 读取链接。商家端继续使用任务保存的播放域名，私有播放按原配置签名。更新代码后需重载负责剪辑的 Workerman 消费进程。
+- 已生成分镜的剪辑任务若失败，可从租户后台重试原剪辑任务，沿用分镜、字幕和比例。先核对原任务结算与重试状态，避免重复提交。
+- 回归测试运行 `php tests/minidrama-video-merge.php` 和 `php tests/smart-edit/billing.php`。本地开发环境已用两段既有视频实测，通过 OSS 转存、IMS 合并与自动字幕、CDN 播放和单次结算验证。
+
+以下为首轮实施记录，短剧带货按上述流程执行。
+
 ## 0. 铁律（务必遵守）
 
 1. **`server/app/apps/**` 是第三方安装的应用包，与我们无关**，绝不参考、复用、修改。

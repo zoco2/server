@@ -59,6 +59,7 @@ namespace {
     use app\common\enum\AdminTerminalEnum;
     use app\common\model\ai\ModelHubCall;
     use app\common\service\model_hub\ModelHubCatalogService;
+    use app\common\service\model_hub\ModelHubChatClient;
     use app\common\service\model_hub\ModelHubRuntimeService;
     use think\Container;
     use think\DbManager;
@@ -2308,7 +2309,7 @@ PROMPT;
         $beforeDraftProjects = $db->name('minidrama_project')->count();
         $beforeDraftBalance = $imageBalance();
         $draftOptions = $send([], $token, 'GET', path: $mini . 'scriptGenerationOptions')['data'];
-        check($draftOptions['model'] === 'qwen3.8-flash' && $draftOptions['reserved_points'] === '10.00'
+        check($draftOptions['model'] === 'gemini-helium' && $draftOptions['reserved_points'] === '10.00'
             && $draftOptions['supports_template_product_rewrite'] === true
             && $send($draftRequest, $sameTenantOtherToken, path: $draftPath)['code'] === 0
             && count($httpCalls) === $beforeDraftPosts && $imageBalance() === $beforeDraftBalance,
@@ -2317,16 +2318,26 @@ PROMPT;
         $rewriteLookup = ['lookup_only' => true, 'request_id' => 'unsubmitted-rewrite', 'template_id' => $inlineTemplate['id'],
             'project_id' => $inlineScript['id'], 'old_product_id' => null, 'new_product_id' => $product['id'],
             'script_text' => $inlineScript['script_text'], 'shots' => []];
+        $swapLookup = $send($rewriteLookup, $token, path: $rewritePath)['data'];
         check($send($rewriteLookup, path: $rewritePath)['code'] === 0
-            && $send($rewriteLookup, $token, path: $rewritePath)['data']['status'] === 'not_found'
+            && $swapLookup['status'] === 'not_found' && $swapLookup['model'] === 'qwen3.8-flash'
             && count($httpCalls) === $beforeDraftPosts && $imageBalance() === $beforeDraftBalance,
             '模板换品路由需要登录，只查询未提交的改写不派单也不预占');
         $scriptBody = "场景一：茶铺柜前。\n店主用水壶倒水。";
         $scriptCompletion = $completion;
+        // 兼容接口返回的总数含独立推理用量，美拓按原始总数计点。
+        $scriptCompletion['usage']['completion_tokens'] = 20;
         $scriptCompletion['choices'][0]['message']['content'] = "剧本名称：茶铺故事\n" . $scriptBody;
         $replies[] = [200, 'req_script_draft', 'upstream', $scriptCompletion];
         $generated = $send($draftRequest, $token, path: $draftPath)['data'];
-        [$scriptUpstream, , $scriptPayload] = end($httpCalls);
+        [$scriptUpstream, $scriptHeaders, $scriptPayload, $scriptOptions] = end($httpCalls);
+        check($scriptHeaders['x-model-hub-provider'] === 'gemini'
+            && $scriptPayload['model'] === $draftOptions['model'] && $generated['model'] === $draftOptions['model']
+            && !array_key_exists('thinking', $scriptPayload)
+            && ($scriptPayload['reasoning_effort'] ?? null) === 'medium'
+            && !array_key_exists('enable_thinking', $scriptPayload) && !array_key_exists('thinking_budget', $scriptPayload)
+            && $scriptPayload['max_tokens'] === 8192 && !$scriptPayload['stream'] && $scriptOptions['timeout'] === 240,
+            '短剧起草使用 Gemini Helium，模型与预估一致，明确传递中等推理强度');
         $scriptReferences = json_decode($scriptPayload['messages'][1]['content'], true, 512, JSON_THROW_ON_ERROR);
         check($scriptUpstream === 'https://hub.test/v1/chat/completions'
             && $scriptReferences['人物'][0]['name'] === '店主' && $scriptReferences['商品']['selling_points'] === '轻巧'
@@ -2341,6 +2352,26 @@ PROMPT;
         check($rejected['status'] === 'refunded' && $rejected['reason'] === 'invalid_request'
             && !isset($rejected['script_text']) && $imageBalance() === [19.9, 19.9],
             'AI 起草明确失败直接释放预占');
+        $replies[] = [402, 'req_billing', '', ['error' => ['code' => 'gemini_payment_required']]];
+        $billing = $send(['request_id' => 'script-billing', 'prompt' => "总时长：30 秒\n用户创作需求\n两个人打赌。"] + $draftRequest,
+            $token, path: $draftPath)['data'];
+        check($billing['status'] === 'refunded' && str_contains($billing['reason'], '计费状态')
+            && count($httpCalls) === $beforeDraftPosts + 3 && $imageBalance() === [19.9, 19.9],
+            'Gemini 402 立即退回预占，不重复请求导演阶段');
+        foreach (['qwen3.8-flash', 'doubao-seed-2-1-pro-260915'] as $index => $legacyModel) {
+            $oldDraft = ['request_id' => 'script-draft-old-' . $index] + $draftRequest;
+            $oldCall = ModelHubRuntimeService::runForUser(2, 'minidrama-script:' . $oldDraft['request_id'], [
+                'capability' => 'chat', 'model' => $legacyModel, 'estimated_units' => 10_000,
+                'parameters' => array_diff_key($oldDraft, ['request_id' => true]),
+            ], static fn(): array => ['status' => 'success', 'usage_units' => 50, 'result' => ['reply' => '旧剧本']]);
+            $oldBalance = $imageBalance();
+            $oldResult = $send($oldDraft, $token, path: $draftPath)['data'];
+            check($oldResult['call_id'] === (int)$oldCall['id'] && $oldResult['model'] === $legacyModel
+                && $oldResult['script_text'] === '旧剧本'
+                && $send(['prompt' => '改动剧情'] + $oldDraft, $token, path: $draftPath)['code'] === 0
+                && count($httpCalls) === $beforeDraftPosts + 3 && $imageBalance() === $oldBalance,
+                '旧模型请求仍能重查，同号修改参数仍拒绝，不重复派单或扣费');
+        }
         $aiProject = $send([
             'name' => $generated['name'], 'script_text' => $generated['script_text'],
             'role_ids' => [$role['id']], 'product_id' => $product['id'], 'shots' => [$firstShot, $secondShot],
@@ -2601,6 +2632,33 @@ PROMPT;
         ]) === ['estimated_amount_nano' => 7_075_214_000, 'sku_id' => 'sku_video', 'price_version' => 7, 'provider' => 'ark']
             && count($quoteCalls) === $beforeSeedanceQuotes,
             'Seedance 使用默认 SKU 与 720P 档位估算 Token，金额与网关纳元报价一致');
+
+        $chat = new ModelHubChatClient('https://hub.test', 'fixture-hub-key');
+        $gemini = ['provider' => 'gemini', 'reasoning_effort' => 'medium'];
+        $messages = [['role' => 'user', 'content' => '看图创作']];
+        foreach ([
+            ['gemini-helium', $gemini, 'upstream', 1785, 1785],
+            ['gemini-helium', $gemini, '', 1785, null],
+            ['gemini-helium', $gemini, 'upstream', 1137, null],
+            ['qwen3.8-flash', ['provider' => 'bailian'], 'upstream', 1785, null],
+        ] as [$model, $channel, $source, $total, $expected]) {
+            $replies[] = [200, 'req_reasoning', $source, [
+                'choices' => [['message' => ['content' => '回复'], 'finish_reason' => 'stop']],
+                'usage' => ['prompt_tokens' => 1128, 'completion_tokens' => 10, 'total_tokens' => $total],
+            ]];
+            $receipt = $chat->completeMessages($model, $messages, 8192, true, $channel);
+            check(($receipt['usage_units'] ?? null) === $expected, '仅 Helium 可按已核实的含推理总用量结算');
+            if ($channel === $gemini) {
+                [, $headers, $payload] = end($httpCalls);
+                check($headers['x-model-hub-provider'] === 'gemini' && $payload['model'] === 'gemini-helium'
+                    && $payload['reasoning_effort'] === 'medium' && !isset($payload['thinking']) && !isset($payload['enable_thinking']),
+                    'Helium 请求只使用兼容接口的中等推理参数');
+            }
+        }
+        $replies[] = [402, 'req_billing', '', ['error' => ['code' => 'gemini_payment_required']]];
+        $receipt = $chat->completeMessages('gemini-helium', $messages, 8192, true, $gemini);
+        check($receipt['status'] === 'failed' && $receipt['result']['error_code'] === 'gemini_payment_required',
+            'Gemini 计费拒绝保留错误码并明确标记失败');
     } finally {
         $cache->clear();
         if (is_dir($cachePath)) {

@@ -72,6 +72,123 @@ final class MiniDramaLibrary
         return $kind === 'role' ? self::roleItems($user, $items) : $items;
     }
 
+    /** 旧资料管理页仍使用完整列表。编辑器只查指定编号，选择器按游标查询。 */
+    public static function catalog(string $kind, int $user, array $params): array
+    {
+        $view = $params['view'] ?? (array_key_exists('ids', $params) ? 'selected' : 'all');
+        if ($view === 'all' && !array_key_exists('ids', $params)) {
+            return ['items' => self::list($kind, $user)];
+        }
+        $query = self::records($kind, $user, true)->order('id', 'desc');
+        $next = null;
+        if ($view === 'picker') {
+            [$records, $next] = self::pickerPage($query, $params);
+        } elseif (in_array($view, ['selected', 'covers'], true)) {
+            $raw = $params['ids'] ?? '';
+            if (!is_string($raw) || $raw === '' || substr_count($raw, ',') >= 100) {
+                throw new InvalidArgumentException('请指定 1 至 100 个素材编号');
+            }
+            $ids = array_unique(array_map(self::id(...), explode(',', $raw)));
+            $records = $query->whereIn('id', $ids)->select()->all();
+        } elseif ($view === 'photo' && $kind === 'product') {
+            $file = self::id($params['file_id'] ?? null) ?? throw new InvalidArgumentException('请选择商品图');
+            $owners = self::photoOwners($user, [$file]);
+            $owner = $owners[$file] ?? null;
+            $records = $owner ? $query->where('id', $owner)->select()->all() : [];
+            if (!$records && array_key_exists($file, $owners)) {
+                return ['items' => [], 'ambiguous' => true];
+            }
+        } else {
+            throw new InvalidArgumentException('无效的素材查询');
+        }
+        $items = array_map(static fn($item) => self::describe($kind, $item, $view), $records);
+        if ($view === 'covers') {
+            return ['items' => $items];
+        }
+        $items = $kind === 'role'
+            ? MiniDramaRoleVoices::attachFolders($user, self::roleItems($user, $items))
+            : self::markAmbiguousPhotos($user, $items);
+        return ['items' => $items, 'next_before_id' => $next];
+    }
+
+    private static function pickerPage(Query $query, array $params): array
+    {
+        $keyword = $params['keyword'] ?? '';
+        if (!is_string($keyword) || mb_strlen($keyword) > 100) {
+            throw new InvalidArgumentException('请输入 100 字以内的名称');
+        }
+        if (trim($keyword) !== '') {
+            $literal = strtr(trim($keyword), ['!' => '!!', '%' => '!%', '_' => '!_']);
+            $query->whereRaw("LOWER(name) LIKE LOWER(?) ESCAPE '!'", ['%' . $literal . '%']);
+        }
+        $before = self::id($params['before_id'] ?? null);
+        if ($before !== null) {
+            $query->where('id', '<', $before);
+        }
+        $size = min(60, self::id($params['page_size'] ?? 24));
+        $records = $query->limit($size + 1)->select()->all();
+        if (count($records) <= $size) {
+            return [$records, null];
+        }
+        array_pop($records);
+        return [$records, (int)end($records)['id']];
+    }
+
+    /** 图片可能同时属于本页和其他页的商品，不能仅按已加载的几项判断归属。 */
+    private static function markAmbiguousPhotos(int $user, array $items): array
+    {
+        $fileIds = [];
+        foreach ($items as $item) {
+            if ($item['can_edit']) {
+                array_push($fileIds, ...array_column($item['images'], 'file_id'));
+            }
+        }
+        $owners = self::photoOwners($user, $fileIds);
+        foreach ($items as $index => $item) {
+            if (!$item['can_edit']) continue;
+            foreach ($item['images'] as $i => $image) {
+                $fileId = $image['file_id'] ?? null;
+                if ($fileId && array_key_exists($fileId, $owners) && $owners[$fileId] === null) {
+                    $items[$index]['images'][$i]['ambiguous_product'] = true;
+                }
+            }
+        }
+        return $items;
+    }
+
+    /** @return array<int, int|null> 只解析当前用户的商品图片，多个归属时保留歧义。 */
+    private static function photoOwners(int $user, array $files): array
+    {
+        $files = array_unique(array_filter($files));
+        if (!$files) return [];
+        $assets = MiniDramaAsset::where(['user_id' => $user, 'target_kind' => 'product'])
+            ->whereNull('delete_time')->whereIn('file_id', $files)
+            ->field('file_id,target_id')->select()->toArray();
+        if (!$assets) return [];
+        $products = self::records('product', $user)->whereIn('id', array_unique(array_column($assets, 'target_id')))
+            ->column('id');
+        $allowed = array_flip($products);
+        $owners = [];
+        foreach ($assets as $asset) {
+            $id = (int)$asset['target_id'];
+            if (!isset($allowed[$id])) continue;
+            $file = (int)$asset['file_id'];
+            $owners[$file] = !array_key_exists($file, $owners) || $owners[$file] === $id ? $id : null;
+        }
+        return $owners;
+    }
+
+    public static function companionIds(int $user, array $project): array
+    {
+        $files = [];
+        foreach ($project['reference_materials'] ?? [] as $file) {
+            if ($file['kind'] === 'image') $files[] = $file['id'];
+        }
+        $owners = self::photoOwners($user, $files);
+        return array_values(array_unique(array_filter($owners, static fn($id) =>
+            $id && $id !== ($project['product_id'] ?? null))));
+    }
+
     private static function roleItems(int $user, array $items): array
     {
         return MiniDramaRoleManagement::attach($user, MiniDramaRoleVoices::attach($user, $items));
@@ -460,8 +577,10 @@ final class MiniDramaLibrary
         return self::assetDto($asset, includeUploadUri: $editable) + ($threeView ? ['three_view' => true] : []);
     }
 
-    private static function describe(string $kind, MiniDramaModel $item): array
+    private static function describe(string $kind, MiniDramaModel $item, string $view = 'all'): array
     {
+        $coversOnly = $view === 'covers';
+        $includeJob = $view === 'all';
         $itemId = (int)$item['id'];
         $owner = (int)$item['user_id'];
         $scope = (int)$item['tenant_id'] === 0 ? 'platform' : ($owner === 0 ? 'tenant' : 'user');
@@ -472,7 +591,7 @@ final class MiniDramaLibrary
             $current = self::currentRoleAsset($item);
             $coverId = $current->isEmpty() ? null : (int)$current['id'];
             if ($coverId !== null) {
-                $images[] = self::roleImageDto($current, $editable);
+                $images[] = $coversOnly ? self::assetDto($current) : self::roleImageDto($current, $editable);
             }
         } else {
             $query = self::itemAssets('product', $item);
@@ -480,7 +599,8 @@ final class MiniDramaLibrary
                 $query->where('file_id', '>', 0);
             }
             $assets = $query->order('id')->select()->all();
-            $jobIds = $editable ? array_filter(array_map(static fn(MiniDramaAsset $asset): int => (int)$asset['job_id'], $assets)) : [];
+            $jobIds = $editable && $includeJob
+                ? array_filter(array_map(static fn(MiniDramaAsset $asset): int => (int)$asset['job_id'], $assets)) : [];
             $productImageJobs = $jobIds === [] ? [] : array_flip(
                 MiniDramaProductImages::jobs($owner, $itemId)->whereIn('id', $jobIds)->column('id')
             );
@@ -492,11 +612,15 @@ final class MiniDramaLibrary
             'id' => $itemId, 'name' => $item['name'], 'description' => $item['description'],
             'cover_asset_id' => $coverId, 'images' => $images, 'scope' => $scope, 'can_edit' => $editable,
         ];
-        if ($kind === 'product') {
+        if ($coversOnly) {
+            $result['description'] = '';
+        } elseif ($kind === 'product') {
             foreach (['brand', 'specification', 'selling_points', 'demo_action'] as $name) {
                 $result[$name] = (string)$item[$name];
             }
-            $result['image_job'] = $editable ? MiniDramaProductImages::latestSummary($owner, $itemId) : null;
+            if ($includeJob) {
+                $result['image_job'] = $editable ? MiniDramaProductImages::latestSummary($owner, $itemId) : null;
+            }
         }
         return $result;
     }

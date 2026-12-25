@@ -6,6 +6,7 @@ use app\common\service\model_hub\CanvasVideoService;
 use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubVideoService;
 use app\common\service\InfiniteCanvasMedia;
+use app\common\service\InfiniteCanvasLibrary;
 use InvalidArgumentException;
 use think\Response;
 use think\facade\Db;
@@ -19,7 +20,43 @@ class InfiniteCanvasController extends BaseApiController
 
     public function lists()
     {
-        return $this->respond(fn() => $this->boards()->field('board_id AS id,name')->order('id')->select()->toArray());
+        return $this->respond(function () {
+            if ((int)$this->request->param('library', 0) !== 1) {
+                return $this->boards()->field('board_id AS id,name')->order('id')->select()->toArray();
+            }
+            // Keep the simple list used by migration and history unchanged.
+            $results = [];
+            $this->boards()->field('id,board_id,name,document')->chunk(12, static function ($rows) use (&$results) {
+                foreach ($rows as $row) {
+                    $results[] = ['id' => $row['board_id'], 'name' => $row['name']]
+                        + InfiniteCanvasLibrary::summary($row['document']);
+                }
+            }, 'id', 'desc');
+            return $results;
+        });
+    }
+
+    public function thumbnail()
+    {
+        return $this->respond(function () {
+            $board = $this->key('board_id');
+            $asset = $this->key('asset_id');
+            $index = $this->asset($board, $asset);
+            if ($index) {
+                $urls = InfiniteCanvasMedia::publicUrls([$index]);
+                if (isset($urls[$asset])) {
+                    return ['url' => $urls[$asset]];
+                }
+            }
+            // Only try a bounded local image. Never download full remote media to build a card.
+            $first = $this->media($board, $asset)->where('part', 0)->field('mime,parts')->find();
+            if (!$first || !str_starts_with($first['mime'], 'image/') || $first['parts'] > 16) {
+                return ['url' => null];
+            }
+            $parts = $this->media($board, $asset)->order('part')->limit(16)->column('content');
+            return ['url' => count($parts) === (int)$first['parts']
+                ? InfiniteCanvasLibrary::thumbnail(implode('', $parts)) : null];
+        });
     }
 
     public function detail()
