@@ -69,13 +69,25 @@ final class CanvasVideoService
         return $ids;
     }
 
-    public static function quote(int $user, array $target, array $options): array
+    public static function quote(int $user, array $target, array $options, mixed $referenceVideoSeconds = null): array
     {
-        $quote = self::liveQuote($options, self::referenceMedia($user, $options));
-        return [
+        // 客户端时长只用于展示估算，不进入生成参数、报价凭证或钱包预占。
+        if ($referenceVideoSeconds !== null) {
+            if (empty($options['reference_video_file_ids']) || !is_numeric($referenceVideoSeconds)
+                || !is_finite((float)$referenceVideoSeconds) || (float)$referenceVideoSeconds <= 0) {
+                throw new InvalidArgumentException('参考视频时长无效，请重新导入视频');
+            }
+            $referenceVideoSeconds = (float)$referenceVideoSeconds;
+        }
+        $quote = self::liveQuote($options, self::referenceMedia($user, $options), $referenceVideoSeconds);
+        $response = [
             'reserved_points' => number_format(ModelHubBillingClient::points($quote['estimated_amount_nano'], true), 2, '.', ''),
             'quote_key' => self::quoteKey($user, $target, $options, $quote),
         ];
+        if (isset($quote['preview_amount_nano'])) {
+            $response['estimated_points'] = number_format(ModelHubBillingClient::chargePoints($quote['preview_amount_nano'], $quote), 2, '.', '');
+        }
+        return $response;
     }
 
     public static function submit(int $user, array $target, array $options, array $input): ModelHubCall
@@ -192,12 +204,14 @@ final class CanvasVideoService
         return array_map(static fn(int $id): string => $urls[$id], $ids);
     }
 
-    private static function liveQuote(array $options, array $referenceMedia): array
+    private static function liveQuote(array $options, array $referenceMedia, ?float $referenceVideoSeconds = null): array
     {
         $spec = ['capability' => 'video'] + array_intersect_key(
             $options, array_flip(['model', 'size', 'seconds', 'reference_task_type'])
         );
-        return ModelHubVideoClient::configured()->quoteVideo($options['provider'], $spec, ...$referenceMedia);
+        return ModelHubVideoClient::configured()->quoteVideo(
+            $options['provider'], $spec, ...$referenceMedia, referenceVideoSeconds: $referenceVideoSeconds
+        );
     }
 
     private static function quoteKey(int $user, array $target, array $options, array $quote): string

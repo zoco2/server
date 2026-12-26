@@ -3,6 +3,7 @@
 namespace app\api\lists\merchant;
 
 use app\api\lists\BaseApiDataLists;
+use app\api\logic\merchant\StoreLotteryLogic;
 use app\common\lists\ListsExtendInterface;
 use app\common\model\merchant\MerchantStaff;
 use app\common\model\merchant\MerchantStore;
@@ -37,8 +38,15 @@ class StoreLists extends BaseApiDataLists implements ListsExtendInterface
             ->select()
             ->toArray();
         $counts = array_column($counts, 'staff_count', 'store_id');
+        $seedCard = ($this->params['scene'] ?? '') === 'seed_card';
+        $enabled = $seedCard ? array_flip(StoreLotteryLogic::enabledStores(
+            (int)request()->tenantId, $this->userId, array_column($stores, 'id')
+        )) : [];
         foreach ($stores as $index => $store) {
             $stores[$index]['staff_count'] = (int)($counts[$store['id']] ?? 0);
+            if ($seedCard) {
+                $stores[$index]['lottery_enabled'] = isset($enabled[$store['id']]);
+            }
         }
         return $stores;
     }

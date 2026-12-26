@@ -12,7 +12,7 @@ use RuntimeException;
 final class MicroVideoSeedVoice
 {
     public const MODEL = 'seed-audio-1.0';
-    public const TEXT = '我曾在银色平原漫步，也曾在青草之河垂钓';
+    public const TEXT = '今天阳光正好，欢迎过来坐一坐，聊聊接下来的安排';
     public const SECONDS = 4;
     public const MAX_TEXT = 80;
     public const STYLE = '真人对白质感，自然生活化口语，语速适中，咬字清晰，气息连贯，情绪克制，音色温润真实，音量平稳，无电子机械感。';

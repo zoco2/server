@@ -201,7 +201,7 @@ class StoreDesignLogic extends BaseLogic
                     $visible[] = $catalog[$code];
                 }
             }
-            return [
+            $result = [
                 'store' => ['name' => (string)$store['name'], 'logo_url' => (string)$store['logo_url']],
                 'storefront' => $front,
                 'accent' => $config['page']['accent'],
@@ -209,6 +209,12 @@ class StoreDesignLogic extends BaseLogic
                 'visible_features' => $visible,
                 'feature_links' => (object)array_intersect_key($config['link'], array_column($visible, null, 'code')),
             ];
+            $tenant = $plateTenantId ?? (int)request()->tenantId;
+            $features = self::lotteryFeatures($config);
+            if ($features && StoreLotteryLogic::enabledStores($tenant, (int)$store['user_id'], [$id])) {
+                $result['lottery_features'] = $features;
+            }
+            return $result;
         } catch (Invalid $e) {
             self::setError('门店页面暂不可用');
             return [];
@@ -216,6 +222,31 @@ class StoreDesignLogic extends BaseLogic
             self::setError('门店页面读取失败');
             return [];
         }
+    }
+
+    /** 仅顾客能实际前往的转发和评价入口参与，点赞、关注和普通服务不发抽奖资格。 */
+    private static function lotteryFeatures(array $config): array
+    {
+        $features = [];
+        foreach (['review_dianping', 'review_meituan', 'review_douyin', 'like_channels'] as $code) {
+            $link = $config['link'][$code] ?? [];
+            if (empty($config['features'][$code])) {
+                continue;
+            }
+            if (!empty($link['fallbackUrl']) || ($code === 'like_channels' && !empty($link['qrImageUrl']))) {
+                $features[] = $code;
+            }
+        }
+        return $features;
+    }
+
+    public static function lotteryScope(int $id, string $feature): array
+    {
+        [$store, $config] = self::publishedStorefront($id, 'id');
+        if (!in_array($feature, self::lotteryFeatures($config), true) || (int)$store['user_id'] <= 0) {
+            throw new Invalid('该入口暂未开放抽奖，请返回门店');
+        }
+        return ['tenant_id' => (int)request()->tenantId, 'user_id' => (int)$store['user_id'], 'store_id' => $id];
     }
 
     /** @return list<array{role:string,content:string}> */

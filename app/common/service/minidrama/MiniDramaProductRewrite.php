@@ -9,6 +9,7 @@ use InvalidArgumentException;
 
 final class MiniDramaProductRewrite
 {
+    private const MODEL = 'qwen3.8-flash';
     private const MAX_INPUT_BYTES = 140_000;
     private const MAX_EDITS = 80;
     private const MAX_PHRASE_LENGTH = 120;
@@ -43,7 +44,7 @@ PROMPT;
         if (array_key_exists('reference_file_ids', $input)) {
             $selection['reference_file_ids'] = MiniDramaReferenceMaterials::normalizeIds($input['reference_file_ids']);
         }
-        $request = MiniDramaScriptGeneration::runtimeRequest([
+        $request = MiniDramaScriptGeneration::runtimeRequest(self::MODEL, [
             'project_id' => $projectId, 'template_id' => $templateId, 'old_product_id' => $oldId, 'new_product_id' => $newId,
             'draft' => $draft,
         ] + $selection);

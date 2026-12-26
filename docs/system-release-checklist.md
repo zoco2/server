@@ -1,5 +1,13 @@
 # System Release Checklist
 
+## MNS preflight
+
+For a release that runs MNS consumers, run `php think mns:check production` on the target host with the same PHP binary and environment as Workerman. Stop deployment if it exits nonzero. Keep `[DEV_MNS]` values out of production. This check loads configuration and constructs the SDK client without sending, receiving or deleting cloud messages. Verify queue permissions separately. The package verifier excludes `.env` files.
+
+Development machines use `[APP] ENV = local` and a separate queue. See [MNS development settings](publish-task.md#开发环境的-mns).
+
+## Package verification
+
 Before publishing a system update package, run:
 
 ```bash

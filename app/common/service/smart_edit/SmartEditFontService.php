@@ -59,6 +59,13 @@ class SmartEditFontService
         ];
     }
 
+    /** IMS 读取平台预置字体，禁止把调用方提供的任意 URL 放入时间线。 */
+    public static function subtitleUrl(string $key): string
+    {
+        $file = self::catalog()[$key]['file'] ?? throw new \InvalidArgumentException('字幕字体不存在');
+        return self::FONT_DOMAIN . '/' . self::FONT_DIR . '/' . rawurlencode($file);
+    }
+
     /**
      * 前端下拉用的字体列表。
      *

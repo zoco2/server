@@ -6,6 +6,7 @@ use app\common\service\model_hub\CanvasVideoService;
 use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubVideoService;
 use app\common\service\InfiniteCanvasMedia;
+use app\common\service\InfiniteCanvasLibrary;
 use InvalidArgumentException;
 use think\Response;
 use think\facade\Db;
@@ -14,10 +15,48 @@ class InfiniteCanvasController extends BaseApiController
 {
     private const CHUNK_BYTES = InfiniteCanvasMedia::CHUNK_BYTES;
     private const MAX_PARTS = 200;
+    // 新入口使用普通画布也能校验的编号，同时兼容旧客户端和已有任务。
+    private const REMIX_BOARD_IDS = ['tool-viral-remix', 'tool:viral-remix'];
 
     public function lists()
     {
-        return $this->respond(fn() => $this->boards()->field('board_id AS id,name')->order('id')->select()->toArray());
+        return $this->respond(function () {
+            if ((int)$this->request->param('library', 0) !== 1) {
+                return $this->boards()->field('board_id AS id,name')->order('id')->select()->toArray();
+            }
+            // Keep the simple list used by migration and history unchanged.
+            $results = [];
+            $this->boards()->field('id,board_id,name,document')->chunk(12, static function ($rows) use (&$results) {
+                foreach ($rows as $row) {
+                    $results[] = ['id' => $row['board_id'], 'name' => $row['name']]
+                        + InfiniteCanvasLibrary::summary($row['document']);
+                }
+            }, 'id', 'desc');
+            return $results;
+        });
+    }
+
+    public function thumbnail()
+    {
+        return $this->respond(function () {
+            $board = $this->key('board_id');
+            $asset = $this->key('asset_id');
+            $index = $this->asset($board, $asset);
+            if ($index) {
+                $urls = InfiniteCanvasMedia::publicUrls([$index]);
+                if (isset($urls[$asset])) {
+                    return ['url' => $urls[$asset]];
+                }
+            }
+            // Only try a bounded local image. Never download full remote media to build a card.
+            $first = $this->media($board, $asset)->where('part', 0)->field('mime,parts')->find();
+            if (!$first || !str_starts_with($first['mime'], 'image/') || $first['parts'] > 16) {
+                return ['url' => null];
+            }
+            $parts = $this->media($board, $asset)->order('part')->limit(16)->column('content');
+            return ['url' => count($parts) === (int)$first['parts']
+                ? InfiniteCanvasLibrary::thumbnail(implode('', $parts)) : null];
+        });
     }
 
     public function detail()
@@ -199,9 +238,13 @@ class InfiniteCanvasController extends BaseApiController
 
     public function videoQuote()
     {
-        return $this->respond(fn() => CanvasVideoService::quote(
-            $this->userId, $this->videoTarget(), CanvasVideoService::options($this->request->post(false))
-        ), write: true, video: true);
+        return $this->respond(function () {
+            $input = $this->request->post(false);
+            return CanvasVideoService::quote(
+                $this->userId, $this->videoTarget(), CanvasVideoService::options($input),
+                $input['reference_video_seconds'] ?? null
+            );
+        }, write: true, video: true);
     }
 
     public function videoSubmit()
@@ -267,6 +310,26 @@ class InfiniteCanvasController extends BaseApiController
 
     private function videoTarget(bool $requireSavedNode = true): array
     {
+        $board = $this->request->param('board_id', null, null);
+        if (in_array($board, self::REMIX_BOARD_IDS, true)
+            && $this->request->param('node_id', null, null) === 'remix') {
+            if ($requireSavedNode) {
+                $body = $this->request->post(false);
+                $videos = $body['reference_video_file_ids'] ?? [];
+                if (isset($body['remix_frame_count'])) {
+                    // 关键帧走图片参考报价。文件类型、归属及顺序仍由 CanvasVideoService 校验。
+                    $count = $body['remix_frame_count'];
+                    $images = $body['reference_file_ids'] ?? [];
+                    if ($board !== 'tool-viral-remix' || $videos !== [] || !is_int($count)
+                        || $count < 2 || $count > 5 || !is_array($images) || count($images) < $count) {
+                        throw new InvalidArgumentException('爆款复刻关键帧参数无效');
+                    }
+                } elseif (!is_array($videos) || count($videos) !== 1) {
+                    throw new InvalidArgumentException('爆款复刻需要一条原视频');
+                }
+            }
+            return ['board_id' => $board, 'node_id' => 'remix'];
+        }
         $target = ['board_id' => $this->key('board_id'), 'node_id' => $this->key('node_id')];
         if (!$requireSavedNode) {
             return $target;

@@ -200,8 +200,20 @@ try {
     startApp($root, 'platformapi', $customPath);
     Cache::set($key, $old, 0);
     check(ModelHubCatalogService::cached() === $old, 'explicitly configured File path is honored');
+    $client->fixture = null;
+    try {
+        ModelHubCatalogService::videoPickerSnapshot($client);
+        throw new LogicException('expired catalog must not be offered');
+    } catch (RuntimeException $error) {
+        check($error->getMessage() === '网关暂不可用', 'outage without recent picker data is visible');
+    }
+    $recent = ['synced_at' => time() - 360] + $catalog;
+    Cache::set($key, $recent, 0);
+    check(ModelHubCatalogService::videoPickerSnapshot($client) === $recent
+        && ModelHubCatalogService::cached() === $recent, 'temporary picker fallback never renews stale data');
     $client->fixture = $catalog;
-    $configured = ModelHubCatalogService::sync($client);
+    $configured = ModelHubCatalogService::videoPickerSnapshot($client);
+    check($configured['synced_at'] > $recent['synced_at'], 'refresh resumes after outage');
     startApp($root, 'api', $customPath);
     check(Cache::get($key) === $configured && ModelHubCatalogService::cached() === $configured,
         'configured File store continues to share its original key');

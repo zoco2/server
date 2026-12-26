@@ -61,6 +61,7 @@ return [
         // 智能剪辑标题字体预热（部署时执行，避免提交请求内下载字体）
         'smart-edit:fonts' => 'app\common\command\SmartEditFonts',
         // 轻量消息队列（原 MNS）
+        'mns:check' => 'app\common\command\MnsCheck',
         'mns:send' => 'app\common\command\MnsSend',
         'mns:consume' => 'app\common\command\MnsConsume',
         // Workerman 常驻服务（MNS 队列消费）

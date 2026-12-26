@@ -6,6 +6,8 @@ namespace app\common\service\smart_edit;
 
 use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\app\smart_clip\SmartClipService;
+use app\common\service\minidrama\MiniDramaScripts;
+use app\common\service\minidrama\MiniDramaShotVideos;
 use app\common\service\open_platform\OpenSafeHttp;
 use InvalidArgumentException;
 use think\facade\Db;
@@ -45,13 +47,23 @@ final class VideoEditService
 
         $style = $subtitleMode === 'AI_ASR' ? self::subtitleStyle($input) : [];
         $clips = self::clips($videos);
+        if (!empty($style['options']['align_dialogue'])) {
+            $style = self::alignShots($tenant, $user, $style, $input['subtitle_job_ids'] ?? null, $referenceId, $clips);
+        }
         $template = [];
         if ($subtitleMode === self::TEMPLATE_MODE) {
             $templateId = $input['subtitle_template_id'] ?? null;
             if (!is_string($templateId) || trim($templateId) === '' || strlen($templateId) > 128) {
                 throw new InvalidArgumentException('请选择 AI 字体模板');
             }
-            $template = ['font_template' => ['id' => trim($templateId), 'state' => 'waiting']];
+            $showTitle = $input['subtitle_template_show_title'] ?? true;
+            if (!is_bool($showTitle)) {
+                throw new InvalidArgumentException('subtitle_template_show_title 必须是布尔值');
+            }
+            $template = ['font_template' => [
+                'id' => trim($templateId), 'state' => 'waiting',
+                'show_title' => $showTitle && !str_starts_with(trim($referenceId ?? ''), 'canvas:'),
+            ]];
             if (count($clips) === 1 && $clips[0]['in'] === 0.0 && $clips[0]['out'] === 0.0
                 && !isset($input['aspect_ratio'])) {
                 $duration = SmartClipService::estimateInputDuration(['duration' => $input['video_duration'] ?? 0]);
@@ -129,11 +141,7 @@ final class VideoEditService
         }
         if ($advance && $sourceUrl !== '' && $clipId === 0 && self::claimTemplate($tenant, $user, $id)) {
             try {
-                $clip = SmartClipService::generate($tenant, $user, [
-                    'api' => SmartClipService::API_REALMAN, 'styleId' => $template['id'],
-                    'title' => $task['title'], 'videoUrl' => $sourceUrl, 'duration' => (float)$task['duration'],
-                    'source_app' => SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, 'source_result_id' => $id,
-                ]);
+                $clip = SmartClipService::generate($tenant, $user, self::templateClipParams($task, $sourceUrl));
                 $clipId = (int)$clip['task_id'];
                 self::saveTemplate($tenant, $user, $id, ['state' => 'submitted', 'task_id' => $clipId]);
             } catch (\Throwable $error) {
@@ -167,6 +175,24 @@ final class VideoEditService
             }
         }
         return $result;
+    }
+
+    private static function templateClipParams(array $task, string $sourceUrl): array
+    {
+        $template = $task['params_json']['font_template'];
+        $params = [
+            'api' => SmartClipService::API_REALMAN, 'styleId' => $template['id'],
+            'videoUrl' => $sourceUrl, 'duration' => (float)$task['duration'],
+            'source_app' => SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, 'source_result_id' => (int)$task['id'],
+        ];
+        // 旧接口入队的画布任务可能还没有 show_title。任务名称只用于归档。
+        $canvas = str_starts_with(trim($task['params_json']['reference_id'] ?? ''), 'canvas:');
+        if (!$canvas && ($template['show_title'] ?? true)) {
+            $params['title'] = $task['title'];
+        } else {
+            $params['packRules'] = ['headerSwitch' => false, 'subtitleSwitch' => true];
+        }
+        return $params;
     }
 
     private static function claimTemplate(int $tenant, int $user, int $id): bool
@@ -203,12 +229,43 @@ final class VideoEditService
         if ($size !== null && (!is_int($size) || $size < 12 || $size > 120)) {
             throw new InvalidArgumentException('字幕字号必须是 12 到 120 之间的整数');
         }
-        $fonts = ['AlibabaPuHuiTi', 'Microsoft YaHei', 'SimSun', 'KaiTi', 'Source Han Sans CN'];
-        if ($font !== null && !in_array($font, $fonts, true)) {
+        if ($font !== null && !SmartEditSubtitleStyle::validFont($font)) {
             throw new InvalidArgumentException('不支持的字幕字体');
         }
 
-        return ['y_percent' => $y, 'font_size' => $size, 'font' => $font];
+        $style = ['y_percent' => $y, 'font_size' => $size, 'font' => $font];
+        if (array_key_exists('subtitle_options', $input)) {
+            if (!SmartEditSubtitleStyle::validOptions($input['subtitle_options'])) {
+                throw new InvalidArgumentException('字幕样式无效，请检查颜色、字号和位置');
+            }
+            $style['options'] = $input['subtitle_options'];
+        }
+        return $style;
+    }
+
+    private static function alignShots(int $tenant, int $user, array $style, mixed $ids, ?string $ref, array $clips): array
+    {
+        if (!preg_match('/\Aminidrama:([1-9]\d*)\z/', (string)$ref, $match)
+            || !is_array($ids) || !array_is_list($ids) || count($ids) !== count($clips)
+            || array_filter($ids, static fn($id) => !is_int($id) || $id <= 0)) {
+            throw new InvalidArgumentException('请按剪辑顺序选择当前项目的分镜');
+        }
+        $projectId = (int)$match[1];
+        $project = MiniDramaScripts::project($user, $projectId);
+        if ((int)$project['tenant_id'] !== $tenant) {
+            throw new InvalidArgumentException('剧本不存在');
+        }
+        $sources = MiniDramaShotVideos::autoEditSources($user, $projectId, $ids, true);
+        foreach ($sources as $i => $source) {
+            if ($source['state'] !== 'ready') {
+                throw new InvalidArgumentException('分镜视频尚未就绪');
+            }
+            // 裁剪后的音频不再对应整段台词。
+            if ($clips[$i]['in'] > 0 || $clips[$i]['out'] > 0) {
+                unset($sources[$i]['dialogue']);
+            }
+        }
+        return SmartEditSubtitleStyle::withDialogue($style, $sources);
     }
 
     private static function clips(array $videos): array

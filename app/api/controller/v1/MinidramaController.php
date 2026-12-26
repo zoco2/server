@@ -7,7 +7,9 @@ namespace app\api\controller\v1;
 use app\api\controller\BaseApiController;
 use app\common\service\minidrama\MiniDramaEditHistory;
 use app\common\service\minidrama\MiniDramaGenerationRecords;
+use app\common\service\minidrama\MiniDramaGenerationProgress;
 use app\common\service\minidrama\MiniDramaLibrary;
+use app\common\service\minidrama\MiniDramaPlotSkills;
 use app\common\service\minidrama\MiniDramaProductImages;
 use app\common\service\minidrama\MiniDramaProductRewrite;
 use app\common\service\minidrama\MiniDramaRoleImages;
@@ -28,6 +30,7 @@ use app\common\service\minidrama\MiniDramaVideoMerge;
 use app\common\service\minidrama\MiniDramaVideoPlayback;
 use app\common\service\model_hub\ModelHubImageClient;
 use app\common\service\model_hub\ModelHubVideoClient;
+use app\common\service\storage\StorageConfigService;
 use InvalidArgumentException;
 use RuntimeException;
 use think\Response;
@@ -36,14 +39,22 @@ use WpOrg\Requests\Exception as RequestException;
 
 final class MinidramaController extends BaseApiController
 {
+    private const EDITOR_CAPABILITIES = [
+        'supports_generation_progress' => true,
+        'supports_inline_shots' => true,
+        'supports_reference_materials' => true,
+    ];
+
     public array $notNeedLogin = ['shotVideoPlayback'];
 
     public function library(): Json
     {
         return $this->run(false, function (int $user): array {
             $kind = (string)$this->request->get('kind', '');
-            $result = ['items' => MiniDramaLibrary::list($kind, $user)];
-            if ($kind === 'role') {
+            $result = StorageConfigService::withStoredFileConfigCache(
+                fn() => MiniDramaLibrary::catalog($kind, $user, $this->request->get())
+            );
+            if ($kind === 'role' && $this->request->get('view') !== 'covers') {
                 $result['supports_role_voice'] = MiniDramaLibrary::supportsRoleVoice();
                 $result['supports_role_management'] = MiniDramaRoleManagement::available();
             }
@@ -120,11 +131,15 @@ final class MinidramaController extends BaseApiController
 
     public function scripts(): Json
     {
-        return $this->run(false, static fn(int $user): array => [
-            'items' => MiniDramaScripts::list($user),
-            'supports_inline_shots' => true,
-            'supports_reference_materials' => true,
-        ]);
+        return $this->run(false, function (int $user): array {
+            $id = MiniDramaLibrary::id($this->request->get('project_id'));
+            $items = match (true) {
+                $this->request->get('view') === 'capabilities' => [],
+                $id !== null => [MiniDramaScripts::describe(MiniDramaScripts::project($user, $id), false)],
+                default => MiniDramaScripts::list($user),
+            };
+            return ['items' => $items] + self::EDITOR_CAPABILITIES;
+        });
     }
 
     public function saveScript(): Json
@@ -132,13 +147,59 @@ final class MinidramaController extends BaseApiController
         return $this->run(true, fn(int $user): array => MiniDramaScripts::save($user, $this->request->post(false)));
     }
 
+    public function scriptProgress(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaGenerationProgress::script($user, $this->request->get()));
+    }
+
+    public function roleAudioProgress(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaGenerationProgress::voice($user, $this->request->get()));
+    }
+
+    public function saveGenerationProgress(): Json
+    {
+        return $this->run(true, fn(int $user): array => MiniDramaGenerationProgress::saveVisuals($user, $this->request->post(false)));
+    }
+
     public function scriptGenerationOptions(): Json
     {
-        return $this->run(false, static fn(): array => MiniDramaScriptGeneration::options());
+        return $this->run(false, fn(int $user): array => MiniDramaScriptGeneration::options((int)$this->request->tenantId, $user));
+    }
+
+    public function plotSkills(): Json
+    {
+        return $this->run(false, fn(int $user): array => MiniDramaPlotSkills::catalog(
+            $this->request->get(),
+            (int)($this->request->tenantId ?? 0),
+            $user
+        ));
+    }
+
+    public function analyzePlotSkill(): Json
+    {
+        @ini_set('max_execution_time', '260');
+        @set_time_limit(260);
+        return $this->run(true, fn(int $user): array => MiniDramaPlotSkills::analyzeFromUrl(
+            (int)($this->request->tenantId ?? 0),
+            $user,
+            $this->request->post(false)
+        ));
+    }
+
+    public function deletePlotSkill(): Json
+    {
+        return $this->run(true, function (int $user): array {
+            $id = MiniDramaLibrary::id($this->request->post('id'))
+                ?? throw new InvalidArgumentException('请选择要删除的爆款剧情');
+            return MiniDramaPlotSkills::deleteMine((int)($this->request->tenantId ?? 0), $user, $id);
+        });
     }
 
     public function generateScript(): Json
     {
+        @ini_set('max_execution_time', '260');
+        @set_time_limit(260);
         return $this->run(true, fn(int $user): array => MiniDramaScriptGeneration::generate($user, $this->request->post(false)));
     }
 
@@ -194,7 +255,9 @@ final class MinidramaController extends BaseApiController
         return $this->run(true, function (int $user): array {
             $templateId = MiniDramaLibrary::id($this->request->post('template_id'))
                 ?? throw new InvalidArgumentException('请指定模板');
-            return MiniDramaTemplateMaterials::prepare($user, $templateId);
+            $data = MiniDramaTemplateMaterials::prepare($user, $templateId);
+            $data['companion_product_ids'] = MiniDramaLibrary::companionIds($user, $data);
+            return $data;
         });
     }
 
@@ -229,7 +292,12 @@ final class MinidramaController extends BaseApiController
         return $this->run(false, function (int $user): array {
             $projectId = MiniDramaLibrary::id($this->request->get('project_id'))
                 ?? throw new InvalidArgumentException('请选择剧本');
-            return MiniDramaShots::list($user, $projectId);
+            $board = MiniDramaShots::list($user, $projectId);
+            if ($this->request->get('view') === 'studio') {
+                $board['companion_product_ids'] = MiniDramaLibrary::companionIds($user, $board['project']);
+                $board += self::EDITOR_CAPABILITIES;
+            }
+            return $board;
         });
     }
 
@@ -242,6 +310,41 @@ final class MinidramaController extends BaseApiController
     public function imageModels(): Json
     {
         return $this->run(false, static fn(): array => ['models' => ModelHubImageClient::configured()->textImageModels()]);
+    }
+
+    public function quoteVisualImage(): Json
+    {
+        return $this->run(true, fn(int $user): array => \app\common\service\minidrama\MiniDramaVisualImages::quote(
+            $user,
+            $this->request->post(false)
+        ));
+    }
+
+    public function generateVisualImage(): Json
+    {
+        return $this->run(true, fn(int $user): array => \app\common\service\minidrama\MiniDramaVisualImages::submit(
+            $user,
+            $this->request->post(false)
+        ));
+    }
+
+    public function visualImageStatus(): Json
+    {
+        return $this->run(false, function (int $user): array {
+            $id = MiniDramaLibrary::id($this->request->get('id'))
+                ?? throw new InvalidArgumentException('请选择生图任务');
+            return \app\common\service\minidrama\MiniDramaVisualImages::status($user, $id);
+        });
+    }
+
+    public function optimizeProductInput(): Json
+    {
+        @ini_set('max_execution_time', '90');
+        @set_time_limit(90);
+        return $this->run(true, fn(int $user): array => \app\common\service\minidrama\MiniDramaProductInputOptimizer::optimize(
+            $user,
+            $this->request->post(false)
+        ));
     }
 
     public function quoteRoleImage(): Json

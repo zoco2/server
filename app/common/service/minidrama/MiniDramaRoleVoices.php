@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace app\common\service\minidrama;
 
 use app\common\enum\FileEnum;
+use app\common\model\file\TenantFile;
+use app\common\model\file\UserFileCate;
 use app\common\model\minidrama\MiniDramaRole;
 use InvalidArgumentException;
 use think\db\exception\PDOException;
@@ -116,6 +118,74 @@ final class MiniDramaRoleVoices
                     'description' => $voice['direction'], 'text' => $voice['audition_text'],
                 ];
             }
+        }
+        return $items;
+    }
+
+    /** 兼容旧客户端的「短剧角色声音」分组，只为本批未绑定声音的个人角色查找音频。 */
+    public static function attachFolders(int $user, array $items): array
+    {
+        $missing = [];
+        foreach ($items as $i => $item) {
+            if ($item['can_edit'] && empty($item['voice'])) $missing[$item['id']] = $i;
+        }
+        if (!$missing) return $items;
+        try {
+            return self::folderBindings($user, $items, $missing);
+        } catch (PDOException|\PDOException $error) {
+            // 未安装旧分组或回收站表的站点只能使用原生绑定，不能跳过可见性检查直接返回音频。
+            $state = $error instanceof PDOException
+                ? ($error->getData()['PDO Error Info']['SQLSTATE'] ?? '') : ($error->errorInfo[0] ?? '');
+            if (in_array($state, ['42S02', '42S22'], true)
+                || preg_match('/no such (table|column):/i', $error->getMessage())) {
+                return $items;
+            }
+            throw $error;
+        }
+    }
+
+    private static function folderBindings(int $user, array $items, array $missing): array
+    {
+        $scope = ['user_id' => $user, 'type' => FileEnum::AUDIO_TYPE];
+        $root = UserFileCate::where($scope + ['pid' => 0, 'name' => '短剧角色声音'])->order('id', 'desc')->value('id');
+        if (!$root) return $items;
+        $folders = UserFileCate::where($scope + ['pid' => $root])
+            ->where(static function ($query) use ($missing): void {
+                foreach (array_keys($missing) as $id) {
+                    $query->whereOr('name', 'like', "角色{$id}·%");
+                }
+            })
+            ->column('name', 'id');
+        if (!$folders) return $items;
+
+        $files = TenantFile::where(['source' => FileEnum::SOURCE_USER, 'source_id' => $user,
+            'upload_origin' => 'local', 'type' => FileEnum::AUDIO_TYPE])
+            ->whereIn('cid', array_keys($folders))->where('uri', '<>', '')
+            ->field('id,cid,name')->order(['create_time' => 'desc', 'id' => 'desc'])->select()->toArray();
+        if (!$files) return $items;
+        $refs = array_map(static fn($file) => 'upload:result:' . $file['id'], $files);
+        $hidden = Db::name('user_asset_state')->where(['tenant_id' => (int)request()->tenantId, 'user_id' => $user])
+            ->whereIn('asset_ref', $refs)->whereRaw('(hidden_at > 0 OR trashed_at > 0)')->column('asset_ref');
+        $blocked = array_flip($hidden);
+        $bindings = [];
+        foreach ($files as $file) {
+            if (isset($blocked['upload:result:' . $file['id']])
+                || !preg_match('/^角色([1-9]\d*)·/u', $folders[$file['cid']], $role)
+                || !isset($missing[$role[1]])
+                || !preg_match('/[ _]*·[ _]*(AI声音|上传声音)[ _]*·[ _]*(\d+(?:\.\d{1,3})?)秒\.wav$/u', $file['name'], $match)
+                || (float)$match[2] < 1 || (float)$match[2] > 15) continue;
+            $bindings[$file['id']] = [
+                'index' => $missing[$role[1]], 'duration' => (float)$match[2],
+                'source' => $match[1] === 'AI声音' ? 'generated' : 'upload',
+            ];
+            unset($missing[$role[1]]);
+        }
+        foreach (MiniDramaReferenceMaterials::describe($user, array_keys($bindings)) as $file) {
+            if ($file['kind'] !== 'audio' || !$file['url']) continue;
+            $binding = $bindings[$file['id']];
+            $items[$binding['index']]['voice'] = $file + [
+                'binding' => 'folder', 'duration' => $binding['duration'], 'source' => $binding['source'],
+            ];
         }
         return $items;
     }

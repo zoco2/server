@@ -76,6 +76,7 @@ class AuthMiddleware
         $modelHubCatalog = str_starts_with(str_replace('_', '', $accessUri), 'power.modelhub/');
         $normalizedUri = str_replace(['_', '-'], '', $accessUri);
         $miniDramaAdmin = str_starts_with($normalizedUri, 'minidrama.templateapproval/')
+            || str_starts_with($normalizedUri, 'minidrama.plotskill/')
             || str_starts_with($normalizedUri, 'minidrama.role/')
             || str_starts_with($normalizedUri, 'minidrama.product/');
         if ($modelHubCatalog || $miniDramaAdmin) {

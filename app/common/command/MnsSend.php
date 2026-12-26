@@ -57,6 +57,7 @@ class MnsSend extends Command
                     'tenant_id' => $tenantId,
                     'sent_at' => time(),
                 ]);
+                $job->onQueue($queue)->delay($delay);
                 $result = (new LightMqService())->dispatchJob(
                     $queue,
                     $job,

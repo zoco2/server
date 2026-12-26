@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\common\service\minidrama;
 
+use app\common\service\smart_edit\SmartEditSubtitleStyle;
 use InvalidArgumentException;
 use RuntimeException;
 use think\db\Query;
@@ -12,7 +13,6 @@ use think\facade\Db;
 final class MiniDramaSubtitleSettings
 {
     private const KEY = 'subtitle_settings';
-    private const FONTS = ['AlibabaPuHuiTi', 'Microsoft YaHei', 'SimSun', 'KaiTi', 'Source Han Sans CN'];
 
     public static function read(int $user, mixed $id): array
     {
@@ -37,6 +37,9 @@ final class MiniDramaSubtitleSettings
             // 旧浏览器只允许首次迁移，不能覆盖另一台设备刚保存的设置。
             if (!$migrate || $current === null) {
                 $next = array_replace((array)$current, $patch);
+                if (isset($patch['options'])) {
+                    $next['options'] = array_replace((array)($current->options ?? []), $patch['options']);
+                }
                 $values->{self::KEY} = $next;
                 // 单独写这一列，避免 ORM 自动修改 update_time，影响分镜的 revision。
                 self::owned($user, $project)->update([
@@ -84,7 +87,8 @@ final class MiniDramaSubtitleSettings
         foreach ($patch as $key => $value) {
             $valid = match ($key) {
                 'enabled', 'auto_enabled' => is_bool($value),
-                'font' => in_array($value, self::FONTS, true),
+                'font' => SmartEditSubtitleStyle::validFont($value),
+                'options' => SmartEditSubtitleStyle::validOptions($value),
                 'font_size' => is_int($value) && $value >= 12 && $value <= 120,
                 'y_percent' => is_int($value) && $value >= 8 && $value <= 92,
                 'mode' => in_array($value, ['AI_ASR', 'AI_FONT_TEMPLATE'], true),
@@ -93,7 +97,7 @@ final class MiniDramaSubtitleSettings
                 default => false,
             };
             if (!$valid) {
-                throw new InvalidArgumentException('字幕设置无效，请检查字体、字号、位置与模板');
+                throw new InvalidArgumentException('字幕设置无效，请检查字体、样式、位置与模板');
             }
         }
     }

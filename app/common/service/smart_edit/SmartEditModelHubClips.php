@@ -21,7 +21,7 @@ final class SmartEditModelHubClips
 
     public static function stage(array $config, string $key, string $videoId): void
     {
-        $storage = new OssClient($config['access_key'], $config['secret_key'], $config['domain'], true);
+        $storage = SmartEditImsConfigService::originClient($config);
         $storage->setConnectTimeout(5);
         $storage->setTimeout(120);
         $bucket = $config['bucket'];

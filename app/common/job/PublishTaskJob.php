@@ -13,6 +13,9 @@ final class PublishTaskJob extends Job
     /** 校验执行记录和归属，再交给发布服务处理。 */
     public function handle(): void
     {
+        if (config('mns.development')) {
+            throw new \RuntimeException('开发环境已禁用真实发布任务通知');
+        }
         $arguments = $this->arguments();
         if ($arguments === null) {
             throw new InvalidArgumentException('发布任务队列消息无效');
@@ -23,6 +26,9 @@ final class PublishTaskJob extends Job
     /** 重试耗尽后终止仍与本消息匹配的任务，无法识别归属的消息直接跳过。 */
     public function failed(): void
     {
+        if (config('mns.development')) {
+            return;
+        }
         $arguments = $this->arguments();
         if ($arguments !== null) {
             PublishTaskService::abandon(...$arguments);

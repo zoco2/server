@@ -215,7 +215,7 @@ final class MiniDramaStores
     private static function choose(array $media, string $prompt): array
     {
         $prompt = preg_replace('/^\h*(?:台词|对白|旁白|解说|口播)\h*[：:].*$/mu', '', $prompt);
-        $prompt = preg_replace('/@(?:门店|素材\d+)\h*「[^」\r\n]*」/u', '', $prompt);
+        $prompt = preg_replace('/@(?:门店|(?:素材|图片)\d+)\h*「[^」\r\n]*」/u', '', $prompt);
         $action = '/特写|近景|展示|展现|呈现|聚焦|对准|端上|端出|端起|递上|拿起|拿出|举起|倒入|倒出|冲泡|品尝|品鉴|试吃|试喝|切开|拉丝|出锅|装盘|开箱|拆开/u';
         foreach (preg_split('/[。！？；!?\r\n;]+/u', $prompt) as $sentence) {
             if (!preg_match($action, $sentence)) {
@@ -241,7 +241,13 @@ final class MiniDramaStores
         }
         $inside = '内景|店内|店里|室内|进店|进入店内|大堂|大厅|前台|柜台|吧台|收银台|用餐区|餐桌|后厨|包间|包厢|货架';
         $outside = '门头|门面|外景|店外|室外|门口|招牌|街景|外观|外立面';
-        if (preg_match("/($inside)|$outside/u", $prompt, $match) && !empty($match[1]) && $media['interior_images']) {
+        // 衔接可能提到上一段的地点。与商家端预览一致，场景无法判断时才看全文。
+        preg_match('/^\h*场景\h*[：:]([^\r\n]*)/mu', $prompt, $scene);
+        $location = "/($inside)|$outside/u";
+        if (!preg_match($location, $scene[1] ?? '', $match)) {
+            preg_match($location, $prompt, $match);
+        }
+        if (!empty($match[1]) && $media['interior_images']) {
             return [$media['interior_images'][0], '内景'];
         }
         foreach (['storefront_images' => '门头', 'interior_images' => '内景', 'other_images' => '门店实景'] as $key => $label) {
@@ -252,7 +258,7 @@ final class MiniDramaStores
         return [null, ''];
     }
 
-    public static function generation(int $user, int $id, string $prompt = ''): array
+    private static function generationMaterials(int $user, int $id): array
     {
         $row = self::requireOwned($user, $id);
         $store = self::details($row);
@@ -268,6 +274,28 @@ final class MiniDramaStores
         $media = self::group(self::media($row), $photos);
         $store['specialty_products'] = implode('；', array_map(static fn(array $item): string =>
             $item['name'] . ($item['description'] === '' ? '' : '：' . $item['description']), $media['specialties']));
+        return [$store, $media];
+    }
+
+    /** 起草整片时按分类和档案顺序交付所有门头、内景。旧门店没有分类时沿用首张实景。 */
+    public static function scriptReferences(int $user, int $id): array
+    {
+        [$store, $media] = self::generationMaterials($user, $id);
+        $labels = [];
+        foreach (['storefront_images' => '门店门头', 'interior_images' => '门店内景'] as $group => $label) {
+            foreach ($media[$group] as $asset) {
+                $labels[(int)$asset['file_id']] = $label;
+            }
+        }
+        if (!$labels && $media['other_images']) {
+            $labels[(int)$media['other_images'][0]['file_id']] = '门店实景';
+        }
+        return [$store, $labels];
+    }
+
+    public static function generation(int $user, int $id, string $prompt = ''): array
+    {
+        [$store, $media] = self::generationMaterials($user, $id);
         [$photo, $label] = self::choose($media, $prompt);
         $file = $photo ? self::requireImages($user, [(int)$photo['file_id']])[0] : null;
         return [$store, $photo, $file, $label];

@@ -126,6 +126,17 @@ class SmartEditService
     /** 现有智能剪辑和独立剪辑入口共用单条成片的预占和投递。 */
     public static function submitSingleTask(int $tenantId, int $userId, array $shared, array $clips, array $params): array
     {
+        // 分段复刻跨页面恢复时复用同一拼接任务。并发首提由 task_no 唯一索引兜底，
+        // 建单和预占在同一事务内，同一请求不会重复扣费或重复投递。
+        $number = self::remixMergeNumber($tenantId, $userId, $shared);
+        if ($number !== null) {
+            $existing = SmartEditTask::where([
+                'tenant_id' => $tenantId, 'user_id' => $userId, 'task_no' => $number,
+            ])->find();
+            if ($existing !== null) {
+                return self::formatTask($existing->toArray());
+            }
+        }
         $shared['unit_points'] = SmartEditBillingService::quote($params);
         $task = Db::transaction(static function () use ($tenantId, $userId, $shared, $clips, $params) {
             $workGroupId = self::lockOutputGroup($tenantId, $userId, $params);
@@ -138,6 +149,15 @@ class SmartEditService
         self::dispatch($task);
 
         return self::formatTask($task->refresh()->toArray());
+    }
+
+    private static function remixMergeNumber(int $tenant, int $user, array $shared): ?string
+    {
+        $ref = $shared['reference_id'] ?? '';
+        if (!is_string($ref) || !preg_match('/\Aviral-remix:merge:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z/', $ref)) {
+            return null;
+        }
+        return 'SER' . strtoupper(substr(hash('sha256', "$tenant:$user:$ref"), 0, 29));
     }
 
     /** 在提交或展开的事务内锁定目标分组，旧请求与默认分组不需要成员记录。 */
@@ -196,7 +216,7 @@ class SmartEditService
         $audioInputs = (array)($shared['audios'] ?? []);
 
         $config = SmartEditImsConfigService::requirePlatform();
-        $taskNo = self::newTaskNo();
+        $taskNo = self::remixMergeNumber($tenantId, $userId, $shared) ?? self::newTaskNo();
         [, $outputHeight] = self::resolveOutputSize($aspectRatio);
 
         $items = [];
@@ -293,6 +313,8 @@ class SmartEditService
             ($shared['subtitle_mode'] ?? '') === 'AI_ASR',
             $shared['auto_subtitle_style'] ?? []
         );
+        // 每段对白已写入对应的时间线，通用剪辑参数只保存可复用的样式。
+        unset($shared['auto_subtitle_style']['alignment_texts']);
 
         $task = SmartEditTask::create([
             'tenant_id' => $tenantId,

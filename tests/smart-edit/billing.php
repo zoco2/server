@@ -114,7 +114,11 @@ namespace {
         Db::execute("CREATE TABLE la_$table (" . implode(',', $fields) . ')');
     }
     Db::execute('CREATE UNIQUE INDEX uk_owner_source ON la_work_item(tenant_id,user_id,source_ref)');
-    Db::connect()->getPdo()->sqliteCreateFunction('CONCAT', static fn (...$args) => implode('', $args));
+    // 没有 sqliteCreateFunction 的 PHP 构建直接使用 SQLite 内置的 CONCAT。
+    $pdo = Db::connect()->getPdo();
+    if (method_exists($pdo, 'sqliteCreateFunction')) {
+        $pdo->sqliteCreateFunction('CONCAT', static fn (...$args) => implode('', $args));
+    }
     Db::execute("INSERT INTO la_work_group (id, tenant_id, user_id, type, delete_time) VALUES
         (10, 3, 8, 'video', NULL), (11, 3, 9, 'video', NULL), (12, 4, 8, 'video', NULL),
         (13, 3, 8, 'copy', NULL), (14, 3, 8, 'video', 500)");

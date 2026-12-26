@@ -54,6 +54,7 @@ $request->tenantId = 7;
 $request->userId = 17;
 $request->withServer(['HTTP_HOST' => 'media.test', 'HTTPS' => 'on', 'SERVER_PORT' => 443]);
 $api = new MinidramaController($app);
+$db->execute('CREATE TABLE la_minidrama_plot_model_prompt (prompt_key TEXT, version INTEGER, prompt TEXT)');
 $db->execute('CREATE TABLE la_tenant (id INTEGER PRIMARY KEY, sn TEXT, tactics INTEGER, delete_time INTEGER)');
 $db->execute("INSERT INTO la_tenant VALUES (7,'shared',0,NULL),(8,'separate',1,NULL)");
 foreach (['', '_separate'] as $suffix) {
@@ -261,6 +262,61 @@ foreach ([
 check(Stores::lookup(17, [$standalone])[$standalone] === $created, '失败时不覆盖已有资料和素材');
 
 $prompts = ['街景推向茶楼门头', '进入店内，转向柜台', '店内特写桂花茶，茶汤透亮'];
+$db->execute('CREATE TABLE la_minidrama_product (id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER,
+    name TEXT, cover_asset_id INTEGER, description TEXT, brand TEXT, specification TEXT, selling_points TEXT,
+    demo_action TEXT, delete_time INTEGER)');
+$db->name('minidrama_product')->insert(['id' => 9, 'tenant_id' => 7, 'user_id' => 17, 'name' => '双人茶点',
+    'selling_points' => '抖音团购29.9热卖中', 'cover_asset_id' => 1001, 'description' => '', 'brand' => '']);
+$db->name('minidrama_asset')->insert(['id' => 1001, 'tenant_id' => 7, 'user_id' => 17, 'target_kind' => 'product',
+    'target_id' => 9, 'media_kind' => 'image', 'file_id' => 8]);
+$productToken = '@商品「9·双人茶点」';
+$shopToken = "@门店「{$standalone}·云山茶楼」";
+$plan = "画面比例：9:16\n总时长：30–45 秒\n可用素材：{$productToken} {$shopToken}\n"
+    . "门店 #{$standalone}名称：云山茶楼\n商品 #9卖点：抖音团购29.9热卖中\n门店 #{$standalone}已有照片：门头照片、门店内景\n";
+$fallback = '按爆款剧情「智能模式」创作，输出可直接拍摄的分镜剧本与运营建议。';
+$prompt = $plan . "\n用户创作需求\n{$fallback}本片选用素材：{$productToken}、{$shopToken}。";
+$selected = $content->invoke(null, 17, $prompt, [], 9, $standalone, true);
+$text = implode("\n", array_column($selected, 'text'));
+$json = json_decode($selected[0]['text'], true, 32, JSON_THROW_ON_ERROR);
+check($json['故事灵感'] === "画面比例：9:16\n总时长：30–45 秒\n\n用户创作需求\n{$fallback}"
+    && str_contains($json['商品']['归属'], '所选门店')
+    && !isset($json['商品']['brand']) && !isset($json['商品']['description']) && !isset($json['人物']) && !isset($json['参考图片']),
+    '商品默认属于所选门店，时长按用户设置保留，空资料不外发');
+foreach (['双人茶点', '云山茶楼', '抖音团购29.9热卖中', '30–45 秒'] as $fact) {
+    check(substr_count($text, $fact) === 1, '自动拼装资料只出现一次 ' . $fact);
+}
+$imageUrls = static fn(array $parts): array => array_column(array_column($parts, 'image_url'), 'url');
+check($imageUrls($selected) === array_map(static fn(int $id): string => "https://media.test/uploads/$id.png", [8, 2, 3, 4])
+    && str_contains($selected[1]['text'], '商品封面') && str_contains($selected[3]['text'], '门头')
+    && str_contains($selected[5]['text'], '门头') && str_contains($selected[7]['text'], '内景'),
+    '先传商品封面，再依次传全部门头和内景图，不混入其他分类或特色产品图');
+$templates = \app\common\service\minidrama\MiniDramaApplicationContext::defaults();
+$templates['duration'] = '时长区间 {{总时长}} 秒';
+$templates['fallback'] = '按已选资料创作。';
+$templates['image_label'] = '附图 {{图片用途}}';
+$templates['images'] = '按图片用途对应实景。';
+$templates['ownership'] = '关联当前门店';
+$auto = $plan . "【使用默认创作需求】\n\n用户创作需求\n{$fallback}";
+$customized = $content->invoke(null, 17, $auto, [], 9, $standalone, true, $templates);
+$customJson = json_decode($customized[0]['text'], true, 32, JSON_THROW_ON_ERROR);
+check($customJson['故事灵感'] === "画面比例：9:16\n时长区间 30–45 秒\n\n用户创作需求\n按已选资料创作。"
+    && $customJson['商品']['归属'] === '关联当前门店' && $customJson['素材说明'] === [$templates['images']]
+    && $customized[1]['text'] === '附图 商品封面' && $imageUrls($customized) === $imageUrls($selected),
+    '应用上下文替换自动需求、规格、归属和图片说明，保留原始图片与顺序');
+$manual = "用{$productToken}作道具，拍摄@图片「4·店面」。\n商品 #9卖点：这句是手填要求。";
+$chosen = $content->invoke(null, 17, $plan . "场景图 #4说明：临江座位\n\n用户创作需求\n" . $manual, [], 9, $standalone, true);
+$details = json_decode($chosen[0]['text'], true, 32, JSON_THROW_ON_ERROR);
+check(str_ends_with($details['故事灵感'], $manual) && str_contains($chosen[0]['text'], '临江座位')
+    && count($imageUrls($chosen)) === 4 && count(array_unique($imageUrls($chosen))) === 4
+    && str_contains(implode('', array_column($chosen, 'text')), '内景'), '保留手写要求和图片用途，显式引用内景图也只传一次');
+$shopOnly = $content->invoke(null, 17, '拍摄茶楼。', [], null, $standalone, true);
+check(count($imageUrls($shopOnly)) === 3 && !str_contains($shopOnly[0]['text'], '归属'), '单选门店不添加商品归属');
+$productOnly = $content->invoke(null, 17, $productToken, [], 9, null, true);
+check(count($imageUrls($productOnly)) === 1 && !str_contains($productOnly[0]['text'], '归属'), '单选商品不添加门店归属');
+$preset = $content->invoke(null, 17, $plan . "\n用户创作需求\n按爆款剧情「茶楼」创作，结合 {$productToken}、{$shopToken}，输出可直接拍摄的分镜剧本。", [], 9, $standalone);
+check(substr_count($preset[0]['text'], '双人茶点') === 1 && str_contains($preset[0]['text'], '按爆款剧情「茶楼」创作，输出')
+    && $imageUrls($preset) === $imageUrls($selected), '指定预设使用相同图文资料和去重规则');
+reject(fn() => $content->invoke(null, 18, '拍摄茶楼。', [], null, $standalone, true), '起草不能引用其他用户门店图片');
 $board = Scripts::save(17, [
     'name' => '探店', 'store_id' => $standalone,
     'shots' => array_map(static fn(string $prompt): array =>
@@ -287,6 +343,14 @@ check($visit[0]['signature'] === $visit[1]['previous_signature']
     && $visit[1]['signature'] === $visit[2]['previous_signature']
     && str_contains($visit[2]['prompt'], '桂花茶：手工窨制'), '前镜签名使用各自门店图片，特色产品资料随分镜带入');
 $labelFor = static fn(string $prompt): string => Stores::generation(17, $standalone, $prompt)[3];
+check($labelFor("团购上桌，红亮暴击\n衔接：进门脚步接店内脚步，镜头从门头自然转入大厅。\n场景：门店内大厅，暖色灯光。") === '内景'
+    && $labelFor("衔接：从门头转入大厅。\n场景：门店内大厅，暖色灯光。") === '内景'
+    && $labelFor("店内故事\r\n衔接：店内切街景。\r\n  场景 : @门店「8·店内茶楼」门头外。") === '门头',
+    '分镜的场景行优先于衔接和标题中提及的上一处场景');
+check($labelFor("场景：店内大厅。\n动作：展示桂花茶。") === '特色产品「桂花茶」'
+    && $labelFor("场景：暖光。\n首镜：坐在餐桌旁。") === '内景'
+    && $labelFor('从门头转入大厅。') === '门头',
+    '仍优先展示指定特色产品，场景不明时沿用原有全文判断');
 check($labelFor("内景\n台词：请展示桂花茶！") === '内景' && $labelFor('店内展示绿豆糕') === '内景'
     && $labelFor('门口拍摄，顾客问桂花茶价格') === '门头' && $labelFor('对准@门店「1·花茶」室内') === '内景',
     '对白、泛称和仅作为店名出现的产品不误选，缺少产品图使用相应实景');

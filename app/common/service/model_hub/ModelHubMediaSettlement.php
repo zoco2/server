@@ -45,7 +45,7 @@ final class ModelHubMediaSettlement
                     $current->result = $result;
                 }
                 $failed = !empty($result['submission_rejected']) || ($result['video_status'] ?? $result['image_status'] ?? $result['audio_status'] ?? '') === 'failed';
-                $points = ModelHubBillingClient::points($bill['charged_amount_nano'] ?? 0, false);
+                $points = ModelHubBillingClient::chargePoints($bill['charged_amount_nano'] ?? 0, $result['billing_quote']);
                 ModelHubRuntimeService::finishReservedCall($current, $failed ? 0 : 1, $failed && $points == 0,
                     $failed ? ($result['error_code'] ?? $current['capability'] . '_failed') : '', $points);
                 return $current;

@@ -63,6 +63,7 @@ class Workerman extends Command
     protected function execute(Input $input, Output $output): int
     {
         $queue = trim((string)$input->getOption('queue'));
+        $override = $queue !== '';
         if ($queue === '') {
             $queue = (string)config('mns.default_queue', 'default');
         }
@@ -79,6 +80,14 @@ class Workerman extends Command
             $argv[] = '-d';
         }
 
+        $development = (bool)config('mns.development');
+        // 未配置独立队列的本地工作台仍需要数据库队列和智能剪辑轮询。
+        $localOnly = $development && !$override && !config('mns.endpoint')
+            && !config('mns.access_key_id') && !config('mns.access_key_secret');
+        if (in_array($action, ['start', 'restart'], true) && !$localOnly) {
+            LightMqService::assertQueue($queue);
+        }
+
         $logDir = app()->getRootPath() . 'runtime/log/workerman/';
         if (!is_dir($logDir)) {
             mkdir($logDir, 0755, true);
@@ -88,20 +97,36 @@ class Workerman extends Command
         Worker::$pidFile = $logDir . 'workerman.pid';
 
         $worker = new Worker();
-        $worker->name = 'mns-consumer';
+        $worker->name = $localOnly ? 'smart-edit-poller' : 'mns-consumer';
         $worker->count = 1;
-        $worker->onWorkerStart = function (Worker $worker) use ($queue) {
-            Log::channel('mns')->info(sprintf('[mns] consumer started queue=%s', $queue));
-            self::consume($queue, $worker);
+        $worker->onWorkerStart = function (Worker $worker) use ($queue, $localOnly) {
+            if ($localOnly) {
+                Worker::log('[smart-edit-poller] 本地未启用 DEV_MNS，仅轮询智能剪辑任务');
+            } else {
+                Log::channel('mns')->info(sprintf('[mns] consumer started queue=%s', $queue));
+                self::consume($queue, $worker);
+            }
             self::pollSmartEdit($worker);
         };
 
         // 任务调度子进程各自运行事件循环，MNS 长轮询和 Job 耗时都不会阻塞调度。
         self::registerTaskWorker('user-task-scheduler', [UserTaskPlanService::class, 'scheduleDue']);
         self::registerTaskWorker('user-task-runner', [UserTaskRunService::class, 'drain']);
-        self::registerTaskWorker('publish-task-dispatcher', [PublishTaskDispatcher::class, 'scan']);
+        // 导入的计划可能包含真实收件人，开发队列也不得自动重放。
+        if (!$development) {
+            self::registerTaskWorker('publish-task-dispatcher', [PublishTaskDispatcher::class, 'scan']);
+        }
         self::registerTaskWorker('wenan-seed-card-runner', [SeedCardJobService::class, 'work']);
         self::registerTaskWorker('model-hub-seed-card-runner', [ModelHubSeedCardJobService::class, 'work']);
+        self::registerTaskWorker('minidrama-model-hub-poller',
+            [\app\common\service\minidrama\MiniDramaVisualImages::class, 'pollDue'], 3);
+
+        self::registerTaskWorker('minidrama-plot-analysis',
+            [\app\common\service\minidrama\MiniDramaPlotAnalysisJobs::class, 'work'], 2);
+
+        // 在子进程内首次加载试写逻辑。传入类方法数组会在主进程校验 callable 时预加载旧版本。
+        self::registerTaskWorker('minidrama-plot-trial',
+            static fn() => \app\common\service\minidrama\MiniDramaPlotTrialWorker::work(), 2);
 
         if (env('workerman.ai_task_group', false)) {
             WorkermanAiTaskGroup::register(app()->getRootPath(), $action, (bool)$input->getOption('daemon'));

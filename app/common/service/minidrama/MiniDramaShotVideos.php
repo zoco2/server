@@ -208,7 +208,7 @@ final class MiniDramaShotVideos
     }
 
     /** 调用方已校验项目归属。每个分镜仅考察最新任务，包括尚在生成或失败的任务。 */
-    public static function autoEditSources(int $user, int $projectId, array $ids): array
+    public static function autoEditSources(int $user, int $projectId, array $ids, bool $withDialogue = false): array
     {
         $jobs = self::jobs($user)->where('project_id', $projectId)->whereIn('id', $ids)->select()->toArray();
         $byId = array_column($jobs, null, 'id');
@@ -225,7 +225,11 @@ final class MiniDramaShotVideos
                     && (int)$asset['target_id'] === (int)$job['shot_id'] ? 'ready' : 'waiting',
                 default => 'failed',
             };
-            $sources[] = ['state' => $state, 'video_id' => $videoId, 'size' => (string)$job['size']];
+            $source = ['state' => $state, 'video_id' => $videoId, 'size' => (string)$job['size']];
+            if ($withDialogue && $state === 'ready') {
+                $source['dialogue'] = MiniDramaSubtitleDialogue::extract((string)($job['input_json']['prompt'] ?? ''));
+            }
+            $sources[] = $source;
         }
         return $sources;
     }

@@ -89,8 +89,18 @@ foreach ([0, 2, 3, 4, 5, 99] as $id) {
 }
 check($get(5)['form_values_json'] === 'broken', '损坏的配置不会被覆盖');
 check($save(['enabled' => true, 'font_size' => 12, 'y_percent' => 92], 6)['code'] === 1, '兼容空数组项目');
+$options = ['align_dialogue' => true, 'highlight' => true, 'highlight_color' => '#ffda39',
+    'font_color' => '#ffffff', 'bold' => true, 'outline' => 3, 'background' => true, 'background_opacity' => 60];
+check($save(['font' => 'library:douyin-meihao', 'options' => $options], 6)['code'] === 1, '字库与字幕样式可保存');
+check($save(['options' => ['highlight' => false]], 6)['code'] === 1, '局部修改样式');
+$saved = (array)$read(6)['data']['settings'];
+check($saved['font'] === 'library:douyin-meihao' && (array)$saved['options'] === array_replace($options, ['highlight' => false]),
+    '更新高亮开关保留原有样式');
 foreach ([
     [], ['enabled' => 'false'], ['auto_enabled' => 1], ['font' => 'Unknown'], ['font_size' => 11],
+    ['font' => 'library:fake'], ['options' => ['align_dialogue' => 1]], ['options' => ['FontUrl' => 'not allowed']],
+    ['options' => ['AlignmentText' => 'unexpected']], ['options' => ['highlight_color' => 'red']],
+    ['options' => ['outline' => 21]], ['options' => ['opacity' => 0]], ['options' => ['alignment' => 'free']],
     ['font_size' => 121], ['font_size' => 48.1], ['y_percent' => 7], ['y_percent' => 93],
     ['mode' => 'bad'], ['template_id' => str_repeat('a', 129)], ['role_ids' => [1]],
 ] as $patch) {

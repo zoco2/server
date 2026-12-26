@@ -39,7 +39,10 @@ $columns = '(id INTEGER PRIMARY KEY, tenant_id INTEGER,user_id INTEGER,status TE
     cover_uri TEXT,duration REAL,title TEXT,create_time INTEGER,delete_time INTEGER)';
 Db::execute('CREATE TABLE la_smart_edit_task ' . $columns);
 Db::execute('CREATE TABLE la_smart_edit_task_separate ' . $columns);
-Db::connect()->getPdo()->sqliteCreateFunction('CONCAT', static fn (...$args) => implode('', $args));
+$pdo = Db::connect()->getPdo();
+if (method_exists($pdo, 'sqliteCreateFunction')) {
+    $pdo->sqliteCreateFunction('CONCAT', static fn (...$args) => implode('', $args));
+}
 
 function verify(bool $condition, string $message): void
 {

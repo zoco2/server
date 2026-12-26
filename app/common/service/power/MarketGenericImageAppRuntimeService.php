@@ -79,6 +79,34 @@ class MarketGenericImageAppRuntimeService
         return $options;
     }
 
+    /** 平台自用公开分享链接解析。仅调用已开通的工具 API，不创建租户任务或访问用户余额。 */
+    public static function platformShareVideo(string $url): string
+    {
+        $selection = self::options(0)[0] ?? null;
+        if (!$selection) {
+            throw new Exception('未配置平台分享解析服务');
+        }
+        $snapshot = self::snapshot(self::resolve(0, $selection));
+        $body = self::request('POST', self::endpoint($snapshot, false), ['url' => $url]);
+        $task = self::taskId($body);
+        for ($i = 0; $i <= 12; $i++) {
+            $data = $body['data'] ?? $body;
+            $urls = is_string($data) ? [$data] : self::collectVideoCandidateUrls((array)($data['result'] ?? $data));
+            foreach ($urls as $candidate) {
+                if ($candidate !== $url && preg_match('#^https?://#i', $candidate)) {
+                    return $candidate;
+                }
+            }
+            if ($task === '' || $i === 12 || self::status($body) === 'failed') {
+                break;
+            }
+            usleep(1000000);
+            $method = strtoupper((string)($snapshot['query_method'] ?? 'GET'));
+            $body = self::request($method, self::endpoint($snapshot, true, $task), $method === 'POST' ? ['task_id' => $task] : []);
+        }
+        throw new Exception('未获取到视频');
+    }
+
     public static function isSelection(array $selection): bool
     {
         $value = (string)($selection['id'] ?? $selection['value'] ?? $selection['channel'] ?? $selection['channel_code'] ?? '');
@@ -135,8 +163,9 @@ class MarketGenericImageAppRuntimeService
             $requestId = self::requestId($body);
             \app\common\service\open_platform\OpenSubmission::capture($consumptionId,$body,$taskId,$requestId);
             $assets = self::assets($body, (int)$c['tenant_id'], (int)$c['user_id'], [(string)($request['url'] ?? $request['source_url'] ?? '')]);
+            $meta = self::extractMeta($body);
             Db::transaction(function () use ($consumptionId, $taskId, $requestId, $assets) { $ctx = self::context($consumptionId, true); if ($ctx === null) return; $c = $ctx['consumption']; $c->save(['run_status' => $assets === [] ? 'running' : 'success', 'upstream_task_id' => $taskId, 'upstream_request_id' => $requestId, 'update_time' => time()]); self::event((int)$c['id'], 'submit', 'success', ['upstream_task_id' => $taskId, 'video_count' => count($assets)]); });
-            if ($assets !== []) { self::settle($consumptionId, $assets, $requestId, $taskId, $body); AiTaskJobService::enqueueProcessResult($consumptionId); return ['status' => 'success', 'provider_task_id' => $taskId, 'videos' => $assets]; }
+            if ($assets !== []) { self::settle($consumptionId, $assets, $requestId, $taskId, $body); AiTaskJobService::enqueueProcessResult($consumptionId); return ['status' => 'success', 'provider_task_id' => $taskId, 'videos' => $assets, 'meta' => $meta]; }
             if ($taskId === '') throw new Exception('短视频去水印接口未返回任务 ID 或视频地址');
             AiTaskJobService::enqueueQueryResult($consumptionId);
             return ['status' => 'running', 'provider_task_id' => $taskId, 'videos' => []];
@@ -194,7 +223,131 @@ class MarketGenericImageAppRuntimeService
     private static function payload(array $snapshot, array $request, string $key): array { $url = trim((string)($request['url'] ?? $request['source_url'] ?? '')); return ['url' => $url]; }
     private static function endpoint(array $snapshot, bool $query, string $taskId = ''): string { $origin = self::origin(); if ($query) { $path = str_replace('{task_id}', rawurlencode($taskId), (string)($snapshot['query_path'] ?? '/api/v1/tasks/{task_id}')); return $origin . '/' . ltrim($path, '/'); } return $origin . '/api/v1/apps/' . rawurlencode((string)$snapshot['app_code']) . '/' . rawurlencode((string)$snapshot['api_code']); }
     private static function marketContext(array $s): array { return ['market_product_id' => (int)$s['product_id'], 'market_sku_id' => (int)$s['sku_id'], 'sku_id' => (int)$s['sku_id'], 'sku_key' => (string)$s['sku_key'], 'price_source' => 'power_market_app_api']; }
-    private static function assets(array $data, int $tenantId, int $userId, array $excluded = []): array { $excluded = array_values(array_filter(array_map('trim', $excluded))); $payload = self::arrayValue($data['data'] ?? []); if (isset($payload['result']) && is_array($payload['result'])) $payload = $payload['result']; elseif (isset($data['result']) && is_array($data['result'])) $payload = $data['result']; $raw = trim((string)($data['data'] ?? '')); $urls = preg_match('#^(?:https?://|data:video/)#i', $raw) === 1 ? [$raw] : AiTaskResultUrlService::collect($payload !== [] ? $payload : $data); $urls = array_values(array_diff($urls, $excluded)); $items = []; foreach (array_values(array_unique($urls)) as $url) { $stored = AigcVideoAssetService::persistGeneratedVideo($url, $tenantId, $userId); $items[] = ['video_uri' => (string)$stored['uri'], 'width' => (int)($stored['width'] ?? 0), 'height' => (int)($stored['height'] ?? 0), 'storage_scope' => (string)($stored['storage_scope'] ?? 'tenant'), 'storage_engine' => (string)($stored['storage_engine'] ?? 'local'), 'storage_domain' => (string)($stored['storage_domain'] ?? '')]; } return $items; }
+    private static function assets(array $data, int $tenantId, int $userId, array $excluded = []): array
+    {
+        $excluded = array_values(array_filter(array_map('trim', $excluded)));
+        $payload = self::arrayValue($data['data'] ?? []);
+        if (isset($payload['result']) && is_array($payload['result'])) {
+            $payload = $payload['result'];
+        } elseif (isset($data['result']) && is_array($data['result'])) {
+            $payload = $data['result'];
+        }
+        $raw = is_string($data['data'] ?? null) ? trim($data['data']) : '';
+        $urls = preg_match('#^(?:https?://|data:video/)#i', $raw) === 1
+            ? [$raw]
+            : self::collectVideoCandidateUrls($payload !== [] ? $payload : $data);
+        $urls = array_values(array_diff(array_values(array_unique($urls)), $excluded));
+        $items = [];
+        $lastError = null;
+        foreach ($urls as $url) {
+            try {
+                $stored = AigcVideoAssetService::persistGeneratedVideo($url, $tenantId, $userId);
+                $items[] = [
+                    'video_uri' => (string)$stored['uri'],
+                    'width' => (int)($stored['width'] ?? 0),
+                    'height' => (int)($stored['height'] ?? 0),
+                    'storage_scope' => (string)($stored['storage_scope'] ?? 'tenant'),
+                    'storage_engine' => (string)($stored['storage_engine'] ?? 'local'),
+                    'storage_domain' => (string)($stored['storage_domain'] ?? ''),
+                ];
+                // 单视频去水印解析到首个有效视频即停止，避免把封面/头像/音频误当成第二条视频下载。
+                break;
+            } catch (\Throwable $e) {
+                $lastError = $e;
+            }
+        }
+        if ($items === [] && $lastError !== null && count($urls) === 1) {
+            throw $lastError;
+        }
+        return $items;
+    }
+
+    /** @return list<string> */
+    private static function collectVideoCandidateUrls(array $payload): array
+    {
+        $priority = [];
+        $secondary = [];
+        $walk = static function (mixed $node, string $parentKey = '') use (&$walk, &$priority, &$secondary): void {
+            if (is_string($node)) {
+                $val = trim($node);
+                if (!preg_match('#^(?:https?://|data:video/)#i', $val)) {
+                    return;
+                }
+                $key = strtolower(str_replace(['_', '-'], '', $parentKey));
+                $pathExt = strtolower(pathinfo((string)parse_url($val, PHP_URL_PATH), PATHINFO_EXTENSION));
+                if (in_array($pathExt, ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp3', 'wav', 'aac', 'm4a'], true)
+                    || preg_match('/(?:cover|thumb|poster|avatar|image|img|pic|icon|music|audio|bgm)/', $key)) {
+                    return;
+                }
+                if (in_array($pathExt, ['mp4', 'mov', 'webm', 'm4v'], true)
+                    || preg_match('/(?:video|nwm|play|download|media)/', $key)) {
+                    $priority[] = $val;
+                } else {
+                    $secondary[] = $val;
+                }
+                return;
+            }
+            if (!is_array($node)) {
+                return;
+            }
+            foreach ($node as $k => $v) {
+                $nextKey = is_int($k) || ctype_digit((string)$k) ? $parentKey : (string)$k;
+                $walk($v, $nextKey);
+            }
+        };
+        $walk($payload);
+        $collected = AiTaskResultUrlService::collect($payload);
+        foreach ($collected as $u) {
+            $ext = strtolower(pathinfo((string)parse_url($u, PHP_URL_PATH), PATHINFO_EXTENSION));
+            if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp3', 'wav', 'aac', 'm4a'], true)) {
+                $secondary[] = $u;
+            }
+        }
+        return array_values(array_unique(array_merge($priority, $secondary)));
+    }
+
+    /** @return array{title: string, description: string, cover_url: string} */
+    private static function extractMeta(array $data): array
+    {
+        $payload = self::arrayValue($data['data'] ?? []);
+        if (isset($payload['result']) && is_array($payload['result'])) {
+            $payload = $payload['result'];
+        } elseif (isset($data['result']) && is_array($data['result'])) {
+            $payload = $data['result'];
+        }
+        if (isset($payload['data']) && is_array($payload['data'])) {
+            $payload = array_merge($payload, $payload['data']);
+        }
+        $pickStr = static function (array $src, array $keys): string {
+            foreach ($keys as $k) {
+                $v = $src[$k] ?? null;
+                if (is_string($v) && trim($v) !== '') {
+                    return trim($v);
+                }
+            }
+            return '';
+        };
+        $cover = $pickStr($payload, ['cover_url', 'cover', 'origin_cover', 'dynamic_cover', 'poster', 'thumbnail', 'thumbnail_url', 'image_url']);
+        if ($cover === '') {
+            foreach (['cover', 'origin_cover', 'video'] as $nestedKey) {
+                $nested = $payload[$nestedKey] ?? null;
+                if (is_array($nested)) {
+                    $cover = $pickStr($nested, ['cover_url', 'cover', 'url']);
+                    if ($cover === '' && is_array($nested['url_list'] ?? null) && is_string($nested['url_list'][0] ?? null)) {
+                        $cover = trim($nested['url_list'][0]);
+                    }
+                    if ($cover !== '') {
+                        break;
+                    }
+                }
+            }
+        }
+        return [
+            'title' => $pickStr($payload, ['title', 'desc', 'caption']),
+            'description' => $pickStr($payload, ['desc', 'description', 'content']),
+            'cover_url' => preg_match('#^https?://#i', $cover) ? $cover : '',
+        ];
+    }
     private static function request(string $method, string $url, array $payload = [], bool $allowError = false): array { $source = UpdateSourceClient::getSource(); $key = trim((string)($source['active_api_key'] ?? $source['api_key'] ?? $source['license_key'] ?? '')); if ($key === '') throw new Exception('去水印应用 API 暂不可用'); $ch = curl_init(); curl_setopt_array($ch, [CURLOPT_URL => $url, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_TIMEOUT => 120, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $key, 'Accept: application/json', 'Content-Type: application/json'], CURLOPT_SSL_VERIFYPEER => UpdateSourceClient::sslVerify($source), CURLOPT_SSL_VERIFYHOST => UpdateSourceClient::sslVerify($source) ? 2 : 0]); if ($method === 'POST') { curl_setopt($ch, CURLOPT_POST, true); curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)); } $body = curl_exec($ch); $errno = curl_errno($ch); $error = curl_error($ch); $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch); if ($errno) throw new Exception($error ?: '去水印应用网络请求失败'); $data = json_decode((string)$body, true); if ($method === 'POST' && is_array($data)) \app\common\service\open_platform\OpenCallContext::providerFailure($http, (string)$body, self::taskId($data) !== ''); if (!is_array($data)) throw new Exception('去水印应用响应格式错误'); if (!$allowError && ($http >= 400 || isset($data['error']) || (isset($data['code']) && (int)$data['code'] !== 1))) throw new Exception(self::error($data)); return $data; }
     private static function response(array $c): array { $s = self::arrayValue($c['response_summary'] ?? []); $message = trim((string)($c['error_message'] ?? '')); $out = ['status' => (string)$c['run_status'], 'provider_task_id' => (string)$c['upstream_task_id'], 'videos' => (array)($s['videos'] ?? [])]; return $message === '' ? $out : array_merge($out, ['error' => $message, 'error_msg' => $message]); }
     private static function failureResponse(string $id, string $message): array { return ['status' => 'failed', 'provider_task_id' => $id, 'videos' => [], 'error' => $message, 'error_msg' => $message]; }

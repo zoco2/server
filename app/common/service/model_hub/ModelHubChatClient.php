@@ -39,7 +39,7 @@ final class ModelHubChatClient
 
     /**
      * @param list<array{role: string, content: string|list<array>, tool_calls?: array, tool_call_id?: string}> $messages
-     * @param array{tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int} $options
+     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array} $options
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */
     public function completeMessages(
@@ -49,18 +49,26 @@ final class ModelHubChatClient
         bool $allowEmptyReply = false,
         array $options = []
     ): array {
+        $provider = $options['provider'] ?? 'bailian';
+        $thinking = match ($provider) {
+            'ark' => ['thinking' => ['type' => !empty($options['enable_thinking']) ? 'enabled' : 'disabled']]
+                + (!empty($options['enable_thinking']) ? array_intersect_key($options, ['reasoning_effort' => true]) : []),
+            'gemini' => array_intersect_key($options, ['reasoning_effort' => true]),
+            'bailian' => ['enable_thinking' => $options['enable_thinking'] ?? false]
+                + array_intersect_key($options, ['thinking_budget' => true, 'enable_search' => true, 'search_options' => true]),
+            default => throw new InvalidArgumentException('不支持的 Model Hub 对话渠道'),
+        };
         $payload = [
             'model' => $model,
             'messages' => $messages,
             'stream' => false,
             'max_tokens' => $maxOutputTokens,
-            'enable_thinking' => $options['enable_thinking'] ?? false,
-        ] + array_intersect_key($options, ['tools' => true, 'tool_choice' => true, 'temperature' => true, 'thinking_budget' => true]);
+        ] + $thinking + array_intersect_key($options, ['tools' => true, 'tool_choice' => true, 'temperature' => true]);
         $response = Requests::post($this->endpoint, [
             'Authorization' => 'Bearer ' . $this->apiKey,
             'Content-Type' => 'application/json',
             'Accept' => 'application/json',
-            'X-Model-Hub-Provider' => 'bailian',
+            'X-Model-Hub-Provider' => $provider,
         ], json_encode($payload, JSON_THROW_ON_ERROR), [
             'connect_timeout' => 5,
             'timeout' => $options['timeout_seconds'] ?? 30,
@@ -108,13 +116,15 @@ final class ModelHubChatClient
         }
         $receipt = ['status' => 'success', 'result' => $result];
 
-        // 只有上游实报且总量一致的 Token 用量才能结算。
+        // 仅接受网关已与原始回执逐项核对的用量。Helium 的总量可另含推理，直接用实报总数。
         $input = $usage['prompt_tokens'] ?? null;
         $output = $usage['completion_tokens'] ?? null;
         $total = $usage['total_tokens'] ?? null;
         if (($response->headers['x-model-hub-usage-source'] ?? '') === 'upstream'
             && is_int($input) && $input >= 0 && is_int($output) && $output >= 0
-            && is_int($total) && $total > 0 && $total - $input === $output
+            && is_int($total) && $total > 0
+            && ($total - $input === $output
+                || ($provider === 'gemini' && $model === 'gemini-helium' && $input > 0 && $total - $input > $output))
         ) {
             $receipt['usage_units'] = $total;
         }

@@ -15,7 +15,7 @@ use OSS\OssClient;
 use RuntimeException;
 use Throwable;
 
-/** 仅在提交下一段前调用。来源是已授权的上一段分镜任务，调用方不传媒体地址。 */
+/** 从已授权的上一段分镜提取尾帧，或从本地分析视频提取预览封面。 */
 final class MiniDramaTailFrame
 {
     private const TTL = 3600;
@@ -141,15 +141,55 @@ final class MiniDramaTailFrame
         throw new RuntimeException('尾帧提取服务暂不可用，请检查 FFmpeg 配置');
     }
 
-    private static function extract(string $ffmpeg, string $source, string $frame): void
+    /** 从已下载的爆款原片生成临时预览封面。只解码本地文件，不接受远程地址。 */
+    public static function poster(string $video, string $target): void
+    {
+        $source = realpath($video);
+        $directory = realpath(dirname($target));
+        if (!$source || !is_file($source) || is_link($video) || filesize($source) > 134_217_728
+            || !$directory || is_link($target) || realpath($target) === $source) {
+            throw new RuntimeException('视频文件不可用或超过封面提取限制');
+        }
+        $target = $directory . DIRECTORY_SEPARATOR . basename($target);
+        $format = self::videoFormat($source) ?? throw new RuntimeException('不支持从该格式提取封面');
+        // 从前三秒稀疏采样，选取具有代表性的一帧。短片即使只有一帧也能在结尾输出。
+        $filter = "select='not(mod(n,5))',scale=w='min(iw,768)':h='min(ih,768)'"
+            . ':force_original_aspect_ratio=decrease:force_divisible_by=2,thumbnail=12';
+        try {
+            self::run([
+                self::binary(), '-hide_banner', '-loglevel', 'error', '-nostdin', '-xerror', '-y',
+                '-protocol_whitelist', 'file', '-threads', '2', '-filter_threads', '1',
+                '-max_pixels', '16777216', '-max_alloc', '67108864', '-f', $format,
+                ...($format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
+                '-t', '3', '-i', $source, '-map', '0:V:0', '-an', '-sn', '-dn', '-map_metadata', '-1',
+                '-vf', $filter, '-frames:v', '1', '-c:v', 'mjpeg', '-q:v', '3', '-threads', '1',
+                '-f', 'image2pipe', $target,
+            ], microtime(true) + 10);
+            clearstatcache(true, $target);
+            $size = @getimagesize($target);
+            if (!$size || $size[2] !== IMAGETYPE_JPEG || max($size[0], $size[1]) > 768 || filesize($target) > 2 * 1024 * 1024) {
+                throw new RuntimeException('没有提取到可用的视频封面');
+            }
+        } catch (Throwable $error) {
+            @unlink($target);
+            throw $error;
+        }
+    }
+
+    private static function videoFormat(string $source): ?string
     {
         // 只向解码器开放本地视频容器，不允许播放列表、网络协议或外部引用。
         $header = (string)@file_get_contents($source, false, null, 0, 12);
-        $format = match (true) {
+        return match (true) {
             str_starts_with($header, "\x1a\x45\xdf\xa3") => 'matroska',
             in_array(substr($header, 4, 4), ['ftyp', 'moov', 'mdat', 'wide', 'free'], true) => 'mov',
-            default => throw new RuntimeException('上一段视频格式不支持提取尾帧'),
+            default => null,
         };
+    }
+
+    private static function extract(string $ffmpeg, string $source, string $frame): void
+    {
+        $format = self::videoFormat($source) ?? throw new RuntimeException('上一段视频格式不支持提取尾帧');
         $edge = self::MAX_EDGE;
         $scale = "scale=w='min(iw,$edge)':h='min(ih,$edge)':force_original_aspect_ratio=decrease";
         $deadline = microtime(true) + 20;
