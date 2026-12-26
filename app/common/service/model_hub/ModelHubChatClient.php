@@ -86,6 +86,13 @@ final class ModelHubChatClient
         if (is_string($errorCode) && $errorCode !== '') {
             $result['error_code'] = $errorCode;
             $status = (int)$response->status_code;
+            // A local vision gate can refuse the request before dispatch. Never mark
+            // a response with a request identifier or usage as safe for replay.
+            if (!empty($options['remix_vision']) && $status === 503 && $errorCode === 'offline_mode'
+                && $result['model_hub_request_id'] === '' && !isset($body['id']) && !isset($body['request_id'])
+                && !isset($body['usage']) && !isset($body['usage_units']) && !isset($response->headers['x-model-hub-usage-source'])) {
+                $result['offline_rejection'] = true;
+            }
             // 超时、断连及网关故障无法确认上游是否受理。
             $failed = $status >= 400 && $status < 500 && !in_array($status, [408, 499], true);
             return ['status' => $failed ? 'failed' : 'unknown', 'result' => $result];
