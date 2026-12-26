@@ -73,6 +73,7 @@ namespace app\common\service\storage {
 }
 
 namespace {
+    use app\api\controller\FileController;
     use app\api\controller\ViralRemixController;
     use app\common\enum\AdminTerminalEnum;
     use app\common\enum\FileEnum;
@@ -86,6 +87,7 @@ namespace {
     use think\facade\Config;
     use think\facade\Db;
     use think\Model;
+    use think\Validate;
 
     function check(bool $ok, string $message): void
     {
@@ -108,18 +110,31 @@ namespace {
         throw new RuntimeException("Accepted invalid $kind $id for group $group");
     }
 
+    function bindRequest(App $app, array $params, bool $post): void
+    {
+        $request = new Request();
+        if ($post) {
+            $request->withServer(['REQUEST_METHOD' => 'POST'])->withPost($params);
+        } else {
+            $request->withServer(['REQUEST_METHOD' => 'GET'])->withGet($params);
+        }
+        $request->tenantId = 3;
+        $request->userId = 8;
+        $request->userInfo = ['tenant_id' => 3, 'user_id' => 8];
+        $app->instance('request', $request);
+    }
+
+    function materialRequest(App $app, int $id, array $extra = [], bool $post = false): array
+    {
+        bindRequest($app, $extra + ['owner_id' => 8, 'tenant_id' => 3, 'file_id' => $id], $post);
+        return (new ViralRemixController($app))->sourceMaterial()->getData();
+    }
+
     function resultRequest(App $app, int $id, ?int $group = null, array $extra = []): array
     {
         $params = $extra + ['owner_id' => 8, 'tenant_id' => 3, 'kind' => 'result', 'task_id' => $id];
-        $request = new Request();
-        if ($group === null) {
-            $request->withServer(['REQUEST_METHOD' => 'GET'])->withGet($params);
-        } else {
-            $request->withServer(['REQUEST_METHOD' => 'POST'])->withPost($params + ['work_group_id' => $group]);
-        }
-        $request->tenantId = 3;
-        $request->userInfo = ['tenant_id' => 3, 'user_id' => 8];
-        $app->instance('request', $request);
+        if ($group !== null) $params['work_group_id'] = $group;
+        bindRequest($app, $params, $group !== null);
         $controller = new ViralRemixController($app);
         return ($group === null ? $controller->libraryVideo() : $controller->saveVideo())->getData();
     }
@@ -137,11 +152,12 @@ namespace {
     ]]], 'cache');
     Model::setDb($app->make('db'));
     Model::maker(static fn(Model $model) => $model->setDateFormat('Y-m-d H:i:s'));
+    Validate::maker(static fn(Validate $validate) => $validate->setRequest(request()));
 
     // Keep the fixture column names aligned with the installer.
     $schema = file_get_contents($root . '/public/install/db/like.sql');
     $schema .= file_get_contents($root . '/upgrade/20261128_model_hub_call.sql');
-    foreach (['tenant_file', 'smart_edit_task', 'user_asset_state', 'work_group', 'work_item', 'model_hub_call'] as $table) {
+    foreach (['tenant_file', 'user_file_cate', 'smart_edit_task', 'user_asset_state', 'work_group', 'work_item', 'model_hub_call'] as $table) {
         $pattern = '/CREATE TABLE (?:IF NOT EXISTS )?`la_' . $table . '`\s*\((.*?)\)\s*ENGINE/is';
         check((bool)preg_match($pattern, $schema, $match), "Missing installation table $table");
         preg_match_all('/^\s*`(\w+)`\s+(\w+)/m', $match[1], $columns, PREG_SET_ORDER);
@@ -159,6 +175,8 @@ namespace {
     Db::execute("INSERT INTO la_tenant VALUES (3, 0, 'test', NULL)");
     request()->tenantId = 3;
     request()->source = AdminTerminalEnum::USER;
+    Db::execute("INSERT INTO la_user_file_cate (id, tenant_id, user_id, type) VALUES
+        (17, 3, 8, 20), (18, 3, 8, 30), (19, 3, 9, 20)");
     Db::execute("INSERT INTO la_work_group (id, tenant_id, user_id, type, delete_time) VALUES
         (10, 3, 8, 'video', NULL), (11, 3, 9, 'video', NULL), (12, 4, 8, 'video', NULL),
         (13, 3, 8, 'copy', NULL), (14, 3, 8, 'video', 500), (15, 3, 8, 'video', NULL)");
@@ -170,6 +188,8 @@ namespace {
         11 => ['upload_origin' => ''],
         12 => ['upload_origin' => 'finished', 'source_id' => 9, 'uri' => 'uploads/video/1.mp4'],
         13 => ['upload_origin' => 'finished', 'tenant_id' => 4, 'uri' => 'uploads/video/1.mp4'],
+        14 => ['type' => FileEnum::FILE_TYPE, 'uri' => 'uploads/video/legacy.WEBM', 'cid' => 0],
+        15 => ['type' => FileEnum::FILE_TYPE, 'uri' => 'uploads/file/book.pdf'],
     ] as $id => $changes) {
         Db::name('tenant_file')->insert($changes + [
             'id' => $id, 'tenant_id' => 3, 'source' => FileEnum::SOURCE_USER, 'source_id' => 8, 'cid' => 17,
@@ -199,7 +219,31 @@ namespace {
     Db::name('work_item')->insert([
         'tenant_id' => 3, 'user_id' => 8, 'type' => 'video', 'source_ref' => 'smart_edit:task:2', 'group_id' => 10,
     ]);
+    $writes = $pdo->query('SELECT total_changes()')->fetchColumn();
+    check(materialRequest($app, 1)['data'] === ['file_id' => 1, 'cid' => 17, 'type' => 20], 'Wrong video folder');
+    check(materialRequest($app, 14)['data'] === ['file_id' => 14, 'cid' => 0, 'type' => 30], 'Wrong legacy WebM type');
+    foreach ([0, 4, 5, 6, 7, 8, 9, 10, 11, 15, 999] as $id) {
+        check(materialRequest($app, $id)['code'] === 0, "Unexpected access to material $id");
+    }
+    check(materialRequest($app, 1, ['owner_id' => 9])['code'] === 0, 'Accepted wrong account');
+    check(materialRequest($app, 1, ['tenant_id' => 4])['code'] === 0, 'Accepted wrong tenant');
+    check(materialRequest($app, 1, post: true)['code'] === 0, 'Accepted a material POST');
+    check($pdo->query('SELECT total_changes()')->fetchColumn() === $writes, 'Material lookup changed data');
+
     $originals = Db::name('tenant_file')->order('id')->select()->toArray();
+    foreach ([18, 19] as $cid) {
+        bindRequest($app, ['ids' => [1], 'cid' => $cid], true);
+        check((new FileController($app))->move()->getData()['code'] === 0, "Accepted invalid folder $cid");
+    }
+    foreach ([[1, 0], [1, 17], [14, 18], [14, 0]] as [$id, $cid]) {
+        bindRequest($app, ['ids' => [$id], 'cid' => $cid], true);
+        check((new FileController($app))->move()->getData()['code'] === 1, "Could not move material $id to folder $cid");
+        check(materialRequest($app, $id)['data']['cid'] === $cid, 'Material lookup missed a folder change');
+    }
+    check(Db::name('tenant_file')->order('id')->select()->toArray() === $originals && Db::name('work_item')->count() === 1,
+        'Moving materials changed files or created finished videos');
+    echo "PASS remix material lookup, ownership, visibility, and folder moves\n";
+
     $tasks = Db::name('smart_edit_task')->order('id')->select()->toArray();
     check(Assets::visibleAsset(3, 8, 'upload:result:1') !== null, 'Fixture source is missing');
     check(Assets::visibleGroupVideo(3, 8, 'smart_edit:task:1') !== null, 'Fixture merge is missing');
@@ -222,6 +266,7 @@ namespace {
         check((bool)preg_match('/^upload:result:([1-9]\d*)$/D', $ref, $match), 'Invalid finished upload reference');
         $file = Db::name('tenant_file')->where('id', (int)$match[1])->find();
         check($file && $file['upload_origin'] === 'finished', 'Source did not produce a finished file');
+        check(materialRequest($app, (int)$match[1])['code'] === 0, 'Finished video reported as source material');
         foreach (['tenant_id', 'source', 'source_id', 'type', 'uri', 'storage_scope', 'storage_engine', 'storage_domain'] as $key) {
             check($file[$key] === $originals[$id - 1][$key], "Lost original $key");
         }

@@ -17,6 +17,18 @@ use think\facade\Db;
 
 final class RemixLibraryService
 {
+    private static function owner(int $tenant, int $user): array
+    {
+        return ['tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user];
+    }
+
+    /** 原视频在导入时已进入素材库，直接读取现有文件的分组。 */
+    public static function sourceMaterial(int $tenant, int $user, int $id): array
+    {
+        $file = self::source(self::owner($tenant, $user), $id);
+        return ['file_id' => (int)$file['id'], 'cid' => (int)$file['cid'], 'type' => (int)$file['type']];
+    }
+
     /** null 只查归档状态。分组 0 是成片库的默认分组。 */
     public static function video(int $tenant, int $user, string $kind, int $id, ?int $groupId = null, string $videoId = ''): array
     {
@@ -32,7 +44,7 @@ final class RemixLibraryService
             return self::entry($scope, 'smart_edit:task:' . $id);
         }
 
-        $owner = ['tenant_id' => $tenant, 'source' => FileEnum::SOURCE_USER, 'source_id' => $user];
+        $owner = self::owner($tenant, $user);
         $finished = $owner + ['upload_origin' => 'finished'];
         if ($kind === 'source') {
             $source = self::source($owner, $id);

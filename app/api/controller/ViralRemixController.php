@@ -120,6 +120,13 @@ final class ViralRemixController extends BaseApiController
         return CanvasVideoService::ownedCall($this->id('task_id'), $this->userId, $target);
     }
 
+    public function sourceMaterial()
+    {
+        return $this->respond(fn() => RemixLibraryService::sourceMaterial(
+            $this->tenant(), $this->userId, $this->id('file_id')
+        ));
+    }
+
     public function libraryVideo()
     {
         return $this->respond(fn() => $this->libraryEntry(null));
