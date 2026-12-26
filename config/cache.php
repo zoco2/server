@@ -27,7 +27,7 @@ return [
         // redis缓存
         'redis'  =>  [
             // 驱动方式
-            'type'   => \app\common\cache\PrefixedRedis::class,
+            'type'   => 'redis',
             // 服务器地址
             'host'   => env('cache.host','like-redis'),
             // 端口
