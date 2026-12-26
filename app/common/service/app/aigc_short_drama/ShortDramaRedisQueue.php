@@ -20,7 +20,7 @@ class ShortDramaRedisQueue
             if (!$redis->connect($host, $port, 2.0)) return null;
             $password = (string)env('short_drama.redis_password', env('cache.password', ''));
             if ($password !== '') $redis->auth($password);
-            $prefix = (string)env('short_drama.redis_prefix', 'la:');
+            $prefix = (string)env('short_drama.redis_prefix', env('cache.prefix', 'la:'));
             $redis->setOption(\Redis::OPT_PREFIX, $prefix);
             // Local all-in-one deployments expose Redis on loopback while the
             // shared cache default may still say like-redis.

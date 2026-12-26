@@ -27,7 +27,7 @@ return [
         // redis缓存
         'redis'  =>  [
             // 驱动方式
-            'type'   => 'redis',
+            'type'   => \app\common\cache\PrefixedRedis::class,
             // 服务器地址
             'host'   => env('cache.host','like-redis'),
             // 端口
@@ -35,7 +35,7 @@ return [
             // 密码
             'password' => env('cache.password', ''),
             // 缓存前缀
-            'prefix' => 'la:',
+            'prefix' => env('cache.prefix', 'la:'),
         ],
     ],
 ];
