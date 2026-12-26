@@ -169,7 +169,7 @@ final class MicroVideoSubtitles
     }
 
     /** Group provider character/word timestamps without inventing timing from the script. */
-    public static function cues(array $result,float $duration): array
+    public static function cues(array $result,float $duration,bool $sentencesOnly = false): array
     {
         if(trim((string)($result['text']??''))==='')return [];
         $cues=[];$current=null;$previous=0.;
@@ -179,7 +179,8 @@ final class MicroVideoSubtitles
             if(!is_numeric($start)||!is_numeric($end)||!is_finite((float)$start)||!is_finite((float)$end)||$start<0||$end<=$start||$start<$previous-0.05||$end>$duration+0.5)throw new RuntimeException('字幕时间戳无效，原片和识别结果已保留');
             $start=max((float)$start,$previous);$end=min((float)$end,$duration);
             if($end<=$start)throw new RuntimeException('字幕时间戳超出成片时长');
-            if($current && ($start-$current['end']>0.6||$end-$current['start']>4||mb_strlen($current['text'].$text)>20)){$cues[]=$current;$current=null;}
+            // Display line wrapping must not create artificial speech breaks for remix cuts.
+            if($current && ($start-$current['end']>0.6||(!$sentencesOnly && ($end-$current['start']>4||mb_strlen($current['text'].$text)>20)))){$cues[]=$current;$current=null;}
             if(!$current)$current=['start'=>$start,'end'=>$end,'text'=>$text];
             else{$current['text'].=$text;$current['end']=$end;}
             if(preg_match('/[。！？!?；;]$/u',$text)){$cues[]=$current;$current=null;}
@@ -219,7 +220,7 @@ final class MicroVideoSubtitles
         if(!rename($temp,$path))throw new RuntimeException('字幕回执保存失败');
     }
 
-    private static function request(string $url,string $key,string $audio,array $source): array
+    public static function request(string $url,string $key,string $audio,array $source): array
     {
         $ch=curl_init($url);$body='';
         curl_setopt_array($ch,[CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>['audio'=>new \CURLFile($audio,'audio/wav','speech.wav'),'ignore_timestamps'=>'0'],CURLOPT_CONNECTTIMEOUT=>15,CURLOPT_TIMEOUT=>180,CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$key,'Accept: application/json'],CURLOPT_SSL_VERIFYPEER=>UpdateSourceClient::sslVerify($source),CURLOPT_SSL_VERIFYHOST=>UpdateSourceClient::sslVerify($source)?2:0,CURLOPT_FOLLOWLOCATION=>false,CURLOPT_WRITEFUNCTION=>static function($ch,$part)use(&$body){if(strlen($body)+strlen($part)>2097152)return 0;$body.=$part;return strlen($part);}]);

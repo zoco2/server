@@ -163,7 +163,9 @@ class MarketTextModelRuntimeService
 
     private static function preserveUncertainSubmission(bool $tenantAdmin,string $action,array $params,string $message,bool $operatorProbe=false): bool
     {
-        if (($params['source_app_code'] ?? '') === 'aigc_micro_video' && !empty($params['_micro_video_preserve_uncertain'])) {
+        if ((($params['source_app_code'] ?? '') === 'aigc_micro_video' && !empty($params['_micro_video_preserve_uncertain']))
+            || (($params['source_app_code'] ?? '') === 'viral_remix' && $action === 'remix_describe'
+                && ($params['business_table'] ?? '') === 'tenant_file')) {
             return \app\common\service\app\aigc_micro_video\MicroVideoSubmission::ambiguous($message);
         }
         return $tenantAdmin&&($action==='decoration_agent_text'||$operatorProbe)
@@ -1161,6 +1163,7 @@ class MarketTextModelRuntimeService
     {
         $appName = match ($appCode) {
             'aigc_canvas' => 'infinite_canvas',
+            'viral_remix' => 'viral_remix',
             'aigc_llm' => 'aigc_chat',
             'geo' => 'geo',
             default => 'short_drama',

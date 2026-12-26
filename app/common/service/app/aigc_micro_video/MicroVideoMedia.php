@@ -249,6 +249,27 @@ final class MicroVideoMedia
         } finally { self::cleanup($workspace); }
     }
 
+    /** Extract only an owned original. No rendering, fonts or billing required. */
+    public static function withSpeechAudio(int $tenant, int $user, string $uri, callable $handler): array
+    {
+        $uri = self::canonicalUri($uri);
+        $file = self::ownedFile($tenant, $user, $uri, FileEnum::VIDEO_TYPE);
+        $storage = self::storage($file, $tenant);
+        $workspace = self::workspace();
+        try {
+            $input = $workspace . '/original.mp4';
+            $audio = $workspace . '/speech.wav';
+            self::materialize($storage['storage_engine'] === 'local' ? $uri : self::managedUrl($uri, $storage, $tenant), $input, $tenant, $user);
+            $probe = self::probe($input);
+            if (!$probe['has_audio']) throw new \InvalidArgumentException('原片没有音轨，无需识别台词。');
+            if ($probe['duration'] > 900.05) throw new \InvalidArgumentException('原片超过 15 分钟，请先缩短。');
+            self::extractSubtitleAudio($input, $audio);
+            return $handler($audio, $probe['duration']);
+        } finally {
+            self::cleanup($workspace);
+        }
+    }
+
     private static function extractSubtitleAudio(string $input,string $output): void
     {
         self::run([self::binary('ffmpeg'),'-v','error','-nostdin','-y','-protocol_whitelist','file','-i',$input,'-vn','-map','0:a:0','-ac','1','-ar','16000','-c:a','pcm_s16le','-threads','1',$output],180);

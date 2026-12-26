@@ -619,6 +619,17 @@ class SmartEditService
         self::dispatch($task->refresh());
     }
 
+    private static function shouldSubmitRemixInline(int $tenantId, int $userId, array $params): bool
+    {
+        if (config('mns.remix_inline') !== true || $tenantId !== (int)request()->tenantId) {
+            return false;
+        }
+        $ref = (string)($params['reference_id'] ?? '');
+        return self::remixMergeNumber($tenantId, $userId, $params) !== null
+            || (($params['subtitle_mode'] ?? '') === 'AI_ASR'
+                && preg_match('/\Aviral-remix:result:(?:merge-)?[1-9]\d*\z/', $ref));
+    }
+
     /** 调用方已提交建任务与预占的事务。 */
     public static function dispatch(SmartEditTask $task): void
     {
@@ -626,9 +637,15 @@ class SmartEditService
         $params = (array)$task['params_json'];
         $clipIndex = empty($params['model_hub_video_ids']) ? null : (int)($params['next_model_hub_clip'] ?? 0);
         try {
-            SmartEditSubmitJob::dispatch([
+            $payload = [
                 'task_ids' => [(int)$task['id']], 'billing_attempt' => SmartEditBillingService::attempt($task),
-            ] + ($clipIndex === null ? [] : ['model_hub_clip_index' => $clipIndex]), 0, '', $tenantId);
+            ] + ($clipIndex === null ? [] : ['model_hub_clip_index' => $clipIndex]);
+            if ($clipIndex === null && self::shouldSubmitRemixInline($tenantId, (int)$task['user_id'], $params)) {
+                // 在投递前选定唯一提交路径。本机没有队列消费者，提交失败直接结算退款，等待用户重试。
+                (new SmartEditSubmitJob($payload + ['attempt' => SmartEditSubmitJob::MAX_ATTEMPTS - 1]))->handle();
+                return;
+            }
+            SmartEditSubmitJob::dispatch($payload, 0, '', $tenantId);
             Log::channel('mns')->info('[smart_edit] submit dispatched task=' . $task['task_no'] . ' id=' . (int)$task['id']);
         } catch (\Throwable $e) {
             Log::channel('mns')->error('[smart_edit] 投递失败 task=' . $task['task_no'] . ' ' . $e->getMessage());

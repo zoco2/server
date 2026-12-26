@@ -39,7 +39,7 @@ final class ModelHubChatClient
 
     /**
      * @param list<array{role: string, content: string|list<array>, tool_calls?: array, tool_call_id?: string}> $messages
-     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array} $options
+     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array, remix_vision?: bool} $options
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */
     public function completeMessages(
@@ -69,7 +69,7 @@ final class ModelHubChatClient
             'Content-Type' => 'application/json',
             'Accept' => 'application/json',
             'X-Model-Hub-Provider' => $provider,
-        ], json_encode($payload, JSON_THROW_ON_ERROR), [
+        ] + (!empty($options['remix_vision']) ? ['X-Remix-Vision' => '1'] : []), json_encode($payload, JSON_THROW_ON_ERROR), [
             'connect_timeout' => 5,
             'timeout' => $options['timeout_seconds'] ?? 30,
             'follow_redirects' => false,
@@ -86,6 +86,13 @@ final class ModelHubChatClient
         if (is_string($errorCode) && $errorCode !== '') {
             $result['error_code'] = $errorCode;
             $status = (int)$response->status_code;
+            // A local vision gate can refuse the request before dispatch. Never mark
+            // a response with a request identifier or usage as safe for replay.
+            if (!empty($options['remix_vision']) && $status === 503 && $errorCode === 'offline_mode'
+                && $result['model_hub_request_id'] === '' && !isset($body['id']) && !isset($body['request_id'])
+                && !isset($body['usage']) && !isset($body['usage_units']) && !isset($response->headers['x-model-hub-usage-source'])) {
+                $result['offline_rejection'] = true;
+            }
             // 超时、断连及网关故障无法确认上游是否受理。
             $failed = $status >= 400 && $status < 500 && !in_array($status, [408, 499], true);
             return ['status' => $failed ? 'failed' : 'unknown', 'result' => $result];
