@@ -35,7 +35,7 @@ return [
             // 密码
             'password' => env('cache.password', ''),
             // 缓存前缀
-            'prefix' => 'la:',
+            'prefix' => env('cache.prefix', 'la:'),
         ],
     ],
 ];
