@@ -63,7 +63,12 @@ final class RemixStoryboardService
         return $file;
     }
 
-    private static function url(array $file): string
+    public static function ownedVideo(int $tenant, int $user, int $file, bool $lock = false): array
+    {
+        return self::source(self::owner($tenant, $user, $file), $lock);
+    }
+
+    public static function videoUrl(array $file): string
     {
         if (($file['storage_engine'] ?? '') !== 'local') {
             $url = FileService::getFileUrlByStorage((string)$file['uri'], (string)$file['storage_scope'],
@@ -111,7 +116,7 @@ final class RemixStoryboardService
         $key = $scope + ['idempotency_key'=>sha1(json_encode([$scope, $input], JSON_THROW_ON_ERROR))];
         $prior = AiAppTask::where($key)->find();
         if ($cached = self::existing($prior)) return $cached;
-        $url = self::url($source);
+        $url = self::videoUrl($source);
         $hub = RemixPromptClient::configured();
         $pricing = $hub->pricing();
         if (!$submit) {
