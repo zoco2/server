@@ -41,6 +41,9 @@ class UserController extends BaseApiController
     public function center()
     {
         $data = UserLogic::center($this->userInfo);
+        $data['assistant_enabled'] = !\app\common\service\tenant\MerchantImpersonationService::isToken(
+            (string)$this->request->header('token')
+        ) && \app\api\logic\assistant\Availability::enabled((int)($this->userInfo['tenant_id'] ?? 0));
         return $this->success('', $data);
     }
 

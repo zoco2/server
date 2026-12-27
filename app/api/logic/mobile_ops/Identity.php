@@ -289,6 +289,7 @@ final class Identity
             'job' => $s->member['job'] ?? '品牌管理员',
             'phone' => Scope::mask($s->member['phone'] ?? ''),
             'ai' => $s->ai,
+            'assistantEnabled' => \app\api\logic\assistant\Availability::enabled($s->tenant),
             'bound' => $s->member['bound'] ?? false,
             'storeId' => $s->storeId,
             'hasPassword' => !empty($s->member['secret_hash']),

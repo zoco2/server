@@ -82,6 +82,9 @@ final class MobileOpsController extends BaseApiController
             $dir = new Directory($s);
             return $this->data(
                 match ($op) {
+                    'assistant' => (new \app\api\logic\assistant\Conversation(
+                        new \app\api\logic\assistant\Actor($tenant, $s->user, $s),
+                    ))->run($v),
                     'profile' => ['me' => $auth->profile($s), 'stores' => $dir->stores()],
                     'metrics' => (new Tasks($s))->metrics(),
                     'brands' => $auth->brands($s),

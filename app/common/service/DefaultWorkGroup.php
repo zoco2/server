@@ -27,11 +27,17 @@ final class DefaultWorkGroup
         if ($groupId === false) {
             throw new \InvalidArgumentException('成片组无效');
         }
+        return self::createTextItemInGroup($type, (int)$request->tenantId, $userId, $groupId, $create);
+    }
+
+    /** 内部审批后的操作显式传入已确认的分组，不能再从请求中读取 work_group_id。 */
+    public static function createTextItemInGroup(string $type, int $tenantId, int $userId, int $groupId, callable $create)
+    {
         if ($groupId === 0) {
             return $create();
         }
 
-        $scope = ['tenant_id' => (int)$request->tenantId, 'user_id' => $userId, 'type' => $type];
+        $scope = ['tenant_id' => $tenantId, 'user_id' => $userId, 'type' => $type];
         return Db::transaction(static function () use ($scope, $groupId, $create) {
             $group = Db::name('work_group')->where($scope)->where('id', $groupId)
                 ->whereNull('delete_time')->lock(true)->find();
