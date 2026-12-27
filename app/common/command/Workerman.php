@@ -57,6 +57,7 @@ class Workerman extends Command
             ->addArgument('action', Argument::OPTIONAL, 'start|stop|restart|reload|status|connections', 'start')
             ->addOption('daemon', 'd', Option::VALUE_NONE, '以守护进程运行')
             ->addOption('queue', null, Option::VALUE_OPTIONAL, '队列名，默认取 mns.default_queue', '')
+            ->addOption('mobile-only', null, Option::VALUE_NONE, '仅运行经营台视频合成与模型对账，使用独立进程文件')
             ->setDescription('MNS 队列常驻消费者');
     }
 
@@ -84,17 +85,27 @@ class Workerman extends Command
         // 未配置独立队列的本地工作台仍需要数据库队列和智能剪辑轮询。
         $localOnly = $development && !$override && !config('mns.endpoint')
             && !config('mns.access_key_id') && !config('mns.access_key_secret');
-        if (in_array($action, ['start', 'restart'], true) && !$localOnly) {
+        $mobileOnly = (bool)$input->getOption('mobile-only');
+        if (!$mobileOnly && in_array($action, ['start', 'restart'], true) && !$localOnly) {
             LightMqService::assertQueue($queue);
         }
 
-        $logDir = app()->getRootPath() . 'runtime/log/workerman/';
+        $logDir = $mobileOnly ? app()->getRuntimePath() . 'log/mobile-movie/' : app()->getRootPath() . 'runtime/log/workerman/';
         if (!is_dir($logDir)) {
             mkdir($logDir, 0755, true);
         }
         Worker::$logFile = $logDir . 'workerman.log';
         Worker::$stdoutFile = $logDir . 'stdout.log';
         Worker::$pidFile = $logDir . 'workerman.pid';
+
+        if ($mobileOnly || env('mobile_ops.worker', false)) {
+            self::registerTaskWorker('mobile-movie', static fn() => \app\api\logic\mobile_ops\MovieWorker::work());
+        }
+        if ($mobileOnly) {
+            Worker::$statusFile = $logDir . 'workerman.status';
+            Worker::runAll();
+            return 0;
+        }
 
         $worker = new Worker();
         $worker->name = $localOnly ? 'smart-edit-poller' : 'mns-consumer';

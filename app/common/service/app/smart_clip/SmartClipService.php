@@ -20,6 +20,7 @@ class SmartClipService
     public const API_REALMAN = 'realman_broadcast';
     public const API_MATERIAL = 'broadcast_mixcut';
     public const API_NEWS = 'news_mixcut';
+    public const SOURCE_MOBILE_AVATAR = 'mobile_avatar';
     public const SOURCE_AUTO_PIC_LIPSYNC = 'aigc_pic_lipsync_auto_clip';
     public const SOURCE_VIDEO_EDIT_FONT_TEMPLATE = 'video_edit_font_template';
 
@@ -823,7 +824,7 @@ class SmartClipService
             ->where('title', $payload['title'])
             ->where('create_time', '>=', time() - self::DUPLICATE_WINDOW_SECONDS)
             ->whereNotIn('status', ['failed', 'canceled']);
-        $taskSources = [self::SOURCE_AUTO_PIC_LIPSYNC, self::SOURCE_VIDEO_EDIT_FONT_TEMPLATE];
+        $taskSources = [self::SOURCE_AUTO_PIC_LIPSYNC, self::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, self::SOURCE_MOBILE_AVATAR];
         if (in_array($payload['source_app'], $taskSources, true)) {
             $query->where('source_app', $payload['source_app'])
                 ->where('source_result_id', $payload['source_result_id']);
