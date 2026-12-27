@@ -5,9 +5,7 @@ use app\common\enum\FileEnum;
 use app\common\model\file\TenantFile;
 use app\common\model\file\UserFileCate;
 use app\common\service\ai\AiTaskRecordService;
-use app\common\service\app\AppAccessService;
 use app\common\service\app\AppRegistryService;
-use app\common\service\membership\MembershipService;
 use think\facade\Db;
 use InvalidArgumentException;
 
@@ -114,12 +112,10 @@ final class WorkspaceAssetService
         }
         // 与应用列表相同的租户开通和用户会员校验，整批共享开通列表与会员状态。
         $requested = array_intersect_key(self::SOURCES, array_flip($sources));
-        $enabled = array_intersect($requested, AppAccessService::enabledTenantAppCodes($tenant));
-        $restricted = MembershipService::appsRequiringMembership($tenant, array_values($enabled));
-        $memberApps = $restricted ? MembershipService::status($tenant, $user)['member_apps'] : [];
+        $enabled = WorkspaceCapabilities::allowed($tenant, $user, $requested);
         $pages = [];
         foreach ($requested as $source => $app) {
-            if (!isset($enabled[$source]) || (in_array($app, $restricted, true) && !in_array($app, $memberApps, true))) {
+            if (!isset($enabled[$source])) {
                 // 客户端会固定请求部分基础工具，未开通的来源不应触发整页重试。
                 $pages[$source] = ['lists' => [], 'has_more' => false];
                 continue;
@@ -132,6 +128,24 @@ final class WorkspaceAssetService
             }
         }
         return ['pages' => $pages];
+    }
+
+    /** 作品库只组合已授权的固定来源。应用编码和数据表前缀来自服务端白名单。 */
+    public static function resultSources(int $tenant, int $user): array
+    {
+        $sources = [];
+        foreach (WorkspaceCapabilities::allowed($tenant, $user, self::SOURCES) as $source => $app) {
+            $sources[$source] = [
+                'app' => $app,
+                'kind' => match (true) {
+                    in_array($source, ['short_drama', 'canvas'], true) => 'mixed',
+                    in_array($source, ['music', 'music_cover'], true) => 'audio',
+                    in_array($source, self::VIDEO_RESULTS, true) => 'video',
+                    default => 'image',
+                },
+            ];
+        }
+        return $sources;
     }
 
     private static function taskPage(int $tenant, int $user, string $source, int $page): array
@@ -635,6 +649,31 @@ final class WorkspaceAssetService
     {
         $source = array_search($app, self::SOURCES, true);
         return $source === false ? null : $source;
+    }
+
+    /** 一次检查整页作品。与 isFileVisible 相同，任一同源记录被删除或隐藏时不显示该文件。 */
+    public static function visibleFinishedImages(int $tenant, int $user, array $ids): array
+    {
+        if (!$ids) return [];
+        self::identity($tenant, $user);
+        $match = 'a.tenant_id=f.tenant_id AND a.source=f.source AND a.source_id=f.source_id AND a.uri=f.uri'
+            . ' AND a.storage_scope <=> f.storage_scope AND a.storage_engine <=> f.storage_engine'
+            . ' AND a.storage_domain <=> f.storage_domain';
+        $rows = Db::name('tenant_file')->alias('f')
+            ->join('tenant_file a', $match)
+            ->leftJoin(self::TABLE . ' s', "s.tenant_id=a.tenant_id AND s.user_id=a.source_id AND s.asset_ref=CONCAT('upload:result:',a.id)")
+            ->where(['f.tenant_id' => $tenant, 'f.source_id' => $user, 'f.source' => FileEnum::SOURCE_USER,
+                'f.type' => FileEnum::IMAGE_TYPE, 'f.upload_origin' => 'finished'])
+            ->whereIn('f.id', $ids)->whereNull('f.delete_time')
+            ->field('f.id,f.uri,f.storage_scope,f.storage_engine,f.storage_domain,a.delete_time,s.trashed_at,s.hidden_at')
+            ->select();
+        $visible = $blocked = [];
+        foreach ($rows as $row) {
+            $id = (int)$row['id'];
+            if ($row['delete_time'] || $row['trashed_at'] || $row['hidden_at']) $blocked[$id] = true;
+            $visible[$id] = $row;
+        }
+        return array_diff_key($visible, $blocked);
     }
 
     public static function isFileVisible(int $tenant, int $user, array $file): bool

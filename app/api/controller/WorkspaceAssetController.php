@@ -1,7 +1,10 @@
 <?php
 namespace app\api\controller;
 
+use app\api\controller\concern\ReadsWorkspaceLibrary;
 use app\api\logic\file\FileLogic;
+use app\common\service\WorkspaceCapabilities;
+use app\common\service\WorkspaceLibrary;
 use app\common\service\WorkspaceAssetService;
 use app\common\service\WorkspaceSmartEditAssetService;
 use app\common\service\storage\StorageConfigService;
@@ -12,6 +15,18 @@ use InvalidArgumentException;
 /** Shared account asset library, independent of any single installed AI app. */
 class WorkspaceAssetController extends BaseApiController
 {
+    use ReadsWorkspaceLibrary;
+
+    public function capabilities()
+    {
+        return $this->readLibrary([WorkspaceCapabilities::class, 'read']);
+    }
+
+    public function feed()
+    {
+        return $this->readLibrary([WorkspaceLibrary::class, 'feed']);
+    }
+
     public function canvas() { return $this->respond(fn($t, $u) => \app\common\service\WorkspaceCanvasAssetService::lists($t, $u, (int)$this->request->get('page_no', 1), (string)$this->request->get('kind', 'task'))); }
     public function smartEdit()
     {

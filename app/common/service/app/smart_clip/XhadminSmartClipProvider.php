@@ -23,6 +23,17 @@ class XhadminSmartClipProvider implements SmartClipProviderInterface
     private const TEMPLATE_DETAIL_PATH = '/api/v1/apps/smart_clip/template_detail';
     private const TASK_PATH = '/api/v1/tasks/{task_id}';
 
+    /** 与实际读取模板共用渠道校验，不发起远程调用，也不返回渠道信息。 */
+    public function templatesConfigured(): bool
+    {
+        try {
+            $this->resolveConfig([]);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
     public function templateLists(string $scene, array $params = []): array
     {
         $config = $this->resolveConfig([]);
