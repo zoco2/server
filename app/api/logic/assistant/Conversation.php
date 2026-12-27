@@ -51,16 +51,28 @@ final class Conversation
                     $p->where('state', 'pending')->where('expires_at', '>', time());
                 });
             });
-        $threads = $this->threads();
-        if (($input['pending'] ?? false) === true) {
-            $threads->whereIn('id', Db::raw((clone $pending)->field('thread_id')->buildSql()));
+        $waiting = ($input['pending'] ?? false) === true;
+        // 手机确认页按操作分页。即使预览早于最近 24 条对话也能直接找到，且不下发执行快照。
+        $queue = $this->actor->mobile && $waiting && ($input['queue'] ?? false) === true;
+        if ($queue) {
+            $query = (clone $pending)->field('id,thread_id,state,expires_at,answer,question,feedback,created_at')
+                ->order('id desc');
+        } else {
+            $query = $this->threads()->field('id,title,updated_at')->order('updated_at desc,id desc');
+            if ($waiting) {
+                $query->whereIn('id', Db::raw((clone $pending)->field('thread_id')->buildSql()));
+            }
         }
-        $rows = $threads->field('id,title,updated_at')->order('updated_at desc,id desc')
-            ->limit(($page - 1) * self::PAGE, self::PAGE + 1)->select()->toArray();
+        $rows = $query->limit(($page - 1) * self::PAGE, self::PAGE + 1)->select()->toArray();
         $guides = new Guides($this->actor);
         $ai = Writing::available($this->actor);
-        return [
-            'threads' => array_map([self::class, 'header'], array_slice($rows, 0, self::PAGE)),
+        $top = array_slice($rows, 0, self::PAGE);
+        $extra = $this->actor->mobile ? ['serverTime' => time()] : [];
+        if ($queue) {
+            $extra['queue'] = array_map([self::class, 'present'], $top);
+        }
+        return $extra + [
+            'threads' => $queue ? [] : array_map([self::class, 'header'], $top),
             'more' => count($rows) > self::PAGE,
             'pending' => $pending->count(),
             'guides' => $guides->menu(),

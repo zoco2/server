@@ -34,7 +34,7 @@ final class PcLibrary
 
     public function run(string $op, array $v): array
     {
-        Problem::allow($this->s->role === 'brand', '仅品牌账号可以读取 PC 账号资料');
+        Problem::allow($this->s->role === 'brand', '仅品牌账号可以读取这些素材');
         if (in_array($op, ['pcSpeechList', 'pcSpeechPreview'], true)) {
             return $this->speech($op, $v);
         }
@@ -51,25 +51,11 @@ final class PcLibrary
         }
         $type = Problem::text($v, 'kind', 16, '资料分类');
         Problem::need(isset(self::FIELDS[$type]), '不支持此资料分类');
-        $q = $this->query($type);
+        $search = $op === 'pcBrowse' ? Problem::text($v, 'search', 60, '搜索', false) : '';
+        $q = $this->materials($type, $search);
         [, $name, $fields] = self::FIELDS[$type];
         $q->field('id,update_time,' . ($name === 'id' ? '' : $name . ',') . $fields);
         if ($op === 'pcBrowse') {
-            $search = Problem::text($v, 'search', 60, '搜索', false);
-            if ($search !== '') {
-                if ($name === 'id') {
-                    $q->where(function ($match) use ($search) {
-                        $match->whereIn('task_id', function ($task) use ($search) {
-                            $this->liveAvatars($task)->whereLike('title', '%' . addcslashes($search, '_%\\') . '%');
-                        });
-                        if (preg_match('/^[1-9][0-9]{0,15}$/D', $search)) {
-                            $match->whereOr('id', (int) $search);
-                        }
-                    });
-                } else {
-                    $q->whereLike($name, '%' . addcslashes($search, '_%\\') . '%');
-                }
-            }
             $page = max(1, min(10000, (int) ($v['page'] ?? 1)));
             $total = $search !== '' ? (clone $q)->removeOption('field')->count() : null;
             $rows = $q
@@ -87,12 +73,16 @@ final class PcLibrary
             return $result;
         }
         $row = $q->where('id', Problem::id($v['id'] ?? null))->find();
-        Problem::allow($row, 'PC 资料不存在或无权读取');
+        Problem::allow($row, '素材不存在或无权读取');
         $item = $this->present($type, [$row], true)[0];
         if ($op === 'pcRead') {
             return $item;
         }
-        Problem::need((int) ($v['time'] ?? -1) === (int) $row['update_time'], 'PC 资料已更新，请重新选择');
+        Problem::need((int) ($v['time'] ?? -1) === (int) $row['update_time'], '素材已更新，请重新选择');
+        if ($op === 'useMedia') {
+            return $this->reference($item);
+        }
+        Problem::need($op === 'pcCopy', '不支持此操作');
         return $this->copy($item, $v);
     }
 
@@ -144,7 +134,7 @@ final class PcLibrary
         );
         Problem::need(MovieMedia::ready(), '请先配置服务端媒体处理环境');
         $url = $this->url($source);
-        Problem::need($url !== '', '原口播暂不可用，请在 PC 端检查音频');
+        Problem::need($url !== '', '原口播暂不可用，请选择其他录音');
         (new Identity($this->s->tenant))->throttle('pc-speech:' . $this->s->user, 30);
         $dir = MovieMedia::temp($this->s);
         try {
@@ -155,21 +145,56 @@ final class PcLibrary
         }
     }
 
+    /** 内容页和创作选择器共用授权与搜索条件。 */
+    public function materials(string $type, string $search): Query
+    {
+        Problem::allow($this->s->role === 'brand' && isset(self::FIELDS[$type]));
+        $q = $this->query($type);
+        [, $name] = self::FIELDS[$type];
+        if ($search !== '') {
+            if ($name === 'id') {
+                $q->where(function ($match) use ($search) {
+                    $match->whereIn('task_id', function ($task) use ($search) {
+                        $this->liveAvatars($task)->whereLike('title', '%' . addcslashes($search, '_%\\') . '%');
+                    });
+                    if (preg_match('/^[1-9][0-9]{0,15}$/D', $search)) {
+                        $match->whereOr('id', (int) $search);
+                    }
+                });
+            } else {
+                $columns = match ($type) {
+                    'product' => 'name|description|selling_points|specification',
+                    'role' => 'name|description',
+                    'project' => 'name|script_text',
+                    'copy' => 'name|content',
+                    default => $name,
+                };
+                $q->whereLike($columns, '%' . addcslashes($search, '_%\\') . '%');
+            }
+        }
+        return $q;
+    }
+
+    public function materialDetails(string $type, array $ids): array
+    {
+        $q = $this->materials($type, '');
+        [, $name, $fields] = self::FIELDS[$type];
+        $rows = $q->field('id,update_time,' . ($name === 'id' ? '' : $name . ',') . $fields)
+            ->whereIn('id', $ids)->select()->toArray();
+        return $this->present($type, $rows, false);
+    }
+
     private function query(string $type): Query
     {
         $table = self::FIELDS[$type][0];
         if ($type === 'copy') {
-            return Db::name(Scope::table($this->s->tenant, $table))->where($this->s->owner);
+            $removed = Db::name('work_item')->where($this->s->owner + ['type' => 'copy'])
+                ->whereNotNull('delete_time')->field('source_ref')->buildSql();
+            return Db::name(Scope::table($this->s->tenant, $table))->where($this->s->owner)
+                ->whereRaw("CONCAT('merchant_copy:', id) NOT IN " . $removed);
         }
         if ($table === 'tenant_file') {
-            return Db::name($table)
-                ->where([
-                    'tenant_id' => $this->s->tenant,
-                    'source_id' => $this->s->user,
-                    'source' => FileEnum::SOURCE_USER,
-                    'type' => $type === 'photo' ? FileEnum::IMAGE_TYPE : FileEnum::VIDEO_TYPE,
-                ])
-                ->whereNull('delete_time');
+            return $this->files($type)->whereIn('upload_origin', ['local', 'finished']);
         }
         // 图片数字人的两张业务表用 0 表示在用，短剧与素材表才使用 NULL。
         $owned = Db::name($table)->where($this->s->owner);
@@ -182,9 +207,30 @@ final class PcLibrary
             ]);
         }
         if ($type === 'talking') {
-            return $owned->where('delete_time', 0)->whereIn('task_id', fn($task) => $this->liveAvatars($task));
+            return $owned->where('delete_time', 0)
+                ->whereRaw("CONCAT('pic_lipsync:result:', id) NOT IN " . $this->excludedAssets())
+                ->whereIn('task_id', fn($task) => $this->liveAvatars($task));
         }
         return $owned->whereNull('delete_time');
+    }
+
+    private function excludedAssets(): string
+    {
+        return Db::name('user_asset_state')->where($this->s->owner)
+            ->whereRaw('(trashed_at > 0 OR hidden_at > 0)')->field('asset_ref')->buildSql();
+    }
+
+    private function files(string $type): Query
+    {
+        return Db::name(Scope::table($this->s->tenant, 'tenant_file'))
+                ->whereRaw("CONCAT('upload:result:', id) NOT IN " . $this->excludedAssets())
+                ->where([
+                    'tenant_id' => $this->s->tenant,
+                    'source_id' => $this->s->user,
+                    'source' => FileEnum::SOURCE_USER,
+                    'type' => $type === 'photo' ? FileEnum::IMAGE_TYPE : FileEnum::VIDEO_TYPE,
+                ])
+                ->whereNull('delete_time');
     }
 
     private function liveAvatars(Query $task): Query
@@ -209,7 +255,7 @@ final class PcLibrary
         if (!$assets) {
             return [];
         }
-        $files = $this->query('photo')->whereIn('id', array_column($assets, 'file_id'))->select()->toArray();
+        $files = $this->files('photo')->whereIn('id', array_column($assets, 'file_id'))->select()->toArray();
         $files = array_column($files, null, 'id');
         $covers = [];
         foreach ($assets as $asset) {
@@ -346,6 +392,84 @@ final class PcLibrary
         }
     }
 
+    /**
+     * 原始记录仍是唯一可浏览的素材。渲染器只接受通过校验的本地媒体，
+     * 同一来源版本复用一个私有渲染引用，不能成为草稿、分享内容或编辑目标。
+     */
+    private function reference(array $item): array
+    {
+        Problem::need($item['preview'] !== '', '素材没有可用原文件，请重新选择');
+        $version = [$item['kind'], $item['id'], $item['time']];
+        $key = 'src_' . hash('sha256', json_encode($version, JSON_THROW_ON_ERROR));
+        $lib = new Library($this->s);
+        $id = (int) $this->s->rows('submission')->where([
+            'actor' => $this->s->memberId, 'action' => 'media.reference', 'request_key' => $key,
+        ])->value('result_id');
+        if (!$id) {
+            $id = $this->prepareReference($item, $version, $key, $lib);
+        }
+        $row = $lib->detail($id);
+        Problem::need($row['visibility'] === 'reference', '素材已变更，请重新选择');
+        return $row;
+    }
+
+    private function prepareReference(array $item, array $version, string $key, Library $lib): int
+    {
+        (new Identity($this->s->tenant))->throttle('pc-file:' . $this->s->user, 50);
+        $dir = MovieMedia::temp($this->s);
+        $file = '';
+        try {
+            // 先完成耗时的下载与转码，再抢占当前版本。并发输家释放临时文件。
+            self::download($item['preview'], $dir . '/import', $item['video'] ? 30 : 8);
+            $digest = hash_file('sha256', $dir . '/import');
+            $file = $lib->prepareMedia($item['video'], $dir . '/import');
+            $save = function () use ($item, $file, $digest) {
+                $source = $this->run('pcRead', ['kind' => $item['kind'], 'id' => $item['id']]);
+                Problem::need($source['time'] === $item['time'] && $source['preview'], '原素材已更新，请重新选择');
+                $id = (int) Db::name('mobile_asset')->insertGetId($this->s->bound + [
+                    'author' => 0, 'type' => $item['video'] ? 'video' : 'image',
+                    'title' => mb_substr($item['title'], 0, 80), 'body' => '',
+                    'visibility' => 'reference', 'file_key' => $file,
+                    'created_at' => time(), 'updated_at' => time(),
+                ]);
+                $this->link($item, $id, $file, $digest);
+                return ['id' => $id];
+            };
+            $saved = $this->s->once('media.reference', $key, $version, $save);
+            if (empty($saved['replay'])) {
+                $file = '';
+            }
+            return $saved['id'];
+        } finally {
+            if ($file !== '') {
+                @unlink($lib->mediaFolder() . $file);
+            }
+            MovieMedia::clean($dir);
+        }
+    }
+
+    private function link(array $item, int $id, string $file, string $digest): void
+    {
+        Db::name('mobile_pc_image')->insert($this->s->bound + [
+            'asset_id' => $id, 'file_key' => $file, 'source_kind' => $item['kind'],
+            'source_id' => $item['id'], 'source_updated' => $item['time'], 'original_hash' => $digest,
+        ]);
+    }
+
+    public function assertReference(array $row): ?array
+    {
+        if ($row['visibility'] !== 'reference') {
+            return null;
+        }
+        Problem::allow($this->s->role === 'brand' && !$row['author']);
+        $link = $this->s->rows('pc_image')->where(['asset_id' => $row['id'], 'file_key' => $row['file_key']])->find();
+        Problem::allow($link, '原素材已不可用，请重新选择');
+        $source = $this->run('pcRead', ['kind' => $link['source_kind'], 'id' => $link['source_id']]);
+        Problem::need($source['preview'] !== '' && $source['time'] === (int)$link['source_updated'],
+            '原素材已更新，请重新选择');
+        return $source;
+    }
+
     private function copy(array $item, array $v): array
     {
         $library = new Library($this->s);
@@ -376,20 +500,8 @@ final class PcLibrary
                 $saved = $library->fromPath($payload, $dir . '/import');
                 $id = (int) $saved['id'];
                 if (!$item['video'] && empty($saved['replay'])) {
-                    $file = $this->s
-                        ->rows('asset')
-                        ->where(['id' => $id, 'author' => 0])
-                        ->value('file_key');
-                    Db::name('mobile_pc_image')->insert(
-                        $this->s->bound + [
-                            'asset_id' => $id,
-                            'file_key' => $file,
-                            'source_kind' => $item['kind'],
-                            'source_id' => $item['id'],
-                            'source_updated' => $item['time'],
-                            'original_hash' => hash_file('sha256', $dir . '/import'),
-                        ],
-                    );
+                    $file = $this->s->rows('asset')->where(['id' => $id, 'author' => 0])->value('file_key');
+                    $this->link($item, $id, $file, hash_file('sha256', $dir . '/import'));
                 }
                 return $library->detail($id);
             });
@@ -401,7 +513,7 @@ final class PcLibrary
     /** 仅品牌本人可以将已选 PC 原图交给视频模型。重新校验可见性和源文件，不接收客户端传入的地址。 */
     public function modelImages(array $d, bool $verifyBytes): array
     {
-        Problem::allow($this->s->role === 'brand', '仅品牌账号可以使用 PC 原图');
+        Problem::allow($this->s->role === 'brand', '仅品牌账号可以使用素材原图');
         Problem::need(!$d['recording'], '本站尚未开放模型读取录音，可改用口播文案或照片配音');
         $rows = $this->s->rows('pc_image')->whereIn('asset_id', array_column($d['clips'], 'id'))->select()->toArray();
         $index = array_column($rows, null, 'asset_id');
@@ -412,12 +524,12 @@ final class PcLibrary
             $local = $library->media($c['id'], $c['revision']);
             Problem::need(
                 $source && basename($local['path']) === $source['file_key'],
-                '本站的 AI 视频需使用 PC 资料库原图，请更换图片',
+                '本站的 AI 视频需使用内容库中的原图，请更换图片',
             );
             $ref = $this->run('pcRead', ['kind' => $source['source_kind'], 'id' => $source['source_id']]);
             Problem::need(
                 $ref['preview'] && !$ref['video'] && (int) $source['source_updated'] === $ref['time'],
-                '原图信息已变化，请重新选择 PC 资料',
+                '原图信息已变化，请重新选择素材',
             );
             if ($verifyBytes) {
                 $dir = MovieMedia::temp($this->s);
@@ -425,7 +537,7 @@ final class PcLibrary
                     self::download($ref['preview'], $dir . '/original', 8);
                     Problem::need(
                         hash_equals($source['original_hash'], hash_file('sha256', $dir . '/original')),
-                        'PC 原图已经更换，请重新选择',
+                        '原图已经更换，请重新选择',
                     );
                 } finally {
                     MovieMedia::clean($dir);
@@ -447,7 +559,7 @@ final class PcLibrary
                 FILTER_VALIDATE_IP,
                 FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE,
             ),
-            'PC 存储地址暂不可访问，请检查存储配置',
+            '原文件地址暂不可访问，请检查存储配置',
         );
         $f = fopen($path, 'wb');
         Problem::need($f, '暂时无法存储文件');
@@ -469,10 +581,10 @@ final class PcLibrary
                 },
             ]);
             $ok = curl_exec($ch);
-            Problem::need($bytes <= $max, '此文件超过 ' . $limit . ' MB，请先在 PC 压缩后再使用');
+            Problem::need($bytes <= $max, '此文件超过 ' . $limit . ' MB，请先压缩后再使用');
             Problem::need(
                 $ok && curl_getinfo($ch, CURLINFO_RESPONSE_CODE) === 200 && $bytes > 0,
-                '原文件暂不可用，请检查 PC 存储权限或更换素材',
+                '原文件暂不可用，请检查文件权限或更换素材',
             );
         } finally {
             fclose($f);

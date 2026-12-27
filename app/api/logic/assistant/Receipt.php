@@ -17,6 +17,7 @@ final class Receipt
         $title = trim($m[1] ?? '');
         $id = (int)($m[2] ?? 0);
         $report = trim($m[3] ?? '');
+        Problem::need(mb_strlen($report) <= 500, '完成说明最多 500 字', 'text');
         $all = self::mine($s);
         $query = $s->rows('task')->where('cancelled_at', 0)->whereIn('id', \think\facade\Db::raw($all->field('task_id')->buildSql()));
         if ($id) {
@@ -30,14 +31,19 @@ final class Receipt
                 'links' => [Guides::link('tasks', '查看待处理任务')]];
         }
         if (count($matches) !== 1 || (!$id && $title === '')) {
-            $options = [];
+            $options = $receipts = [];
             foreach ($matches as $task) {
-                $options[] = '提交回执 #' . $task['id'] . ($report !== '' ? '：' . $report : '');
+                $command = '提交回执 #' . $task['id'] . ($report !== '' ? '：' . $report : '');
+                $options[] = $command;
+                $due = (new \DateTimeImmutable('@' . $task['due_at']))->setTimezone(new \DateTimeZone('Asia/Shanghai'));
+                $receipts[] = [
+                    'id' => (int)$task['id'], 'title' => $task['title'], 'when' => $due->format('m月d日 H:i'),
+                ];
             }
             return [
-                'text' => '请按编号选择要提交回执的任务。',
+                'text' => '选择要提交回执的任务',
                 'rows' => array_map(fn($task) => '#' . $task['id'] . ' · ' . $task['title'], $matches),
-                'suggestions' => $options,
+                'suggestions' => $options, 'receipts' => $receipts,
                 'links' => [Guides::link('tasks', '打开完整任务列表')],
             ];
         }
@@ -59,7 +65,6 @@ final class Receipt
             return ['text' => '请回复真实完成情况。要附图片或作品，请从任务详情提交。', 'rows' => $rows,
                 'links' => [Guides::link('task', '打开任务详情', $id)], '_slot' => $slot, 'example' => $slot['prefix']];
         }
-        Problem::need(mb_strlen($report) <= 500, '完成说明最多 500 字', 'text');
         return ['text' => '提交本人的文字回执', 'detail' => $report, 'rows' => $rows, 'topic' => 'return',
             'note' => '不附加文件。' . ($review ? '提交后等待上级验收。' : '提交后本项任务标记为完成。'),
             'confirm' => '确认提交回执', '_slot' => $slot,

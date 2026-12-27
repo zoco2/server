@@ -245,7 +245,10 @@ final class Overview
                 $mine[] = $item['id'];
             }
             $links[] = Guides::link('task', $item['title'] . ' · ' . ($states[$item['status']] ?? '查看详情') .
-                ' · ' . self::date($item['due']), $item['id']);
+                ' · ' . self::date($item['due']), $item['id']) + [
+                    'title' => $item['title'], 'state' => $states[$item['status']] ?? '查看详情',
+                    'when' => self::date($item['due']),
+                ];
         }
         $links[] = Guides::link($target, '打开任务列表');
         $query = '查看' . $label . '任务' . ($term !== '' ? '「' . $term . '」' : '');

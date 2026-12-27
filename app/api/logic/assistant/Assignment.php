@@ -7,7 +7,7 @@ use app\api\logic\mobile_ops\{Directory, Dispatch, Problem, Scope};
 
 final class Assignment
 {
-    public function __construct(private Scope $scope) {}
+    public function __construct(private Scope $scope, private bool $mobilePicker = false) {}
 
     public static function recognizes(string $text): bool
     {
@@ -148,6 +148,23 @@ final class Assignment
         $result = $this->prompt($hint, $sample, str_contains($text, '：') ? self::brief($text) : '');
         if ($choices) {
             $result['rows'] = ['可选对象 · ' . implode('、', $choices)];
+        }
+        if ($this->mobilePicker) {
+            // 只提供可编辑的示例文本。选人后仍须重新解析、核对接收人权限并单独确认。
+            $tail = preg_split('/[，,]|(?=今天|今日|明天|明日|后天|\d{4}-\d{1,2}-)/u', $text, 2)[1] ?? '';
+            $labels = [];
+            if (count($names) === 1 || $store) {
+                $labels['自己执行'] = ($names[$store] ?? reset($names)) . '的自己';
+            }
+            foreach ($choices as $name) {
+                $labels[$name] = $name;
+            }
+            foreach ($labels as $label => $value) {
+                $command = $tail !== '' ? '给' . $value . '派任务，' . $tail : $this->prompt('', $value)['example'];
+                if (mb_strlen($command) <= 1800) {
+                    $result['recipients'][] = ['title' => (string)$label, 'prompt' => $command];
+                }
+            }
         }
         return $result;
     }

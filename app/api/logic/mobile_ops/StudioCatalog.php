@@ -313,7 +313,7 @@ final class StudioCatalog
             ->limit(200)
             ->select()
             ->toArray();
-        Problem::need($pc['length'] <= 12000, '这份剧本超过 12000 字，请先在 PC 端按集拆分');
+        Problem::need($pc['length'] <= 12000, '这份剧本超过 12000 字，请先按集拆分');
         $value = Db::name('minidrama_project')
             ->where($this->s->owner + ['id' => $id])
             ->whereNull('delete_time')

@@ -421,6 +421,7 @@ final class Tasks
             sort($assets);
             foreach ($assets as $aid) {
                 $asset = $lib->detail($aid, true);
+                Problem::allow($asset['visibility'] !== 'reference', '请先将原素材另存为草稿，再作为任务附件');
                 if (isset($v['assetVersions'])) {
                     Problem::need(
                         is_array($v['assetVersions']) &&

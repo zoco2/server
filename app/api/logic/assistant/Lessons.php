@@ -70,7 +70,10 @@ final class Lessons
             return $lesson === 'store' ? ['library', 'quick', 'movies', 'return']
                 : ['home', 'tasks', 'library', 'return'];
         }
-        return $lesson === 'store' ? ['stores', 'storefront', 'poster', 'assign', 'review']
-            : ['home', 'knowledge', 'stores', 'team', 'assign', 'review'];
+        if ($lesson === 'store') {
+            return $mobile->role === 'brand' && !$this->guides->has('assign')
+                ? ['stores', 'knowledge', 'poster'] : ['library', 'poster', 'storefront', 'assign', 'review'];
+        }
+        return ['home', 'knowledge', 'stores', 'team', 'assign', 'review'];
     }
 }

@@ -16,6 +16,7 @@ use app\api\logic\mobile_ops\{
     StudioCatalog,
     MovieHub,
     PcLibrary,
+    MaterialFeed,
 };
 use think\facade\Log;
 
@@ -122,7 +123,8 @@ final class MobileOpsController extends BaseApiController
                     'saveKnowledge',
                     'importCopy'
                         => (new Library($s))->run($op, $v),
-                    'pcSpeechList', 'pcSpeechPreview', 'pcIndex', 'pcBrowse', 'pcRead', 'pcCopy' => (new PcLibrary(
+                    'contentFeed' => (new MaterialFeed($s))->read($v),
+                    'pcSpeechList', 'pcSpeechPreview', 'pcIndex', 'pcBrowse', 'pcRead', 'pcCopy', 'useMedia' => (new PcLibrary(
                         $s,
                     ))->run($op, $v),
                     'clipTemplates',

@@ -84,6 +84,10 @@ final class Intent
             if (isset($proposal['_plan']) && !Availability::flag('writes_enabled')) {
                 return ['text' => '本站已暂停助手写入。可以按指南进入对应页面操作。', 'suggestions' => ['使用帮助']];
             }
+            if ($mobile && isset($proposal['_plan']) && mb_strlen($text) <= 1800) {
+                // 补齐门店或回执后重新编辑时，需要保留完整要求。
+                $proposal['editText'] = $text;
+            }
             return $proposal;
         }
         if (preg_match('/(?:帮我|请|给我|想要)?(?:写|拟|起草|生成|创作|改写|润色|优化|策划|扩写|想|做|列出).{0,26}(?:营销方案|策划案|卖点|文案|脚本|宣传稿|诊断题|选题|文章|标题|笔记|海报词|朋友圈|带货话术|活动方案|小红书|口播稿)|帮我写一|(?:改写|润色|合规复查|检查文案|优化文案|复查文案|重写)[：:]|上一条.{0,10}(?:简短|改写|润色|缩短|重写)|(?:给我|帮我).{0,10}(?:GEO|诊断).{0,8}(?:道题|问题)/iu', $text)

@@ -16,7 +16,7 @@ final class Library
         return match ($op) {
             'assets' => $this->listing($v),
             'asset' => $this->inspect(Problem::id($v['id'] ?? null)),
-            'image' => $this->image(Problem::id($v['id'] ?? null)),
+            'image' => $this->image(Problem::id($v['id'] ?? null), $v),
             'clipPart' => $this->clipPart($v),
             'upload' => $this->upload($v),
             'removeAsset' => $this->remove($v),
@@ -124,20 +124,43 @@ final class Library
             'type' => $a['type'],
             'hasImage' => str_ends_with($a['file_key'], '.jpg'),
             'hasVideo' => str_ends_with($a['file_key'], '.mp4'),
-            'pcImage' => isset($pc[$a['id']]) && $pc[$a['id']] === $a['file_key'],
+            'pcImage' => str_ends_with($a['file_key'], '.jpg') && isset($pc[$a['id']]) && $pc[$a['id']] === $a['file_key'],
             'body' => $full ? $a['body'] : mb_substr($a['body'], 0, 96),
             'visibility' => $a['visibility'],
-            'mine' => (int) $a['author'] === $this->s->memberId,
+            'mine' => $a['visibility'] !== 'reference' && (int) $a['author'] === $this->s->memberId,
             'revision' => (int) $a['revision'],
             'time' => (int) $a['updated_at'],
         ];
+    }
+
+    public function materials(string $type, string $search, bool $pick = false): Query
+    {
+        $q = $this->visible('all')->where('visibility', '<>', 'reference');
+        if ($search !== '') {
+            $q->whereLike('title|body', '%' . addcslashes($search, '_%\\') . '%');
+        }
+        if ($pick && in_array($type, ['image', 'video'], true)) {
+            $q->whereLike('file_key', $type === 'image' ? '%.jpg' : '%.mp4');
+        } elseif ($pick && $type === 'text') {
+            $q->whereRaw("CHAR_LENGTH(TRIM(`body`)) > 0");
+        } elseif ($type !== '') {
+            $q->where('type', $type);
+        }
+        return $q;
+    }
+
+    public function materialDetails(array $ids): array
+    {
+        $rows = $this->materials('', '')->whereIn('id', $ids)->select()->toArray();
+        $sources = $this->pcKeys($ids);
+        return array_map(fn($a) => $this->dto($a, false, $sources), $rows);
     }
 
     private function listing(array $v): array
     {
         $tab = (string) ($v['tab'] ?? 'all');
         Problem::need(in_array($tab, ['all', 'mine', 'drafts', 'shared', 'assigned'], true), '请选择有效的内容范围');
-        $q = $this->visible($tab);
+        $q = $this->visible($tab)->where('visibility', '<>', 'reference');
         if (!empty($v['forTask'])) {
             $q->where(function ($scope) {
                 $scope->where('author', $this->s->memberId)->whereOr('visibility', '<>', 'private');
@@ -182,6 +205,11 @@ final class Library
     {
         $a = $this->visible('detail')->where('id', $id)->lock($lock)->find();
         Problem::allow($a, '素材不存在或未授权');
+        $source = (new PcLibrary($this->s))->assertReference($a);
+        if ($source) {
+            $a['title'] = mb_substr($source['title'], 0, 80);
+            $a['body'] = mb_substr($source['body'], 0, 10000);
+        }
         return $this->dto($a, true, $this->pcKeys([$id]));
     }
 
@@ -202,7 +230,7 @@ final class Library
         $key = Problem::requestKey($v);
         return $this->s->once('asset.copy', $key, [$id, $revision], function () use ($id, $revision, $key) {
             $current = $this->visible('mine')->where('id', $id)->lock(true)->find();
-            Problem::allow($current, '只能另存自己的内容');
+            Problem::allow($current && $current['visibility'] !== 'reference', '只能另存自己的内容');
             Problem::need((int) $current['revision'] === $revision, '内容已变更，请重新打开');
             $file = $current['file_key'];
             Problem::need(!$file || is_file($this->mediaFolder() . $file), '原文件已失效，请重新上传');
@@ -234,7 +262,7 @@ final class Library
     {
         $id = Problem::id($v['id'] ?? null);
         $a = $this->visible('detail')->where('id', $id)->lock(true)->find();
-        Problem::allow($a && (int) $a['author'] === $this->s->memberId, '只能修改自己的内容');
+        Problem::allow($a && $a['visibility'] !== 'reference' && (int) $a['author'] === $this->s->memberId, '只能修改自己的内容');
         Problem::need((int) ($v['revision'] ?? 0) === (int) $a['revision'], '内容已变更，请重新打开');
         $reason = $this->lockReason($id);
         Problem::need(!$reason, $reason);
@@ -366,6 +394,7 @@ final class Library
     {
         $row = $this->visible('all')->where('id', $id)->find();
         Problem::allow($row, '素材已删除或无权访问，请重新选择');
+        (new PcLibrary($this->s))->assertReference($row);
         Problem::need(!$revision || (int) $row['revision'] === $revision, '素材已变更，请重新选择');
         $file = $row['file_key'];
         Problem::need(
@@ -408,8 +437,14 @@ final class Library
 
     public function fromPath(array $v, string $path): array
     {
-        if (($v['type'] ?? '') === 'video') {
-            return $this->saveFile($v, Clip::store($path, $this->mediaFolder()));
+        return $this->saveFile($v, $this->prepareMedia(($v['type'] ?? '') === 'video', $path));
+    }
+
+    /** 转码放在短事务之外。调用方在写入失败或并发命中时清理暂存的文件。 */
+    public function prepareMedia(bool $video, string $path): string
+    {
+        if ($video) {
+            return Clip::store($path, $this->mediaFolder());
         }
         Problem::need(is_file($path) && filesize($path) <= 8 * 1024 * 1024, '图片超过 8 MB，无法导入');
         $info = @getimagesize($path);
@@ -444,7 +479,7 @@ final class Library
         }
         $name = bin2hex(random_bytes(24)) . '.jpg';
         Problem::need(imagejpeg($dst, $base . $name, 89), '图片保存失败');
-        return $this->saveFile($v, $name);
+        return $name;
     }
 
     private function saveFile(array $v, string $name): array
@@ -468,6 +503,7 @@ final class Library
         $a = $this->visible('detail')->where('id', Problem::id($v['id'] ?? null))->find();
         Problem::allow($a && preg_match('/^[a-f0-9]{48}\.mp4$/D', $a['file_key']));
         Problem::need((int) $a['revision'] === (int) ($v['revision'] ?? 0), '视频已更新，请重新进入');
+        (new PcLibrary($this->s))->assertReference($a);
         $path = $this->mediaFolder() . $a['file_key'];
         $offset = (int) ($v['offset'] ?? 0);
         Problem::need(is_file($path) && $offset >= 0 && $offset < filesize($path), '视频暂不可用，请重新进入');
@@ -476,10 +512,19 @@ final class Library
         return ['data' => base64_encode($data), 'end' => $offset + strlen($data), 'size' => filesize($path)];
     }
 
-    private function image(int $id): array
+    private function image(int $id, array $input): array
     {
         $a = $this->visible('detail')->where('id', $id)->find();
+        if (!empty($input['poster']) && !empty($input['thumb'])) {
+            Problem::allow($a && str_ends_with($a['file_key'], '.mp4'));
+            if (!empty($input['revision'])) {
+                Problem::need((int)$input['revision'] === (int)$a['revision'], '视频已更新，请刷新列表');
+            }
+            (new PcLibrary($this->s))->assertReference($a);
+            return ClipCover::read($this->s, $a['file_key']);
+        }
         Problem::allow($a && preg_match('/^[a-f0-9]{48}\.jpg$/D', $a['file_key']));
+        (new PcLibrary($this->s))->assertReference($a);
         $path = $this->mediaFolder() . $a['file_key'];
         Problem::need(is_file($path), '图片文件暂不可用');
         if (request()->post('thumb')) {

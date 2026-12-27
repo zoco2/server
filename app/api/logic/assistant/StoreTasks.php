@@ -16,7 +16,7 @@ final class StoreTasks
     public static function handle(Actor $actor, string $text, bool $dispatch): array
     {
         if ($actor->mobile) {
-            return (new Assignment($actor->mobile))->preview($text);
+            return (new Assignment($actor->mobile, true))->preview($text);
         }
         if (!self::enabled()) {
             return ['text' => '本站未开通跨端经营任务。请在手机经营台操作。'];
