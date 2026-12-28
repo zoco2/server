@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use app\common\service\minidrama\MiniDramaPlotAudience as Audience;
 use app\common\service\minidrama\MiniDramaPlotSkills as Skills;
+use app\common\enum\FileEnum;
 use think\facade\Db;
 
 require dirname(__DIR__, 2) . '/runtime-loader.php';
@@ -46,6 +47,22 @@ try {
     }
     Db::name(Skills::TABLE)->where('id',$id)->update(['use_count'=>999999]);
     expectPlot(Skills::hotList(1,$t,$u)[0]['id']===$id && Skills::hotList(1)[0]['id']!==$id, 'hot list scope');
+    $file = ['type'=>FileEnum::IMAGE_TYPE, 'source'=>FileEnum::SOURCE_ADMIN, 'storage_scope'=>'platform',
+        'storage_engine'=>'local', 'uri'=>'uploads/images/'.$name.'.jpg', 'name'=>'cover.jpg'];
+    $coverId = (int)Db::name('file')->insertGetId($file);
+    $result = Skills::adminSave(['cover_file_id'=>$coverId, 'cover_url'=>'https://example.org/temporary'] + $result, $admin);
+    $url = $result['cover_url'];
+    expectPlot($result['cover_file_id']===$coverId && str_contains($url, 'uploads/images/'), 'preview stored platform file');
+    expectPlot(Skills::adminList(['keyword'=>$name])['items'][0]['cover_url']===$url
+        && Skills::hotList(1,$t,$u)[0]['cover_url']===$url && Skills::catalog($filter,$t,$u)['items'][0]['cover_url']===$url,
+        'admin, hot and catalog covers match');
+    $nextId = (int)Db::name('file')->insertGetId(['uri'=>'uploads/images/next-'.$name.'.jpg'] + $file);
+    $result = Skills::adminSave(['cover_file_id'=>$nextId] + $result, $admin);
+    expectPlot($result['cover_url']!==$url && Skills::hotList(1,$t,$u)[0]['id']===$id, 'replace preserves ranking');
+    Db::name('file')->where('id', $coverId)->update(['delete_time'=>time()]);
+    deniedPlot(fn()=>Skills::adminSave(['cover_file_id'=>$coverId] + $result, $admin), 'deleted image rejected');
+    $result = Skills::adminSave(['cover_url'=>'', 'cover_file_id'=>null] + $result, $admin);
+    expectPlot(Skills::hotList(1,$t,$u)[0]['cover_url']==='', 'cover cleared');
     $result['recipients'] = [$two];
     $edited = Skills::adminSave($result,$admin);
     deniedPlot(fn()=>Skills::findEnabled($id,$t,$u), 'recipient removed');

@@ -42,6 +42,14 @@ final class MiniDramaShotVideos
         return [$context, $sources, $manifest];
     }
 
+    /** 起草前只做目录估价，不创建项目、不签发可提交的分镜报价。 */
+    public static function estimateDraft(array $input): array
+    {
+        $spec = self::videoSpec($input);
+        $quote = ModelHubCatalogService::quote($spec['provider'], self::quoteSpec($spec));
+        return ['reserved_points' => self::points(ModelHubBillingClient::points($quote['estimated_amount_nano'], true))];
+    }
+
     public static function quote(int $user, array $input): array
     {
         $options = self::options($input);
@@ -339,6 +347,11 @@ final class MiniDramaShotVideos
     private static function options(array $input): array
     {
         [$projectId, $shotId] = self::shotIds($input);
+        return ['project_id' => $projectId, 'shot_id' => $shotId] + self::videoSpec($input);
+    }
+
+    private static function videoSpec(array $input): array
+    {
         $provider = $input['provider'] ?? null;
         $model = $input['model'] ?? null;
         $size = $input['size'] ?? null;
@@ -350,8 +363,7 @@ final class MiniDramaShotVideos
             || (int)$seconds > 4294967295) {
             throw new InvalidArgumentException('请选择有效的生成时长（正整数秒）');
         }
-        return ['project_id' => $projectId, 'shot_id' => $shotId, 'provider' => $provider, 'model' => $model,
-            'size' => $size, 'seconds' => (int)$seconds];
+        return ['provider' => $provider, 'model' => $model, 'size' => $size, 'seconds' => (int)$seconds];
     }
 
     private static function shotIds(array $input): array
