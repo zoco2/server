@@ -12,16 +12,30 @@ namespace app\common\service\model_hub {
             $offer = ['id' => 'test', 'model_metadata' => ['video' => ['limits' => [
                 'max_seconds' => self::$max, 'max_reference_video_seconds' => 15, 'max_combined_video_seconds' => 30,
             ]]]];
-            return ['synced_at' => time(), 'models' => [['id' => 'wan3.0-video', 'providers' => [$offer]]]];
+            return ['synced_at' => time(), 'models' => [
+                ['id' => 'test-video', 'providers' => [$offer]],
+                ['id' => 'wan3.0-video', 'providers' => [$offer]],
+            ]];
         }
     }
 
     final class ModelHubVideoClient
     {
+        public const WAN3 = ['wan3.0-video', 'WAN3.0', 'wan3.0-prime', 'WaN3.0-Video-Prime'];
+
         public static function configured(): self { return new self(); }
         public function textVideoModels(bool $includeReferenceLimits): array
         {
-            return [['max_seconds' => 29], ['max_seconds' => 30], ['max_seconds' => 45]];
+            $models = [
+                ['model' => 'too-short', 'max_seconds' => 29],
+                ['model' => 'doubao-seedance-2-5-260628', 'max_seconds' => 30],
+                ['model' => 'doubao-seedance-2-5-flash-261115', 'max_seconds' => 30],
+                ['model' => 'happywan', 'max_seconds' => 45],
+            ];
+            foreach (self::WAN3 as $model) {
+                $models[] = ['model' => $model, 'max_seconds' => 30];
+            }
+            return $models;
         }
     }
 
@@ -95,7 +109,7 @@ namespace app\api\controller {
     $controller = new ViralRemixController($request);
     $target = ['board_id' => 'tool-viral-remix', 'node_id' => 'remix'];
     $owner = ['owner_id' => 99, 'tenant_id' => 7];
-    $spec = $owner + ['model' => 'wan3.0-video', 'provider' => 'test'];
+    $spec = $owner + ['model' => 'test-video', 'provider' => 'test'];
     $valid = $spec + ['reference_video_file_ids' => [101]];
     $legacy = ['board_id' => 'tool:viral-remix'] + $target;
     $file = $owner + ['file_id' => 11, 'task_id'=>123, 'shots' => [['start'=>0,'end'=>19600]], 'quote_key' => 'key'];
@@ -119,8 +133,10 @@ namespace app\api\controller {
     }
     $request->write = false;
     $request->body = $owner;
-    if (array_column($controller->videoModels()['models'], 'max_seconds') !== [30,45]) {
-        throw new \RuntimeException("Model threshold");
+    if (array_column($controller->videoModels()['models'], 'model') !== [
+        'doubao-seedance-2-5-260628', 'doubao-seedance-2-5-flash-261115', 'happywan',
+    ]) {
+        throw new \RuntimeException("Unexpected remix model list");
     }
     foreach ([$target, $legacy] as $old => $expected) {
         $request->body = $owner + ['task_id' => 7, 'legacy' => $old];
@@ -135,7 +151,19 @@ namespace app\api\controller {
         if ($controller->$action() !== [99, $target, $valid]) {
             throw new \RuntimeException("Unexpected $action target");
         }
+        $request->body = $valid + ['reference_video_seconds' => 45.01];
+        if ($controller->$action() !== '超过 45 秒的原片请使用分段复刻') {
+            throw new \RuntimeException("Expected segmented mode guidance for $action");
+        }
         $story = $spec + ['owner_id' => 99, 'tenant_id' => 7, 'remix_storyboard' => 1];
+        foreach (\app\common\service\model_hub\ModelHubVideoClient::WAN3 as $model) {
+            foreach ([$valid, $story] as $body) {
+                $request->body = ['model' => $model] + $body;
+                if ($controller->$action() !== '爆款复刻已不支持 Wan 3.0，请重新选择模型') {
+                    throw new \RuntimeException("Expected $action to reject $model");
+                }
+            }
+        }
         foreach ([[], ['reference_file_ids' => [201]]] as $images) {
             $request->body = $story + $images;
             if ($controller->$action() !== [99, $target, $request->body]) {
@@ -178,7 +206,7 @@ namespace app\api\controller {
         }
         \app\common\service\model_hub\ModelHubCatalogService::$max = 30;
         $frames = $spec + [
-            'owner_id' => 99, 'tenant_id' => 7, 'model' => 'wan3.0-video', 'seconds' => 30,
+            'owner_id' => 99, 'tenant_id' => 7, 'seconds' => 30,
             'remix_frame_count' => 5, 'reference_file_ids' => [203, 301, 302, 303, 304, 305],
         ];
         $request->body = $frames;

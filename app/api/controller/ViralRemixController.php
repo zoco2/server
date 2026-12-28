@@ -21,12 +21,17 @@ final class ViralRemixController extends BaseApiController
     private const TARGET = ['board_id' => 'tool-viral-remix', 'node_id' => 'remix'];
     private const MIN_MODEL_SECONDS = 30;
 
+    private static function isWan3(string $model): bool
+    {
+        return preg_match('/\Awan3\.0(?:-video)?(?:-prime)?\z/i', $model) === 1;
+    }
+
     public function videoModels()
     {
         return $this->respond(function () {
             $models = ModelHubVideoClient::configured()->textVideoModels(includeReferenceLimits: true);
             return ['models' => array_values(array_filter($models, static fn(array $model): bool =>
-                $model['max_seconds'] >= self::MIN_MODEL_SECONDS
+                $model['max_seconds'] >= self::MIN_MODEL_SECONDS && !self::isWan3($model['model'])
             ))];
         });
     }
@@ -81,9 +86,12 @@ final class ViralRemixController extends BaseApiController
         }
 
         if (!isset($input['remix_storyboard']) && ($input['reference_video_seconds'] ?? 0) > 45) {
-            throw new InvalidArgumentException('超过 45 秒的原片请使用分镜复刻');
+            throw new InvalidArgumentException('超过 45 秒的原片请使用分段复刻');
         }
         $options = CanvasVideoService::options($input);
+        if (self::isWan3($options['model'])) {
+            throw new InvalidArgumentException('爆款复刻已不支持 Wan 3.0，请重新选择模型');
+        }
         // 与模型列表共用同一份短期目录。这里限制模型能力，允许生成更短的分段。
         $catalog = ModelHubCatalogService::cached();
         if (($catalog['synced_at'] ?? 0) < time() - 300) {
