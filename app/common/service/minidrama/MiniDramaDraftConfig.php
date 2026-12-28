@@ -78,6 +78,12 @@ final class MiniDramaDraftConfig
             }
         }
         $saved = ['version' => 1] + compact('prompt', 'seconds', 'provider', 'model', 'topics', 'style', 'ratio');
+        if (isset($config['size']) && $config['size'] !== '') {
+            if ($model === '' || !ModelHubVideoClient::isSize($config['size'])) {
+                throw new InvalidArgumentException('起草视频尺寸无效，请重新选择模型和分辨率');
+            }
+            $saved['size'] = $config['size'];
+        }
         if (array_key_exists('plot_mode', $config) && $config['plot_mode'] !== null && $config['plot_mode'] !== '') {
             if ($config['plot_mode'] !== 'smart') {
                 throw new InvalidArgumentException('所选爆款剧情模式无效');
