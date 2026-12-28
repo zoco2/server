@@ -464,17 +464,23 @@ PROMPT;
     private static function resolveCovers(array $rows, bool $admin = false): array
     {
         $ids = [];
+        $backgrounds = [];
         foreach ($rows as $index => $row) {
+            if ((int)($row['tenant_id'] ?? 0) !== 0 || (int)($row['user_id'] ?? 0) !== 0) {
+                continue;
+            }
             $cover = (string)($row['cover_url'] ?? '');
-            if ((int)($row['tenant_id'] ?? 0) === 0 && (int)($row['user_id'] ?? 0) === 0
-                && str_starts_with($cover, self::COVER_PREFIX)) {
+            if (str_starts_with($cover, self::COVER_PREFIX)) {
                 $ids[$index] = (int)substr($cover, strlen(self::COVER_PREFIX));
             }
+            if (!empty($row['card_background_file_id'])) {
+                $backgrounds[$index] = (int)$row['card_background_file_id'];
+            }
         }
-        if (!$ids) {
-            return $rows;
+        $urls = MiniDramaLegacyTemplateMedia::platformImageUrls(array_merge($ids, $backgrounds));
+        foreach ($backgrounds as $index => $id) {
+            $rows[$index]['card_background_url'] = $urls[$id] ?? '';
         }
-        $urls = MiniDramaLegacyTemplateMedia::platformImageUrls($ids);
         foreach ($ids as $index => $id) {
             $rows[$index]['cover_url'] = $urls[$id] ?? '';
             if ($admin && $rows[$index]['cover_url'] !== '') {
@@ -551,6 +557,7 @@ PROMPT;
         $row = self::resolveCovers([$row], true)[0];
         return self::describe($row, true) + [
             'cover_file_id' => $row['cover_file_id'] ?? null,
+            'card_background_file_id' => empty($row['card_background_url']) ? null : (int)$row['card_background_file_id'],
             'audience' => $audience,
             'recipients' => $audience === 'selected' ? MiniDramaPlotAudience::detail($id) : [],
         ];
@@ -564,6 +571,18 @@ PROMPT;
             throw new InvalidArgumentException('无效的预设编号');
         }
         $data = self::validateAdminInput($input, $id);
+        // 旧版编辑表单没有此字段，保存其它字段时原样保留。只有显式清除才重置。
+        if (array_key_exists('card_background_file_id', $input)) {
+            $background = MiniDramaLibrary::id($input['card_background_file_id']);
+            if (in_array('card_background_file_id', self::tableFields(), true)) {
+                if ($background !== null) {
+                    MiniDramaPlotBackground::requireFile($background);
+                }
+                $data['card_background_file_id'] = $background ?? 0;
+            } elseif ($background !== null) {
+                throw new InvalidArgumentException('请先执行剧情卡片背景升级脚本');
+            }
+        }
         $audience = $input['audience'] ?? ($id ? '' : 'all');
         if (!in_array($audience, ['all', 'selected'], true) || !self::hasAudience()) {
             throw new InvalidArgumentException('请检查升级脚本并选择开放范围');
@@ -831,6 +850,7 @@ PROMPT;
             ],
             'style_hint' => (string)($row['style_hint'] ?? ''),
             'cover_url' => (string)($row['cover_url'] ?? ''),
+            'card_background_url' => (string)($row['card_background_url'] ?? ''),
             'sort' => (int)($row['sort'] ?? 0),
             'use_count' => (int)($row['use_count'] ?? 0),
             'is_mine' => (int)($row['user_id'] ?? 0) > 0,

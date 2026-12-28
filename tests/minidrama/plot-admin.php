@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 use app\common\service\minidrama\MiniDramaPlotAudience as Audience;
+use app\common\service\minidrama\MiniDramaPlotBackground as Background;
 use app\common\service\minidrama\MiniDramaPlotSkills as Skills;
 use app\common\enum\FileEnum;
 use think\facade\Db;
@@ -56,6 +57,23 @@ try {
     expectPlot(Skills::adminList(['keyword'=>$name])['items'][0]['cover_url']===$url
         && Skills::hotList(1,$t,$u)[0]['cover_url']===$url && Skills::catalog($filter,$t,$u)['items'][0]['cover_url']===$url,
         'admin, hot and catalog covers match');
+    deniedPlot(fn()=>Skills::adminSave(['card_background_file_id'=>$coverId] + $result, $admin), 'ordinary cover cannot be used as a background');
+    $bgId = (int)Db::name('file')->insertGetId(['uri'=>Background::DIRECTORY.'/bg-'.$name.'.jpg'] + $file);
+    $result = Skills::adminSave(['card_background_file_id'=>$bgId] + $result, $admin);
+    $card = Skills::catalog($filter,$t,$u)['items'][0];
+    expectPlot($result['card_background_file_id']===$bgId && str_contains($card['card_background_url'], '/bg-')
+        && $card['cover_url']===$url && !isset($card['card_background_file_id']), 'separate preset background, no internal id on PC');
+    unset($result['card_background_file_id']);
+    $result = Skills::adminSave($result,$admin);
+    expectPlot($result['card_background_file_id']===$bgId, 'old editor preserves background');
+    $newBgId = (int)Db::name('file')->insertGetId(['uri'=>Background::DIRECTORY.'/other-'.$name.'.jpg'] + $file);
+    $result = Skills::adminSave(['card_background_file_id'=>$newBgId] + $result, $admin);
+    expectPlot($result['card_background_file_id']===$newBgId && $result['cover_url']===$url, 'background replaced independently');
+    Db::name('file')->where('id', $newBgId)->update(['delete_time'=>time()]);
+    expectPlot(Skills::catalog($filter,$t,$u)['items'][0]['card_background_url']==='', 'deleted background has no broken link');
+    deniedPlot(fn()=>Skills::adminSave($result,$admin), 'deleted background rejected');
+    $result = Skills::adminSave(['card_background_file_id'=>null] + $result, $admin);
+    expectPlot($result['card_background_url']==='' && $result['cover_url']===$url, 'clearing background preserves cover');
     $nextId = (int)Db::name('file')->insertGetId(['uri'=>'uploads/images/next-'.$name.'.jpg'] + $file);
     $result = Skills::adminSave(['cover_file_id'=>$nextId] + $result, $admin);
     expectPlot($result['cover_url']!==$url && Skills::hotList(1,$t,$u)[0]['id']===$id, 'replace preserves ranking');
@@ -72,7 +90,8 @@ try {
     expectPlot(Skills::findEnabled($id,$t,$u)['id']===$id && Audience::search([], $admin)['recent'][0]['user_id']==$two['user_id'], 'all users and retain last selection');
     Skills::adminStatus($id,false);
     deniedPlot(fn()=>Skills::findEnabled($id,$t,$u), 'disabled unavailable');
-    $mine = Skills::createMine($t,$u, $data + ['source_video_url'=>'https://example.org/video.mp4']);
+    $mine = Skills::createMine($t,$u, $data + ['source_video_url'=>'https://example.org/video.mp4', 'card_background_file_id'=>$bgId]);
+    expectPlot($mine['is_mine'] && $mine['card_background_url']==='', 'personal plots always use the built-in artwork');
     $private = $mine['id'];
     expectPlot(Skills::recordDetail($private)['skill_prompt']===$data['skill_prompt'] && Skills::adminList(['keyword'=>$name], true)['count']===1, 'private record and skill read');
     deniedPlot(fn()=>Skills::adminStatus($private,false), 'private status protected');

@@ -15,6 +15,7 @@
 namespace app\platformapi\controller;
 
 
+use app\common\service\minidrama\MiniDramaPlotBackground;
 use app\common\service\UploadService;
 use Exception;
 use think\response\Json;
@@ -36,6 +37,15 @@ class UploadController extends BaseAdminController
     {
         try {
             $cid = $this->request->post('cid', 0);
+            if ($this->request->post('purpose') === MiniDramaPlotBackground::PURPOSE) {
+                $file = $this->request->file('file');
+                if (!$file instanceof \think\file\UploadedFile || !$file->isValid()) {
+                    return $this->fail('请选择有效的卡片背景');
+                }
+                MiniDramaPlotBackground::validateImage($file->getPathname(), $file->getOriginalExtension());
+                $result = UploadService::image($cid, saveDir: MiniDramaPlotBackground::DIRECTORY);
+                return $this->success('上传成功', $result + ['purpose' => MiniDramaPlotBackground::PURPOSE]);
+            }
             $result = UploadService::image($cid);
             return $this->success('上传成功', $result);
         } catch (Exception $e) {
