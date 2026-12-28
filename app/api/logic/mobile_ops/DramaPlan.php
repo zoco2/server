@@ -147,6 +147,13 @@ final class DramaPlan
         return $v;
     }
 
+    public const CAPTION_LENGTH = 60;
+
+    public static function caption(array $shot): string
+    {
+        return $shot['line'] !== '' ? $shot['line'] : $shot['text'];
+    }
+
     /** 缩放镜头时长到指定总秒数，至少 1 秒，最后一段消除累积舍入误差。 */
     public static function layout(array $d): array
     {

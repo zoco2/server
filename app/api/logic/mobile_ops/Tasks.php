@@ -181,14 +181,19 @@ final class Tasks
             });
         }
         $week = Problem::text($v, 'week', 10, '周起始日', false);
+        $month = Problem::text($v, 'month', 7, '月份', false);
         $days = [];
-        if ($week !== '') {
-            $zone = new \DateTimeZone('Asia/Shanghai');
-            $base = \DateTimeImmutable::createFromFormat('!Y-m-d', $week, $zone);
-            Problem::need($base && $base->format('Y-m-d') === $week, '请选择有效的周起始日', 'week');
+        $zone = new \DateTimeZone('Asia/Shanghai');
+        if ($week !== '' || $month !== '') {
+            $byMonth = $month !== '';
+            $key = $byMonth ? $month . '-01' : $week;
+            $base = \DateTimeImmutable::createFromFormat('!Y-m-d', $key, $zone);
+            $field = $byMonth ? 'month' : 'week';
+            Problem::need($base && $base->format('Y-m-d') === $key,
+                $byMonth ? '请选择有效的月份' : '请选择有效的周起始日', $field);
             $from = $base->getTimestamp();
-            $to = $base->modify('+7 days')->getTimestamp();
-            // 与列表使用同一身份、门店和关键词范围，仅统计本周有效任务，不受列表分页影响。
+            $to = $base->modify($byMonth ? '+1 month' : '+7 days')->getTimestamp();
+            // 周视图与月历只统计当前身份、门店、关键词范围内的有效任务。翻月只取按日汇总。
             $buckets = (clone $q)
                 ->where('cancelled_at', 0)
                 ->whereBetween('due_at', [$from, $to - 1])
@@ -199,11 +204,15 @@ final class Tasks
                 $key = $base->modify('+' . (int) $bucket['day_index'] . ' day')->format('Y-m-d');
                 $days[$key] = (int) $bucket['hits'];
             }
+            if ($byMonth) {
+                return ['month' => $month, 'days' => $days];
+            }
         }
         $date = Problem::text($v, 'date', 10, '日期', false);
         if ($date !== '') {
-            $start = strtotime($date . ' 00:00:00 Asia/Shanghai');
-            Problem::need($start && date('Y-m-d', $start) === $date, '日期格式无效');
+            $base = \DateTimeImmutable::createFromFormat('!Y-m-d', $date, $zone);
+            Problem::need($base && $base->format('Y-m-d') === $date, '日期格式无效');
+            $start = $base->getTimestamp();
             $q->whereBetween('due_at', [$start, $start + 86399])->order('due_at asc,id asc');
         } elseif (in_array($v['filter'] ?? '', ['open', 'done', 'review'], true)) {
             $filter = $v['filter'];

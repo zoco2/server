@@ -67,8 +67,8 @@ final class MaterialFeed
         }
         $byId = [];
         foreach ($groups as $source => $ids) {
-            $rows = $source === 'entry' ? $this->library->materialDetails($ids)
-                : $this->originals->materialDetails($source, $ids);
+            $rows = $source === 'entry' ? $this->library->materialDetails($ids, $term)
+                : $this->originals->materialDetails($source, $ids, $term);
             foreach ($rows as $row) {
                 $byId[$source . '.' . $row['id']] = $row;
             }

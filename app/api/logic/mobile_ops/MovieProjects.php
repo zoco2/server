@@ -244,7 +244,16 @@ final class MovieProjects
                 MoviePlan::put($row, $quote['steps']);
             }
         });
+        $shortenedCaptions = [];
+        if ($d['kind'] === 'drama' && $engine === 'local') {
+            foreach (DramaPlan::layout($d) as $index => $shot) {
+                if (mb_strlen(DramaPlan::caption($shot)) > DramaPlan::CAPTION_LENGTH) {
+                    $shortenedCaptions[] = $index + 1;
+                }
+            }
+        }
         return [
+            'shortenedCaptions' => $shortenedCaptions,
             'steps' => MoviePlan::summary($quote['steps'] ?? []),
             'offer' => $key,
             'points' => $quote['reserved'],

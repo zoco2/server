@@ -21,3 +21,6 @@
 
 # Private source videos for platform analysis jobs.
 /storage/minidrama-plot/
+
+# Private mobile task photos and poster exports.
+/storage/mobile-ops/

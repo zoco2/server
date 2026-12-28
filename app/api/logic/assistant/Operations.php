@@ -112,7 +112,7 @@ final class Operations
         }
         Problem::need($q->value($key) === $params['content'], '保存后核对失败，请重新加载资料');
         return $this->receipt($id, '已更新「' . $row['name'] . '」的' . MerchantBrand::SECTION_LABELS[$key] . '。',
-            $mobile ? 'knowledge' : 'brand', '查看品牌资料');
+            $mobile ? 'brandInfo' : 'brand', '查看品牌资料');
     }
 
     private function group(array $plan): array

@@ -116,7 +116,7 @@ final class Library
             : [];
     }
 
-    private function dto(array $a, bool $full = false, array $pc = []): array
+    private function dto(array $a, bool $full = false, array $pc = [], string $term = ''): array
     {
         return [
             'id' => (int) $a['id'],
@@ -130,7 +130,7 @@ final class Library
             'mine' => $a['visibility'] !== 'reference' && (int) $a['author'] === $this->s->memberId,
             'revision' => (int) $a['revision'],
             'time' => (int) $a['updated_at'],
-        ];
+        ] + SearchExcerpt::around((string) $a['body'], $term);
     }
 
     public function materials(string $type, string $search, bool $pick = false): Query
@@ -149,11 +149,11 @@ final class Library
         return $q;
     }
 
-    public function materialDetails(array $ids): array
+    public function materialDetails(array $ids, string $term = ''): array
     {
         $rows = $this->materials('', '')->whereIn('id', $ids)->select()->toArray();
         $sources = $this->pcKeys($ids);
-        return array_map(fn($a) => $this->dto($a, false, $sources), $rows);
+        return array_map(fn($a) => $this->dto($a, false, $sources, $term), $rows);
     }
 
     private function listing(array $v): array
@@ -195,7 +195,7 @@ final class Library
         $rows = $q->order('updated_at desc,id desc')->page($page, 18)->select()->toArray();
         $sources = $this->pcKeys(array_column($rows, 'id'));
         return [
-            'list' => array_map(fn($a) => $this->dto($a, false, $sources), $rows),
+            'list' => array_map(fn($a) => $this->dto($a, false, $sources, $search), $rows),
             'total' => $total,
             'more' => $page * 18 < $total,
         ];
@@ -524,6 +524,9 @@ final class Library
             return ClipCover::read($this->s, $a['file_key']);
         }
         Problem::allow($a && preg_match('/^[a-f0-9]{48}\.jpg$/D', $a['file_key']));
+        if (!empty($input['revision'])) {
+            Problem::need((int)$input['revision'] === (int)$a['revision'], '图片已更新，请重新选择');
+        }
         (new PcLibrary($this->s))->assertReference($a);
         $path = $this->mediaFolder() . $a['file_key'];
         Problem::need(is_file($path), '图片文件暂不可用');

@@ -177,7 +177,12 @@ final class Identity
             if (!$b || !$s) {
                 continue;
             }
-            $options[] = ['user' => $u, 'member' => $m, 'name' => $b['name'] . ' · ' . $s['name']];
+            $options[] = [
+                'user' => $u,
+                'member' => $m,
+                'name' => $b['name'] . ' · ' . $s['name'],
+                'address' => (string) ($s['address'] ?? ''),
+            ];
         }
         Problem::need(
             $options,
@@ -191,9 +196,18 @@ final class Identity
         if (count($options) > 1) {
             // 每个候选只发短时、单用途选择票据，微信动态码不可重复交换。
             $choices = [];
+            $names = array_count_values(array_column($options, 'name'));
             foreach ($options as $o) {
                 $r = $this->issue($o['user'], (int) $o['member']['brand_id'], $o['member'], 'pick');
-                $choices[] = ['name' => $o['name'], 'ticket' => $r['token']];
+                $choices[] = [
+                    'name' => $o['name'],
+                    'ticket' => $r['token'],
+                    'brandLabel' => $r['identity']['brand'],
+                    'storeLabel' => $r['identity']['store'],
+                    'role' => $r['identity']['role'],
+                    // 同名分店才需要使用营业地址进行区分。
+                    'address' => $names[$o['name']] > 1 ? $o['address'] : '',
+                ];
             }
             return ['choices' => $choices];
         }

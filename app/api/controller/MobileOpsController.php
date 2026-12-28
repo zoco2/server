@@ -17,6 +17,7 @@ use app\api\logic\mobile_ops\{
     MovieHub,
     PcLibrary,
     MaterialFeed,
+    Promotion,
 };
 use think\facade\Log;
 
@@ -124,6 +125,7 @@ final class MobileOpsController extends BaseApiController
                     'importCopy'
                         => (new Library($s))->run($op, $v),
                     'contentFeed' => (new MaterialFeed($s))->read($v),
+                    'promotion' => (new Promotion($s))->read($v),
                     'pcSpeechList', 'pcSpeechPreview', 'pcIndex', 'pcBrowse', 'pcRead', 'pcCopy', 'useMedia' => (new PcLibrary(
                         $s,
                     ))->run($op, $v),
@@ -154,6 +156,7 @@ final class MobileOpsController extends BaseApiController
                     'nfcPrepare',
                     'nfcVerified',
                     'storefront',
+                    'storeCampaign',
                     'saveFront',
                     'storeCode'
                         => (new Tools($s))->run($op, $v),

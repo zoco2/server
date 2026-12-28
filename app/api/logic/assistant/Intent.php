@@ -320,7 +320,7 @@ final class Intent
         $content = $append && $before !== '' ? $before . "\n" . $body : $body;
         Problem::need(mb_strlen($content) <= 5000, '保存后将超过 5000 字，请精简后再试', 'text');
         return ['text' => ($append ? '补充' : '更新') . '「' . $brand['name'] . '」的' . $label, 'detail' => $content,
-            'before' => $before, 'topic' => $mobile ? 'knowledge' : 'brand', 'note' => '保存后对该品牌生效。', 'confirm' => '确认保存',
+            'before' => $before, 'topic' => $mobile ? 'brandInfo' : 'brand', 'note' => '保存后对该品牌生效。', 'confirm' => '确认保存',
             '_slot' => $slot,
             '_plan' => ['kind' => 'brand', 'id' => (int)$brand['id'], 'brand' => $brand['name'], 'section' => $key,
                 'version' => hash('sha256', $before), 'content' => $content]];

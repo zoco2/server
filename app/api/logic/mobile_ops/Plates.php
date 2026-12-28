@@ -74,7 +74,7 @@ final class Plates
             'code' => $code,
             'name' => $row['remark'] ?: '门店码牌',
             'url' => $valid ? $url : '',
-            'reason' => $valid ? '' : '还没有可用的公开地址，请先在服务端配置 NFC_PUBLIC_ORIGIN 为正式 HTTPS 域名。',
+            'reason' => $valid ? '' : '请联系站点管理员配置码牌的 HTTPS 域名，刷新后再写码。',
         ];
     }
 }

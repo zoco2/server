@@ -24,7 +24,7 @@ final class Overview
                 'movies' => $this->movies($s),
                 'draft', 'library' => $this->drafts($s),
                 'stores', 'team' => $this->stores($s),
-                'knowledge' => $this->brands($s),
+                'brandInfo' => $this->brands($s),
                 default => null,
             };
         }
@@ -76,8 +76,8 @@ final class Overview
             }
             $lines[] = $row['name'] . ' · ' . ($missing ? '待补充' . implode('、', $missing) : '四段资料均已填写');
         }
-        $result = $this->summary($s ? 'knowledge' : 'brand',
-            $lines ? '品牌资料检查（按最近创建的 10 个品牌）' : '当前账号还没有可用品牌，请先联系负责人分配品牌。',
+        $result = $this->summary($s ? 'brandInfo' : 'brand',
+            $lines ? ($s ? '当前品牌资料检查' : '品牌资料检查（按最近创建的 10 个品牌）') : '当前账号还没有可用品牌，请先联系负责人分配品牌。',
             $lines, '完善资料');
         if (!$s && $lines) {
             $result['links'][] = Guides::link('geo', '去做 GEO 诊断');
@@ -272,7 +272,7 @@ final class Overview
         $states = ['draft' => '草稿', 'queued' => '排队中', 'running' => '进行中', 'waiting' => '等待结果',
             'review' => '待核对', 'ready' => '已完成', 'error' => '生成失败', 'import_error' => '保存失败'];
         $lines = array_map(fn($r) => $r['title'] . ' · ' . ($states[$r['state']] ?? '查看详情'), array_slice($result['list'], 0, 5));
-        return $this->summary('movies', '我的作品 ' . $result['total'] . ' 件', $lines, '查看作品记录');
+        return $this->summary('movies', '我的作品 ' . $result['total'] . ' 件', $lines, '查看视频作品');
     }
 
     private function drafts(Scope $s): array

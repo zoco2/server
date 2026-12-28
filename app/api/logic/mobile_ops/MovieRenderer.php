@@ -34,7 +34,7 @@ final class MovieRenderer
                 $heading = $d['kind'] === 'story' ? $d['subject'] : ($i === 0 ? $d['title'] : '');
                 if ($layout) {
                     $heading = $d['subject'] ?: $d['storeName'];
-                    $caption = mb_substr($layout[$i]['line'] ?: $layout[$i]['text'], 0, 60);
+                    $caption = mb_substr(DramaPlan::caption($layout[$i]), 0, DramaPlan::CAPTION_LENGTH);
                 }
                 if ($d['kind'] === 'avatar') {
                     $heading = '';

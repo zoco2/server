@@ -64,7 +64,7 @@ final class PcLibrary
                 ->select()
                 ->toArray();
             $result = [
-                'list' => $this->present($type, array_slice($rows, 0, 12), false),
+                'list' => $this->present($type, array_slice($rows, 0, 12), false, $search),
                 'more' => count($rows) > 12,
             ];
             if ($total !== null) {
@@ -175,13 +175,13 @@ final class PcLibrary
         return $q;
     }
 
-    public function materialDetails(string $type, array $ids): array
+    public function materialDetails(string $type, array $ids, string $term = ''): array
     {
         $q = $this->materials($type, '');
         [, $name, $fields] = self::FIELDS[$type];
         $rows = $q->field('id,update_time,' . ($name === 'id' ? '' : $name . ',') . $fields)
             ->whereIn('id', $ids)->select()->toArray();
-        return $this->present($type, $rows, false);
+        return $this->present($type, $rows, false, $term);
     }
 
     private function query(string $type): Query
@@ -264,7 +264,7 @@ final class PcLibrary
         return $covers;
     }
 
-    private function present(string $type, array $rows, bool $full): array
+    private function present(string $type, array $rows, bool $full, string $term = ''): array
     {
         $covers = $this->covers($type, $rows);
         $tasks = [];
@@ -330,7 +330,7 @@ final class PcLibrary
                 'hasFile' => !empty($file['uri']),
                 'video' => $video,
                 'time' => (int) $row['update_time'],
-            ];
+            ] + SearchExcerpt::around((string) $body, $term);
         }
         return $result;
     }
