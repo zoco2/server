@@ -22,7 +22,7 @@ final class MiniDramaPlotSkillLinkAnalyzer
     private const ESTIMATED_TOKENS = 12_000;
     private const MAX_OUTPUT_TOKENS = 4_096;
     private const MAX_INPUT_LENGTH = 2_000;
-    private const MAX_VIDEO_BYTES = 134_217_728; // 128 MiB
+    public const MAX_VIDEO_BYTES = 134_217_728; // 128 MiB
 
     private const CATEGORY_DEFAULT_COVERS = [
         '红果爆款' => '/images/minidrama/plot-skills/viral_conflict_twist_drama.jpg',
@@ -91,12 +91,20 @@ final class MiniDramaPlotSkillLinkAnalyzer
         ?string $rules = null
     ): array
     {
-        $source = self::extractShareInput(trim((string)($input['url'] ?? '')), $resolveVideo === null);
-        $url = $source['url'];
-        $caption = mb_substr(trim((string)($input['caption'] ?? $source['share_caption'])), 0, 500, 'UTF-8');
+        if (isset($input['video_file_id'])) {
+            $id = MiniDramaLibrary::id($input['video_file_id']);
+            $url = MiniDramaPlotVideo::PREFIX . $id;
+            $caption = '';
+            $video = MiniDramaPlotVideo::url($id);
+            self::assertSafeOutboundUrl($video);
+        } else {
+            $source = self::extractShareInput(trim((string)($input['url'] ?? '')), $resolveVideo === null);
+            $url = $source['url'];
+            $caption = mb_substr(trim((string)($input['caption'] ?? $source['share_caption'])), 0, 500, 'UTF-8');
+            $video = $resolveVideo ? $resolveVideo($url) : self::platformMedia($url);
+        }
         $system = MiniDramaPlotSkills::extractionPrompt($rules);
         $client = MiniDramaScriptGeneration::chatClient();
-        $video = $resolveVideo ? $resolveVideo($url) : self::platformMedia($url);
         if (!is_string($video) || !preg_match('#^https?://#i', $video)) {
             throw new RuntimeException('没有获取到可播放的视频，已停止分析。请换用公开分享链接或 MP4 直链。');
         }
@@ -175,14 +183,26 @@ final class MiniDramaPlotSkillLinkAnalyzer
             $categoryHint = '';
         }
 
-        $extracted = self::extractShareInput($rawText, $mediaResolver === null);
-        $url = $extracted['url'];
-        $shareCaption = $extracted['share_caption'];
+        $fileId = isset($input['video_file_id']) ? MiniDramaLibrary::id($input['video_file_id']) : null;
+        if ($fileId !== null) {
+            if ($rawText !== '') {
+                throw new InvalidArgumentException('请只选择一个视频来源');
+            }
+            $url = MiniDramaPlotVideo::PREFIX . $fileId;
+            $shareCaption = '';
+            $video = MiniDramaPlotVideo::url($fileId, $tenantId, $userId);
+            self::assertSafeOutboundUrl($video, $draftExtractor === null);
+            // 上传的原片已经入库，直接传给模型，避免对私有签名地址再次转存或追加截帧参数。
+            $media = ['video_url' => $video];
+        } else {
+            $extracted = self::extractShareInput($rawText, $mediaResolver === null);
+            $url = $extracted['url'];
+            $shareCaption = $extracted['share_caption'];
+            $media = $mediaResolver !== null
+                ? (array)$mediaResolver($tenantId, $userId, $url, $shareCaption)
+                : self::resolveMedia($tenantId, $userId, $url, $shareCaption);
+        }
         $system = $draftExtractor === null ? MiniDramaPlotSkills::extractionPrompt() : '';
-
-        $media = $mediaResolver !== null
-            ? (array)$mediaResolver($tenantId, $userId, $url, $shareCaption)
-            : self::resolveMedia($tenantId, $userId, $url, $shareCaption);
 
         $videoUrl = trim((string)($media['video_url'] ?? ''));
         $imageUrls = array_values(array_filter(

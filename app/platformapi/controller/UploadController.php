@@ -16,6 +16,7 @@ namespace app\platformapi\controller;
 
 
 use app\common\service\minidrama\MiniDramaPlotBackground;
+use app\common\service\minidrama\MiniDramaPlotVideo;
 use app\common\service\UploadService;
 use Exception;
 use think\response\Json;
@@ -63,6 +64,9 @@ class UploadController extends BaseAdminController
     {
         try {
             $cid = $this->request->post('cid', 0);
+            if ($this->request->post('purpose') === MiniDramaPlotVideo::PURPOSE) {
+                return $this->success('上传成功', MiniDramaPlotVideo::upload((int)$cid));
+            }
             $result = UploadService::video($cid);
             return $this->success('上传成功', $result);
         } catch (Exception $e) {
