@@ -283,6 +283,9 @@ namespace {
 
     [$first, $second] = story(1);
     [$other] = story(2);
+    $draftSpec = array_intersect_key($first, array_flip(['provider','model','size','seconds']));
+    check(Videos::estimateDraft($draftSpec) === ['reserved_points' => '3.00'], '首页只返回预估点数，无分镜提交凭据');
+    reject(fn() => Videos::estimateDraft(['seconds'=>0] + $draftSpec), '首页拒绝无效视频时长');
     reject(fn() => Videos::quote(17, ['previous_shot_id' => $other['shot_id']] + $second), '不能跨剧本衔接');
     reject(fn() => Videos::quote(17, ['previous_shot_id' => $second['shot_id']] + $first), '不能倒序衔接');
     $a = order($first);

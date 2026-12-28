@@ -259,7 +259,7 @@ PROMPT;
             ->page($pageNo, $pageSize)
             ->select()
             ->toArray();
-        $items = array_map(static fn(array $row): array => self::describe($row, false), $rows);
+        $items = array_map(static fn(array $row): array => self::describe($row, false), self::resolveCovers($rows));
 
         $selected = null;
         if ($selectedId !== null) {
@@ -277,7 +277,7 @@ PROMPT;
                 $applyVisibleScope($selectedQuery);
                 $selectedRow = $selectedQuery->find();
                 if (is_array($selectedRow)) {
-                    $selected = self::describe($selectedRow, false);
+                    $selected = self::describe(self::resolveCovers([$selectedRow])[0], false);
                 }
             }
         }
@@ -312,7 +312,7 @@ PROMPT;
             ->select()
             ->toArray();
 
-        return array_map(static fn(array $row): array => self::describe($row, false), $rows);
+        return array_map(static fn(array $row): array => self::describe($row, false), self::resolveCovers($rows));
     }
 
     /** 记录一次平台用户选用该爆款剧情生成剧本（统计异常不阻断主生成链路）。 */
@@ -349,7 +349,7 @@ PROMPT;
             ->select()
             ->toArray();
 
-        return array_map(static fn(array $row): array => self::describe($row, false), $rows);
+        return array_map(static fn(array $row): array => self::describe($row, false), self::resolveCovers($rows));
     }
 
     /** 后端剧本生成读取完整启用预设（支持平台预设与当前用户自己的「我的」剧情，含 skill_prompt）。 */
@@ -367,7 +367,7 @@ PROMPT;
         if (!is_array($row) || trim((string)($row['skill_prompt'] ?? '')) === '') {
             throw new InvalidArgumentException('所选爆款剧情暂不可用，请重新选择');
         }
-        return self::describe($row, true);
+        return self::describe(self::resolveCovers([$row])[0], true);
     }
 
     /** 用户粘贴短视频分享链接自动分析并保存为个人「我的」爆款剧情。 */
@@ -458,6 +458,32 @@ PROMPT;
         return trim($prompt);
     }
 
+    // cover_url 兼容原有静态路径和公开链接。新上传只保存文件标识，读取时按存储配置生成可用链接。
+    private const COVER_PREFIX = 'platform-file:';
+
+    private static function resolveCovers(array $rows, bool $admin = false): array
+    {
+        $ids = [];
+        foreach ($rows as $index => $row) {
+            $cover = (string)($row['cover_url'] ?? '');
+            if ((int)($row['tenant_id'] ?? 0) === 0 && (int)($row['user_id'] ?? 0) === 0
+                && str_starts_with($cover, self::COVER_PREFIX)) {
+                $ids[$index] = (int)substr($cover, strlen(self::COVER_PREFIX));
+            }
+        }
+        if (!$ids) {
+            return $rows;
+        }
+        $urls = MiniDramaLegacyTemplateMedia::platformImageUrls($ids);
+        foreach ($ids as $index => $id) {
+            $rows[$index]['cover_url'] = $urls[$id] ?? '';
+            if ($admin && $rows[$index]['cover_url'] !== '') {
+                $rows[$index]['cover_file_id'] = $id;
+            }
+        }
+        return $rows;
+    }
+
     private static function platformQuery()
     {
         return Db::name(self::TABLE)->whereNull('delete_time')->where('tenant_id', 0)->where('user_id', 0);
@@ -499,6 +525,9 @@ PROMPT;
         $size = max(1, min(100, (int)($input['page_size'] ?? 20)));
         $page = min(max(1, (int)ceil($count / $size)), max(1, (int)($input['page_no'] ?? 1)));
         $items = $query->fieldRaw($fields)->order('s.id', 'desc')->page($page, $size)->select()->toArray();
+        if (!$records) {
+            $items = self::resolveCovers($items);
+        }
         return ['categories' => self::CATEGORIES, 'items' => $items, 'count' => $count, 'page_no' => $page];
     }
 
@@ -519,7 +548,9 @@ PROMPT;
             throw new InvalidArgumentException('爆款剧情预设不存在');
         }
         $audience = $row['audience'] ?? 'all';
+        $row = self::resolveCovers([$row], true)[0];
         return self::describe($row, true) + [
+            'cover_file_id' => $row['cover_file_id'] ?? null,
             'audience' => $audience,
             'recipients' => $audience === 'selected' ? MiniDramaPlotAudience::detail($id) : [],
         ];
@@ -733,6 +764,13 @@ PROMPT;
             throw new InvalidArgumentException('风格建议最多 80 字');
         }
         $coverUrl = trim((string)($input['cover_url'] ?? ''));
+        $fileId = MiniDramaLibrary::id($input['cover_file_id'] ?? null);
+        if ($fileId !== null) {
+            MiniDramaLegacyTemplateMedia::platformImageSource(['platform_file_id' => $fileId]);
+            $coverUrl = self::COVER_PREFIX . $fileId;
+        } elseif (str_starts_with($coverUrl, self::COVER_PREFIX)) {
+            throw new InvalidArgumentException('请重新上传剧情封面');
+        }
         if (mb_strlen($coverUrl, 'UTF-8') > 500) {
             throw new InvalidArgumentException('预览封面链接最多 500 字符');
         }

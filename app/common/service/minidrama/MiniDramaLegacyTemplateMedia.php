@@ -115,6 +115,21 @@ final class MiniDramaLegacyTemplateMedia
         }
     }
 
+    /** 平台预设共用素材库权限，整页只读取一次文件记录。 */
+    public static function platformImageUrls(array $ids): array
+    {
+        if (!$ids) {
+            return [];
+        }
+        $media = new self(0, 0);
+        $urls = [];
+        $rows = self::platformFiles(FileEnum::IMAGE_TYPE)->whereIn('id', array_unique($ids))->select();
+        foreach ($rows as $row) {
+            $urls[(int)$row['id']] = $media->fileUrl(self::validPlatformFile($row));
+        }
+        return $urls;
+    }
+
     public static function platformImageSource(array $locator): array
     {
         if (isset($locator['static_path']) && self::staticPath($locator['static_path'])) {
