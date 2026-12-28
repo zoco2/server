@@ -304,6 +304,9 @@ final class Identity
             'phone' => Scope::mask($s->member['phone'] ?? ''),
             'ai' => $s->ai,
             'assistantEnabled' => \app\api\logic\assistant\Availability::enabled($s->tenant),
+            // 仅当该入口随正式版本上线后才显示，不能以本机存在开发类判断。
+            'storeMenuEnabled' => filter_var(env('mobile_ops.store_menu_published', false), FILTER_VALIDATE_BOOLEAN)
+                && class_exists(\app\api\logic\StoreMenu::class),
             'bound' => $s->member['bound'] ?? false,
             'storeId' => $s->storeId,
             'hasPassword' => !empty($s->member['secret_hash']),

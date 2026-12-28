@@ -129,6 +129,8 @@ class Workerman extends Command
         }
         self::registerTaskWorker('wenan-seed-card-runner', [SeedCardJobService::class, 'work']);
         self::registerTaskWorker('model-hub-seed-card-runner', [ModelHubSeedCardJobService::class, 'work']);
+        self::registerTaskWorker('store-menu-image-poller',
+            [\app\common\service\model_hub\ModelHubStoreMenu::class, 'pollDue'], 5);
         self::registerTaskWorker('minidrama-model-hub-poller',
             [\app\common\service\minidrama\MiniDramaVisualImages::class, 'pollDue'], 3);
 

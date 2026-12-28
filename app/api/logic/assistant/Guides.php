@@ -11,6 +11,25 @@ final class Guides
     public function __construct(private Actor $actor)
     {
         $this->items = $actor->mobile ? $this->phone() : $this->desktop();
+        $readOnly = $actor->mobile && !$actor->mobile->ai;
+        $this->items['menu'] = [
+            $readOnly ? '查看门店报价图' : '用 AI 菜单生成门店报价图',
+            'AI 菜单|AI菜单|价目表|报价图|价格表|门店菜单|菜单图|菜单报价|菜单海报|做菜单|生成菜单',
+            $readOnly ? [
+                '打开 AI 菜单，核对当前门店，向下查看生成记录。',
+                '选择已保存的版本，查看大图或保存原图。需要生成新图请联系品牌负责人开通 AI 权限。',
+            ] : [
+                '打开 AI 菜单，选择门店，填写菜单标题。',
+                '逐项填写名称、价格和单位。也可以点「批量粘贴」，每行一项，例如「招牌拿铁 25元/杯」。',
+                '选择风格和图片比例，点「生成报价图」。核对每项价格和本次预计算力后，点「确认生成」。',
+                '在生成记录中查看或保存原图。不满意可修改画面要求，点「重新生成」。每次单独确认算力，旧版会保留。',
+            ],
+            '打开 AI 菜单',
+        ];
+        if ($actor->mobile) {
+            // 手机已发布入口不包含菜单模块。保留桌面客户端现有的使用指引。
+            unset($this->items['menu']);
+        }
         if (!$actor->mobile && !StoreTasks::enabled()) {
             unset($this->items['operations']);
         }
@@ -121,6 +140,9 @@ final class Guides
 
     public function match(string $text): string
     {
+        if ($this->has('menu') && preg_match('/AI\s*菜单|门店菜单|菜单(?:海报|图|报价)|(?:做|制作|生成|设计)菜单|报价图|价目表|价格表/iu', $text)) {
+            return 'menu';
+        }
         if ($this->has('avatar') && preg_match('/(?:照片|人像|图片|头像).{0,12}(开口|说话|口播|念稿|动起来|配音|对口型)|(?:口播|说话).{0,10}(照片|图片)/u', $text)) {
             return 'avatar';
         }

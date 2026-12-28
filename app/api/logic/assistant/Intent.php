@@ -54,6 +54,10 @@ final class Intent
             $target = preg_match('/这|当前|现在/u', $text) ? $page : ($last['topic'] ?? $page);
             return $help->guide($target);
         }
+        if ($help->has('menu') && ($topic === 'menu' || (($last['topic'] ?? $page) === 'menu'
+            && preg_match('/^(?:不满意|换一张|重新生成|再来一张|怎么重新生成|怎么保存)(?:呢|一下)?[！!。？?]*$/u', $text)))) {
+            return $help->guide('menu');
+        }
         $problem = Troubleshooting::answer($this->actor, $help, $text, $topic ?: ($last['topic'] ?? $page));
         if ($problem) {
             return $problem;
