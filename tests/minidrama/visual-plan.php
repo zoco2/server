@@ -314,7 +314,7 @@ echo "MiniDrama visual plan persistence, revisions, permissions, pending files a
 $config = [
     'version' => 1, 'prompt' => "  @角色「1·茶师」准备茶具\n客人到来。", 'seconds' => '31',
     'provider' => 'studio', 'model' => 'video:1.0', 'topics' => ['悬疑反转', '门店体验', '最后一杯茶'],
-    'style' => '电影感｜窗边暖光', 'ratio' => '9:16',
+    'style' => '电影感｜窗边暖光', 'ratio' => '9:16', 'size' => '1080x1920',
 ];
 $submitted = $config + ['start' => true, 'reserved_points' => '10', 'task_id' => 999, 'secret' => 'do-not-copy'];
 $request->setMethod('POST')->withPost(['draft_config' => $submitted, 'visual_plan' => $plan] + $input);
@@ -331,6 +331,7 @@ Subtitles::save(17, ['project_id' => $configId, 'settings' => $style]);
 check(Shots::list(17, $configId) === $board, '字幕设置不影响正在编辑的分镜');
 $configEdit = editInput($board);
 $custom = array_replace($config, ['seconds' => '', 'provider' => '', 'model' => '', 'ratio' => 'auto']);
+unset($custom['size']);
 Scripts::save(17, ['draft_config' => $custom] + $configEdit);
 $db->name('minidrama_project')->where('id', $configId)->update(['update_time' => $board['project']['update_time']]);
 $newBoard = Shots::list(17, $configId);
@@ -343,6 +344,7 @@ $withoutRevision = $configEdit;
 unset($withoutRevision['shots'], $withoutRevision['revision']);
 reject(fn() => Scripts::save(17, ['draft_config' => null] + $withoutRevision), '只修改配置也需要当前版本');
 foreach ([['version' => 2], ['topics' => [null]], ['prompt' => str_repeat('字', 6001)],
+    ['size' => '9:16'], ['size' => ['720p']], ['model' => '', 'provider' => '', 'size' => '720p'],
     ['style' => false], ['seconds' => '-1'], ['ratio' => '9:0'], ['model' => ''], ['provider' => 'url:secret']] as $patch) {
     reject(fn() => Scripts::save(17, ['draft_config' => $patch + $config] + $configEdit), '拒绝错误起草配置');
 }
