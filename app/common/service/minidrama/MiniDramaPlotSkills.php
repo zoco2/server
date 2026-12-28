@@ -370,7 +370,7 @@ PROMPT;
         return self::describe(self::resolveCovers([$row])[0], true);
     }
 
-    /** 用户粘贴短视频分享链接自动分析并保存为个人「我的」爆款剧情。 */
+    /** 用户上传视频或粘贴分享链接自动分析并保存为个人「我的」爆款剧情。 */
     public static function analyzeFromUrl(
         int $tenantId,
         int $userId,
@@ -531,7 +531,15 @@ PROMPT;
         $size = max(1, min(100, (int)($input['page_size'] ?? 20)));
         $page = min(max(1, (int)ceil($count / $size)), max(1, (int)($input['page_no'] ?? 1)));
         $items = $query->fieldRaw($fields)->order('s.id', 'desc')->page($page, $size)->select()->toArray();
-        if (!$records) {
+        if ($records) {
+            foreach ($items as $index => $item) {
+                // 仅在查看详情时签发个人原片的短时链接。
+                if (MiniDramaPlotVideo::id((string)$item['source_video_url']) !== null) {
+                    $items[$index]['source_video_url'] = '';
+                    $items[$index]['user_uploaded_video'] = true;
+                }
+            }
+        } else {
             $items = self::resolveCovers($items);
         }
         return ['categories' => self::CATEGORIES, 'items' => $items, 'count' => $count, 'page_no' => $page];
@@ -544,7 +552,7 @@ PROMPT;
         if (!$row) {
             throw new InvalidArgumentException('用户分析记录不存在或已删除');
         }
-        return self::describe($row, true);
+        return MiniDramaPlotVideo::describe(self::describe($row, true), (int)$row['tenant_id'], (int)$row['user_id']);
     }
 
     public static function adminDetail(int $id): array
@@ -555,7 +563,7 @@ PROMPT;
         }
         $audience = $row['audience'] ?? 'all';
         $row = self::resolveCovers([$row], true)[0];
-        return self::describe($row, true) + [
+        return MiniDramaPlotVideo::describe(self::describe($row, true)) + [
             'cover_file_id' => $row['cover_file_id'] ?? null,
             'card_background_file_id' => empty($row['card_background_url']) ? null : (int)$row['card_background_file_id'],
             'audience' => $audience,
@@ -569,6 +577,13 @@ PROMPT;
         $id = MiniDramaLibrary::id($input['id'] ?? null);
         if (isset($input['id']) && !$id) {
             throw new InvalidArgumentException('无效的预设编号');
+        }
+        $videoId = MiniDramaLibrary::id($input['source_video_file_id'] ?? null);
+        if ($videoId !== null) {
+            MiniDramaPlotVideo::url($videoId);
+            $input['source_video_url'] = MiniDramaPlotVideo::PREFIX . $videoId;
+        } elseif (str_starts_with(trim((string)($input['source_video_url'] ?? '')), MiniDramaPlotVideo::PREFIX)) {
+            throw new InvalidArgumentException('请重新上传视频');
         }
         $data = self::validateAdminInput($input, $id);
         // 旧版编辑表单没有此字段，保存其它字段时原样保留。只有显式清除才重置。

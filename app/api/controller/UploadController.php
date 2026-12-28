@@ -16,6 +16,7 @@ namespace app\api\controller;
 
 use app\api\logic\file\FileLogic;
 use app\common\enum\FileEnum;
+use app\common\service\minidrama\MiniDramaPlotVideo;
 use app\common\service\UploadService;
 use Exception;
 use think\response\Json;
@@ -63,6 +64,9 @@ class UploadController extends BaseApiController
         try {
             $this->syncTenantContext();
             $cid = FileLogic::uploadCid(FileEnum::VIDEO_TYPE, $this->request->post('cid', 0));
+            if ($this->request->post('purpose') === MiniDramaPlotVideo::PURPOSE) {
+                return $this->success('上传成功', MiniDramaPlotVideo::upload((int)$cid, $this->userId));
+            }
             $result = UploadService::video($cid, $this->userId, FileEnum::SOURCE_USER);
             return $this->success('上传成功', $result);
         } catch (Exception $e) {

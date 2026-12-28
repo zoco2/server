@@ -39,8 +39,17 @@ final class MiniDramaPlotAnalysisJobs
 
     public static function submit(int $admin, array $input): array
     {
-        $source = MiniDramaPlotSkillLinkAnalyzer::extractShareInput((string)($input['url'] ?? ''), false);
-        MiniDramaPlotSkillLinkAnalyzer::assertSafeOutboundUrl($source['url'], false);
+        $fileId = MiniDramaLibrary::id($input['video_file_id'] ?? null);
+        if ($fileId !== null) {
+            if (trim((string)($input['url'] ?? '')) !== '') {
+                throw new InvalidArgumentException('请只选择一个视频来源');
+            }
+            MiniDramaPlotSkillLinkAnalyzer::assertSafeOutboundUrl(MiniDramaPlotVideo::url($fileId), false);
+            $source = ['url' => MiniDramaPlotVideo::PREFIX . $fileId, 'share_caption' => ''];
+        } else {
+            $source = MiniDramaPlotSkillLinkAnalyzer::extractShareInput((string)($input['url'] ?? ''), false);
+            MiniDramaPlotSkillLinkAnalyzer::assertSafeOutboundUrl($source['url'], false);
+        }
         $request = (string)($input['request_id'] ?? bin2hex(random_bytes(16)));
         if (!preg_match('/\A[a-zA-Z0-9_-]{12,64}\z/', $request)) {
             throw new InvalidArgumentException('无效的提交编号，请刷新页面再试');
@@ -97,7 +106,7 @@ final class MiniDramaPlotAnalysisJobs
         $active = (int)(clone $query)->whereIn('status', self::ACTIVE)->count();
         $items = $query->field(self::FIELDS)->order('id', 'desc')->page($page, 20)->select()->toArray();
         foreach ($items as $index => $job) {
-            $items[$index] += MiniDramaPlotMedia::links($admin, $job);
+            $items[$index] = self::describe($admin, $job);
         }
         return ['items' => $items, 'active' => $active, 'count' => $count, 'page_no' => $page,
             'categories' => MiniDramaPlotSkills::CATEGORIES];
@@ -112,7 +121,22 @@ final class MiniDramaPlotAnalysisJobs
         if (is_string($job['result'])) {
             $job['result'] = json_decode($job['result'], true, 32, JSON_THROW_ON_ERROR);
         }
-        return $job + MiniDramaPlotMedia::links($admin, $job);
+        if (is_array($job['result'])) {
+            $job['result'] = MiniDramaPlotVideo::describe($job['result']);
+        }
+        return self::describe($admin, $job);
+    }
+
+    private static function describe(int $admin, array $job): array
+    {
+        // 票据依赖任务原始标识。列表轮询不重新签发原片地址。
+        $job += MiniDramaPlotMedia::links($admin, $job);
+        $id = MiniDramaPlotVideo::id($job['source_url']);
+        if ($id !== null) {
+            $job['source_url'] = '';
+            $job['video_file_id'] = $id;
+        }
+        return $job;
     }
 
     private static function expire(): void
@@ -156,7 +180,9 @@ final class MiniDramaPlotAnalysisJobs
             if (!self::canAnalyze($admin)) {
                 throw new InvalidArgumentException('管理员已停用或失去平台分析权限');
             }
-            $input = ['url' => $job['source_url'], 'caption' => $job['caption']];
+            $fileId = MiniDramaPlotVideo::id($job['source_url']);
+            $input = $fileId !== null ? ['video_file_id' => $fileId]
+                : ['url' => $job['source_url'], 'caption' => $job['caption']];
             $draft = $analyzer ? $analyzer($input, $onVideoReady)
                 : MiniDramaPlotSkillLinkAnalyzer::analyzeForPlatform($input, null, $onVideoReady, $job['prompt_rules'] ?? null);
             if (!$modelStarted || empty($draft['skill_prompt'])) {
@@ -171,7 +197,7 @@ final class MiniDramaPlotAnalysisJobs
             $error = $modelStarted ? '模型请求中断或超时，请确认平台用量后再试。'
                 : '视频解析失败，请检查作品是否公开，或使用 MP4 直链。';
             if (in_array(get_class($e), [InvalidArgumentException::class, RuntimeException::class], true)
-                && preg_match('/\A(请粘贴|平台未能|没有获取|链接域名|模型未|模型没有|管理员已|请在 Server|分析进程)/u', $e->getMessage())) {
+                && preg_match('/\A(请粘贴|上传的视频不可用|平台未能|没有获取|链接域名|模型未|模型没有|管理员已|请在 Server|分析进程)/u', $e->getMessage())) {
                 $error = mb_substr($e->getMessage(), 0, 320);
             }
             $update = ['status' => 'failed', 'error' => $error];

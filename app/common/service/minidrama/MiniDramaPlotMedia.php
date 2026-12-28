@@ -52,7 +52,7 @@ final class MiniDramaPlotMedia
         }
     }
 
-    private static function videoType(string $file): ?string
+    public static function videoType(string $file): ?string
     {
         $header = (string)@file_get_contents($file, false, null, 0, 16);
         return match (true) {
