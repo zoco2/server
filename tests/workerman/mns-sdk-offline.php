@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 // 仅替换 HTTP 客户端。SDK 的自动加载、构造、请求序列化和 XML 解析均走项目的 Composer 依赖。
 namespace GuzzleHttp {
+    use GuzzleHttp\Exception\ConnectException;
+    use GuzzleHttp\Promise\RejectedPromise;
+    use GuzzleHttp\Promise\PromiseInterface;
     use GuzzleHttp\Promise\FulfilledPromise;
     use GuzzleHttp\Psr7\Response;
     use Psr\Http\Message\RequestInterface;
@@ -11,6 +14,7 @@ namespace GuzzleHttp {
     final class Client
     {
         public static array $methods = [];
+        public static bool $failDns = false;
         private string $encodedBody = '';
 
         public function __construct(array $options)
@@ -18,13 +22,18 @@ namespace GuzzleHttp {
             \check($options['base_uri'] === 'https://offline.mns.example.invalid', 'Unexpected MNS endpoint');
         }
 
-        public function sendAsync(RequestInterface $request, array $options): FulfilledPromise
+        public function sendAsync(RequestInterface $request, array $options): PromiseInterface
         {
             \check($request->getUri()->getPath() === 'queues/sdk-test/messages', 'Unexpected MNS path');
             self::$methods[] = $request->getMethod();
             $query = $options['query'] ?? '';
             switch ($request->getMethod()) {
                 case 'POST':
+                    if (self::$failDns) {
+                        return new RejectedPromise(new ConnectException(
+                            'cURL error 28: Resolving timed out after 3000 milliseconds', $request
+                        ));
+                    }
                     $body = (string)$options['body'];
                     \check(str_contains($body, '<DelaySeconds>7</DelaySeconds>'), 'Missing delay');
                     \check(preg_match('~<MessageBody>([^<]+)</MessageBody>~', $body, $matches) === 1, 'Missing payload');
@@ -105,6 +114,15 @@ namespace {
         check($service->receiveMessage('sdk-test', 2, false) === null, 'Expected empty queue after acknowledgement');
         $assertRestored();
         check(Client::$methods === ['POST', 'GET', 'DELETE', 'GET'], 'Unexpected HTTP sequence');
+        Client::$failDns = true;
+        try {
+            $service->sendMessage('sdk-test', $body, 7);
+            throw new LogicException('DNS failure was swallowed');
+        } catch (RuntimeException $error) {
+            check($error->getMessage() === '发送消息失败: cURL error 28: Resolving timed out after 3000 milliseconds',
+                'The SDK no longer wraps DNS errors in the format recognized by the queue retry');
+        }
+        $assertRestored();
     } finally {
         restore_error_handler();
         error_reporting($previous);

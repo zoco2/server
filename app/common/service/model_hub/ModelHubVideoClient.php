@@ -293,18 +293,37 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         return ['body' => $response->body, 'type' => $type === 'application/octet-stream' ? 'video/mp4' : $type];
     }
 
-    /** Stream an owned, archived clip to a temporary file for the Smart Edit worker. */
+    /** @return array{stream:resource,type:string} 由响应接管临时文件，关闭句柄即删除。 */
+    public function openContent(string $videoId): array
+    {
+        $stream = tmpfile();
+        if ($stream === false) {
+            throw new RuntimeException('无法创建分镜视频临时文件');
+        }
+        try {
+            $type = $this->downloadForMerge($videoId, stream_get_meta_data($stream)['uri']);
+            return ['stream' => $stream, 'type' => $type];
+        } catch (\Throwable $error) {
+            fclose($stream);
+            throw $error;
+        }
+    }
+
+    /** 分镜播放、下载与剪辑共用落盘传输，完整校验后才能对外提供局部 Range。 */
     public function downloadForMerge(string $videoId, string $filename): string
     {
         $response = Requests::get(
             $this->baseUrl . '/videos/' . self::videoId($videoId) . '/content',
-            ['Authorization' => 'Bearer ' . $this->apiKey, 'Accept' => 'video/*, application/octet-stream'],
+            ['Authorization' => 'Bearer ' . $this->apiKey, 'Accept' => 'video/*, application/octet-stream',
+                'Accept-Encoding' => 'identity'],
             ['filename' => $filename, 'max_bytes' => self::MERGE_MEDIA_LIMIT + 1, 'timeout' => 120] + self::options()
         );
         clearstatcache(true, $filename);
         $bytes = filesize($filename);
         $type = strtolower(trim(explode(';', (string)($response->headers['content-type'] ?? ''), 2)[0]));
+        $length = trim((string)($response->headers['content-length'] ?? ''));
         if ((int)$response->status_code !== 200 || !$bytes || $bytes > self::MERGE_MEDIA_LIMIT
+            || isset($response->headers['content-range']) || ($length !== '' && $length !== (string)$bytes)
             || !in_array($type, ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'], true)) {
             throw new RuntimeException('无法读取分镜视频，或视频超过 256 MiB');
         }

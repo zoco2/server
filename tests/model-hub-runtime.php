@@ -1874,13 +1874,17 @@ PROMPT;
         $shotGatewayState = 'in_progress';
         $shotMedia = "\x00\x00\x00\x18ftypmp42";
         $shotGatewayReads = 0;
-        $GLOBALS['modelHubGet'] = static function (string $url) use (&$shotGatewayState, &$shotGatewayReads, $shotMedia, $jsonResponse): Response {
+        $GLOBALS['modelHubGet'] = static function (string $url, array $headers, array $options) use (&$shotGatewayState, &$shotGatewayReads, $shotMedia, $jsonResponse): Response {
             $shotGatewayReads++;
             if ($url === 'https://hub.test/v1/videos/vid_shot/content') {
                 $response = new Response();
                 $response->status_code = 200;
                 $response->headers['content-type'] = 'video/mp4';
-                $response->body = $shotMedia;
+                if (isset($options['filename'])) {
+                    file_put_contents($options['filename'], $shotMedia);
+                } else {
+                    $response->body = $shotMedia;
+                }
                 return $response;
             }
             return match ($url) {
@@ -2061,8 +2065,17 @@ PROMPT;
             && $db->name('minidrama_asset')->where('job_id', $shotJob['job_id'])->count() === 1
             && $imageBalance() === [round($initialShotBalance[0] - 2, 2), round($initialShotBalance[1] - 2, 2)],
             '回调按真实账单退回差额，只登记一次视频，重开可找回');
+        $sentVideo = static function (\think\Response $response): string {
+            ob_start();
+            try {
+                $response->send();
+                return (string)ob_get_contents();
+            } finally {
+                ob_end_clean();
+            }
+        };
         $shotPreview = $dispatch([], $token, 'GET', path: $mini . 'shotVideoContent', query: $shotJobQuery);
-        check($shotPreview->getCode() === 200 && $shotPreview->getContent() === $shotMedia
+        check($shotPreview->getCode() === 200 && $sentVideo($shotPreview) === $shotMedia
             && $dispatch([], $sameTenantOtherToken, 'GET', path: $mini . 'shotVideoContent', query: $shotJobQuery)->getCode() === 404,
             '只有视频所有者可以加载预览');
         $completedRecord = $loadHistory()['items'][0];
@@ -2163,9 +2176,9 @@ PROMPT;
         $assetTable->update(['gateway_resource_id' => 'vid_shot']);
         $previewRange = $dispatch([], '', 'GET', path: $playbackPath, headers: ['range' => 'bytes=4-7'], query: $playbackQuery);
         $previewDownload = $dispatch([], $token, 'GET', path: $playbackPath, query: $playbackQuery + ['download' => '1']);
-        check($previewRange->getCode() === 206 && $previewRange->getContent() === 'ftyp'
+        check($previewRange->getCode() === 206 && $sentVideo($previewRange) === 'ftyp'
             && $previewRange->getHeader('Content-Range') === 'bytes 4-7/' . strlen($shotMedia)
-            && $previewDownload->getCode() === 200 && $previewDownload->getContent() === $shotMedia
+            && $previewDownload->getCode() === 200 && $sentVideo($previewDownload) === $shotMedia
             && $previewDownload->getHeader('Content-Disposition') === 'attachment; filename="video-' . $shotDone['job_id'] . '.mp4"',
             '原生播放器可通过同一个票据读取视频字节和下载');
         $imageQuery = ['job_id' => $photoDone['job_id']];

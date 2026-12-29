@@ -53,6 +53,7 @@ namespace app\common\service\smart_edit {
     }
 
     $service = __DIR__ . '/../../app/common/service/';
+    require $service . 'smart_edit/SmartEditFailure.php';
     require $service . 'smart_edit/VideoEditService.php';
     foreach (['SmartClipService', 'SmartClipProviderInterface', 'SmartClipGenerateRequest', 'XhadminSmartClipProvider'] as $name) {
         require $service . "app/smart_clip/$name.php";

@@ -128,39 +128,18 @@ final class MiniDramaVideoPlayback
         return $key === '' ? '' : hash_hmac('sha256', 'minidrama.video.playback.v1|' . $tenant . '|' . $claims, $key);
     }
 
-    /** @param array{body:string,type:string} $media */
+    /** @param array{stream:resource,type:string} $media */
     public static function response(array $media, string $range, ?int $downloadJob): Response
     {
-        $body = $media['body'];
-        $length = strlen($body);
-        $headers = [
-            'Content-Type' => $media['type'],
-            'X-Content-Type-Options' => 'nosniff',
-            'Cache-Control' => 'private, no-store, no-transform',
-            'Referrer-Policy' => 'no-referrer',
-            'Accept-Ranges' => 'bytes',
-        ];
+        $response = MiniDramaPlotStream::temporary($media['stream'], $media['type'], $range);
         if ($downloadJob !== null) {
             $extension = match ($media['type']) {
                 'video/webm' => 'webm',
                 'video/quicktime' => 'mov',
                 default => 'mp4',
             };
-            $headers['Content-Disposition'] = 'attachment; filename="video-' . $downloadJob . '.' . $extension . '"';
+            $response->header(['Content-Disposition' => 'attachment; filename="video-' . $downloadJob . '.' . $extension . '"']);
         }
-
-        if (!preg_match('/\Abytes=([0-9]*)-([0-9]*)\z/i', $range, $bounds) || ($bounds[1] === '' && $bounds[2] === '')) {
-            return response($body, 200, $headers + ['Content-Length' => (string)$length]);
-        }
-        $start = $bounds[1] === '' ? max(0, $length - (int)$bounds[2]) : (int)$bounds[1];
-        $end = $bounds[1] === '' || $bounds[2] === '' ? $length - 1 : min($length - 1, (int)$bounds[2]);
-        if ($start >= $length || $start > $end) {
-            return response('', 416, $headers + ['Content-Range' => 'bytes */' . $length]);
-        }
-        $size = $end - $start + 1;
-        return response(substr($body, $start, $size), 206, $headers + [
-            'Content-Range' => "bytes $start-$end/$length",
-            'Content-Length' => (string)$size,
-        ]);
+        return $response;
     }
 }

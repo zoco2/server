@@ -34,6 +34,7 @@ namespace app\common\service\smart_edit {
 namespace {
     use app\common\service\smart_edit\SmartEditService;
     use app\common\model\smart_edit\SmartEditTask;
+    require __DIR__ . '/../../app/common/service/smart_edit/SmartEditFailure.php';
     require __DIR__ . '/../../app/common/service/smart_edit/SmartEditService.php';
     $shared = ['reference_id' => 'viral-remix:merge:12345678-1234-4321-8123-123456789abc'];
     $number = new ReflectionMethod(SmartEditService::class, 'remixMergeNumber');

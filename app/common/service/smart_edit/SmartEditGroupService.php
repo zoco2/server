@@ -121,14 +121,8 @@ class SmartEditGroupService
                 $hasDubbing ? 1 : 0
             ));
         } catch (\Throwable $e) {
-            // 投递失败必须留痕：常见原因是 MNS 未配置或队列不存在
-            Log::channel('mns')->error(sprintf(
-                '[smart_edit] group dispatch failed batch=%s tenant=%d %s',
-                $batchNo,
-                $tenantId,
-                $e->getMessage()
-            ));
-            self::failPending($group, 'DISPATCH_FAILED', '任务投递失败：' . $e->getMessage());
+            SmartEditFailure::report('group_dispatch', $batchNo, $e);
+            self::failPending($group, 'DISPATCH_FAILED', SmartEditFailure::message($e, SmartEditFailure::QUEUE));
         }
 
         return self::formatGroup($group->refresh()->toArray());
@@ -457,6 +451,7 @@ class SmartEditGroupService
         $failed = (int)($progress['failed'] ?? 0);
         $running = (int)($progress['running'] ?? 0);
         $expanded = (int)($progress['total'] ?? 0);
+        $row['error_message'] = SmartEditFailure::publicMessage($row);
         $row['success_count'] = $success;
         $row['failed_count'] = $failed;
         $row['running_count'] = $running;
