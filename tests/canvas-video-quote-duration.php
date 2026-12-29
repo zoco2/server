@@ -152,6 +152,12 @@ namespace app\api\controller {
         $request->body = $changes + $base;
         return $controller->videoQuote();
     };
+    foreach (['videoQuote', 'videoSubmit'] as $action) {
+        $request->body = ['provider' => 'disabled', 'remix_storyboard' => 1, 'reference_video_file_ids' => []] + $base;
+        if ($controller->$action() !== '所选视频渠道已不可用，请重新选择') {
+            throw new \RuntimeException("Accepted inactive provider for $action");
+        }
+    }
     Requests::$max = 29;
     if (!str_contains((string)$quote([]), '30 秒')) throw new \RuntimeException('Accepted 29s model');
     Requests::$max = 30;

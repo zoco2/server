@@ -3,6 +3,7 @@
 namespace app\common\job;
 
 use app\common\model\smart_edit\SmartEditTask;
+use app\common\service\model_hub\RemixBatchMedia;
 use app\common\service\smart_edit\SmartEditBillingService;
 use app\common\service\smart_edit\SmartEditImsConfigService;
 use app\common\service\smart_edit\SmartEditMaterialService;
@@ -164,6 +165,15 @@ class SmartEditSubmitJob extends Job
             $config = SmartEditImsConfigService::requirePlatform();
             $params = (array)$task['params_json'];
             // 签名从提交时开始计时，避免排队或重试时素材链接过期。
+            if (isset($params['remix_media'])) {
+                $key = RemixBatchMedia::movieKey((int)$task['tenant_id'], (int)$task['user_id'], $params['reference_id']);
+                if ($params['remix_media']['bucket'] !== $config['bucket'] || $task['region'] !== $config['region']
+                    || $task['storage_domain'] !== $config['domain'] || $params['remix_media']['uri'] !== $key) {
+                    throw new \RuntimeException('复刻视频存储已更新，请重新合并');
+                }
+                $timeline['VideoTracks'][0]['VideoTrackClips'][0]['MediaURL'] =
+                    SmartEditImsConfigService::signedOriginUrl($config, $key);
+            }
             if (!empty($params['model_hub_video_ids'])) {
                 SmartEditModelHubClips::checkConfig($task, $config);
                 foreach ($params['clips'] as $index => $clip) {

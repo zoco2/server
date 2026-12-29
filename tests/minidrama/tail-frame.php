@@ -113,7 +113,7 @@ namespace {
                 getenv('FFMPEG_BINARY') ?: '/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
                 '-f', 'image2pipe', '-vcodec', 'mjpeg', '-r', '10', '-i', 'pipe:0',
                 '-c:v', 'libvpx', '-pix_fmt', 'yuv420p', '-threads', '1', '-f', 'webm', $target,
-            ], [['pipe', 'r'], ['file', '/dev/null', 'w'], STDERR], $pipes);
+            ], [['pipe', 'r'], ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'w'], STDERR], $pipes);
             check(is_resource($process), '请设置 FFMPEG_BINARY');
             $image = imagecreatetruecolor(96, 64);
             foreach ($colors as [$rgb, $count]) {

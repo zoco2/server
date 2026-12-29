@@ -131,9 +131,10 @@ final class MiniDramaTailFrame
     private static function binary(): string
     {
         if (function_exists('proc_open')) {
-            foreach ([env('ffmpeg_binary', ''), env('ffmpeg.binary', ''), getenv('FFMPEG_BINARY'),
+            foreach ([env('ffmpeg_binary', ''), env('ffmpeg.binary', ''), getenv('FFMPEG_BINARY'), getenv('MICRO_VIDEO_FFMPEG'),
                 '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg'] as $path) {
-                if (is_string($path) && str_starts_with($path, '/') && is_file($path) && is_executable($path)) {
+                if (is_string($path) && (str_starts_with($path, '/') || (DIRECTORY_SEPARATOR === '\\'
+                    && preg_match('~^[A-Za-z]:[\\\\/]~', $path))) && is_file($path) && is_executable($path)) {
                     return $path;
                 }
             }
@@ -176,7 +177,7 @@ final class MiniDramaTailFrame
         }
     }
 
-    private static function videoFormat(string $source): ?string
+    public static function videoFormat(string $source): ?string
     {
         // 只向解码器开放本地视频容器，不允许播放列表、网络协议或外部引用。
         $header = (string)@file_get_contents($source, false, null, 0, 12);
@@ -185,6 +186,16 @@ final class MiniDramaTailFrame
             in_array(substr($header, 4, 4), ['ftyp', 'moov', 'mdat', 'wide', 'free'], true) => 'mov',
             default => null,
         };
+    }
+
+    /** 仅供已校验归属、已下载到独立临时目录的复刻分镜使用。 */
+    public static function lastFrame(string $source, string $frame): void
+    {
+        if (!is_file($source) || is_link($source) || file_exists($frame) || is_link($frame)
+            || dirname($source) !== dirname($frame) || basename($frame) !== 'frame.png') {
+            throw new RuntimeException('尾帧临时文件无效');
+        }
+        self::extract(self::binary(), $source, $frame);
     }
 
     private static function extract(string $ffmpeg, string $source, string $frame): void
@@ -203,10 +214,13 @@ final class MiniDramaTailFrame
             @unlink($frame);
             self::run([
                 $ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-xerror', '-y',
-                '-protocol_whitelist', 'file', '-threads', '2', '-filter_threads', '1', '-max_pixels', '16777216',
+                '-protocol_whitelist', 'file', '-threads', '2', '-filter_threads', '1', '-max_alloc', '134217728',
+                ...(DIRECTORY_SEPARATOR === '\\' ? [] : ['-max_pixels', '16777216']),
+                ...($format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
                 '-f', $format, ...($offset === null ? [] : ['-sseof', $offset]), '-i', $source,
                 '-map', '0:V:0', '-an', '-sn', '-dn', '-vf', $scale, '-c:v', 'png', '-threads', '1',
-                '-fps_mode', 'passthrough', ...($last ? ['-update', '1'] : ['-frames:v', '1']), $frame,
+                ...(DIRECTORY_SEPARATOR === '\\' ? ['-vsync', '0'] : ['-fps_mode', 'passthrough']),
+                ...($last ? ['-update', '1'] : ['-frames:v', '1']), $frame,
             ], $deadline);
             clearstatcache(true, $frame);
             if (!is_file($frame) || !filesize($frame)) {
@@ -222,9 +236,10 @@ final class MiniDramaTailFrame
 
     private static function run(array $command, float $deadline): void
     {
+        $null = DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null';
         $process = @proc_open($command, [
-            ['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w'],
-        ], $pipes, null, ['LANG' => 'C']);
+            ['file', $null, 'r'], ['file', $null, 'w'], ['file', $null, 'w'],
+        ], $pipes, null, DIRECTORY_SEPARATOR === '\\' ? null : ['LANG' => 'C']);
         if (!is_resource($process)) {
             throw new RuntimeException('无法启动尾帧提取服务');
         }

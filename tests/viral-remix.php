@@ -7,6 +7,7 @@ namespace app\common\service\model_hub {
     final class ModelHubCatalogService
     {
         public static int $max = 30;
+        public static function supportsVideoProvider(string $provider): bool { return $provider === 'test'; }
         public static function cached(): array
         {
             $offer = ['id' => 'test', 'model_metadata' => ['video' => ['limits' => [

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace app\api\controller;
 
 use app\common\service\model_hub\CanvasVideoService;
+use app\common\service\model_hub\RemixBatchService;
+use app\common\service\model_hub\RemixCutReviewService;
 use app\common\service\model_hub\RemixLibraryService;
 use app\common\service\model_hub\RemixSpeechService;
 use app\common\service\model_hub\RemixStoryboardService;
@@ -50,7 +52,29 @@ final class ViralRemixController extends BaseApiController
         }, write: true);
     }
 
-    private function videoOptions(array $input, bool $quoting = false): array
+    public function remixBatchQuote()
+    {
+        return $this->respond(fn() => RemixBatchService::quote(
+            $this->tenant(), $this->userId, $this->request->post(false),
+            fn(array $request, bool $tail) => $this->videoOptions($request, quoting: true, pendingTail: $tail)
+        ), write: true);
+    }
+
+    public function remixBatchSubmit()
+    {
+        return $this->respond(fn() => RemixBatchService::submit(
+            $this->tenant(), $this->userId, $this->request->post(false)
+        ), write: true);
+    }
+
+    public function remixBatchStatus()
+    {
+        return $this->respond(fn() => RemixBatchService::status(
+            $this->tenant(), $this->userId, $this->request->post('request_id/s', '')
+        ), write: true);
+    }
+
+    private function videoOptions(array $input, bool $quoting = false, bool $pendingTail = false): array
     {
         $videos = $input['reference_video_file_ids'] ?? [];
         $clipSeconds = null;
@@ -81,9 +105,13 @@ final class ViralRemixController extends BaseApiController
         }
 
         if (!isset($input['remix_storyboard']) && ($input['reference_video_seconds'] ?? 0) > 45) {
-            throw new InvalidArgumentException('超过 45 秒的原片请使用分镜复刻');
+            throw new InvalidArgumentException('超过 45 秒的原片请使用精准复刻');
         }
         $options = CanvasVideoService::options($input);
+        // 旧目录可能仍包含已下线的渠道。无参考视频的分镜也要校验供应商。
+        if (!ModelHubCatalogService::supportsVideoProvider($options['provider'])) {
+            throw new InvalidArgumentException('所选视频渠道已不可用，请重新选择');
+        }
         // 与模型列表共用同一份短期目录。这里限制模型能力，允许生成更短的分段。
         $catalog = ModelHubCatalogService::cached();
         if (($catalog['synced_at'] ?? 0) < time() - 300) {
@@ -95,6 +123,13 @@ final class ViralRemixController extends BaseApiController
                 $limits = $offer['model_metadata']['video']['limits'] ?? [];
                 $maxSeconds = (int)($limits['max_seconds'] ?? 0);
                 if (($offer['id'] ?? '') === $options['provider'] && $maxSeconds >= self::MIN_MODEL_SECONDS) {
+                    // 待生成的上一段没有尾帧素材，先校验真实图数上限，稍后用实际文件复核价格。
+                    if ($pendingTail) {
+                        ModelHubCatalogService::videoReferenceSku(
+                            $catalog, $options['provider'], $options['model'], $options['size'],
+                            count($options['reference_file_ids'] ?? []) + 1, count($videos), 0
+                        );
+                    }
                     if (isset($input['remix_storyboard']) && (int)($options['seconds'] ?? 0) > $maxSeconds) {
                         throw new InvalidArgumentException('当前分镜时长超过所选模型单次上限（' . $maxSeconds . ' 秒）');
                     }
@@ -210,6 +245,13 @@ final class ViralRemixController extends BaseApiController
                 'Cache-Control' => 'private, no-store',
             ]);
         });
+    }
+
+    public function remixCutReview()
+    {
+        return $this->respond(fn() => RemixCutReviewService::review(
+            $this->tenant(), $this->userId, $this->request->post(false)
+        ), write: true);
     }
 
     public function remixStoryQuote()

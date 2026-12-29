@@ -13,18 +13,24 @@ final class RemixStoryboardService
 {
     private static function input(array $body): array
     {
+        $engine = $body['engine'] ?? 'las';
+        if (!in_array($engine, ['las', 'seed'], true)) {
+            throw new InvalidArgumentException('请选择有效的反推方式。');
+        }
+        $seed = $engine === 'seed';
         $duration = $body['duration_ms'] ?? null;
         $shots = $body['shots'] ?? null;
-        $profile = $body['prompt_profile'] ?? 'general';
+        $profile = $body['prompt_profile'] ?? ($seed ? 'detailed' : 'general');
         $template = $body['output_template'] ?? '';
         if (!is_int($duration) || $duration <= 0 || $duration > 360000) {
             throw new InvalidArgumentException('反推原片时长需大于 0 秒且不超过 360 秒。');
         }
-        if (!is_array($shots) || !array_is_list($shots) || !$shots || count($shots)>24
+        $limit = $seed ? RemixSeedPromptClient::MAX_SHOTS : 24;
+        if (!is_array($shots) || !array_is_list($shots) || !$shots || count($shots)>$limit
             || isset($body['source_video_url']) || isset($body['sheet'])) {
-            throw new InvalidArgumentException('请使用已导入的原片，每次提交 1 至 24 个镜头。');
+            throw new InvalidArgumentException("请使用已导入的原片，每次提交 1 至 {$limit} 个镜头。");
         }
-        if (!in_array($profile, ['general','beauty','home_textile'], true)
+        if (!in_array($profile, $seed ? ['detailed'] : ['general','beauty','home_textile'], true)
             || !is_string($template) || mb_strlen($template)>8000) {
             throw new InvalidArgumentException('请选择有效场景，输出要求最多 8000 字。');
         }
@@ -42,6 +48,15 @@ final class RemixStoryboardService
         if ($duration <= 45000 && (count($ranges) !== 1 || $ranges[0]['start'] !== 0 || $end !== $duration)) {
             throw new InvalidArgumentException('45 秒以内的原片请按整段反推。');
         }
+        if ($seed) {
+            if ($end - $ranges[0]['start'] > 45000) {
+                throw new InvalidArgumentException('每批反推的镜头范围不能超过 45 秒。');
+            }
+            // Seed uses a fixed server-side template. Edits to LAS-only settings must not trigger a new call.
+            return ['engine'=>'seed', 'model'=>RemixSeedPromptClient::MODEL, 'duration_ms'=>$duration,
+                'shots'=>$ranges, 'prompt_profile'=>$profile];
+        }
+        // Keep the exact input shape and field order for existing LAS idempotency keys.
         return ['model'=>RemixPromptClient::MODEL, 'shots'=>$ranges,
             'prompt_profile'=>$profile, 'output_template'=>trim($template)];
     }
@@ -89,13 +104,23 @@ final class RemixStoryboardService
     {
         if (!$task || $task['status'] === 'failed') return null;
         $result = $task['result_summary'];
+        $seed = ($task['request_summary']['engine'] ?? '') === 'seed';
+        $extra = $seed ? ['engine'=>'seed'] : [];
         if (isset($result['items'])) {
-            return ['status'=>'done', 'items'=>$result['items'], 'total_tokens'=>$result['total_tokens'] ?? null];
+            $items = $result['items'];
+            if ($seed) {
+                $extra['task_id'] = (int)$task['id'];
+                if (!empty($result['role_aliases'])) $extra['role_aliases'] = $result['role_aliases'];
+                // Old tasks may contain a second script. Only return the original detailed one.
+                $items = array_map(static fn($item) => array_intersect_key($item, ['start'=>1,'end'=>1,'prompt'=>1]), $items);
+            }
+            return ['status'=>'done', 'items'=>$items, 'total_tokens'=>$result['total_tokens'] ?? null] + $extra;
         }
-        if (empty($result['receipt']) && time() - (int)$task->getData('update_time') > 90) {
+        if ($task['status'] === 'needs_review'
+            || (empty($result['receipt']) && time() - (int)$task->getData('update_time') > ($seed ? 210 : 90))) {
             throw new InvalidArgumentException('分镜反推状态待核对，请稍后刷新或联系管理员，避免重复提交。');
         }
-        return ['status'=>'pending', 'task_id'=>(int)$task['id']];
+        return ['status'=>'pending', 'task_id'=>(int)$task['id']] + $extra;
     }
 
     public static function quote(int $tenant, int $user, int $file, array $body): array
@@ -116,15 +141,31 @@ final class RemixStoryboardService
         $key = $scope + ['idempotency_key'=>sha1(json_encode([$scope, $input], JSON_THROW_ON_ERROR))];
         $prior = AiAppTask::where($key)->find();
         if ($cached = self::existing($prior)) return $cached;
+        $seed = ($input['engine'] ?? '') === 'seed';
+        if ($seed && (trim((string)($source['uri'] ?? '')) === ''
+            || preg_match('~^(?:[a-z][a-z0-9+.-]*:|//)~i', trim($source['uri'])))) {
+            throw new InvalidArgumentException('请使用已导入的原片。');
+        }
         $url = self::videoUrl($source);
-        $hub = RemixPromptClient::configured();
-        $pricing = $hub->pricing();
+        $hub = $seed ? RemixSeedPromptClient::configured() : RemixPromptClient::configured();
+        // Seed analysis is platform-funded. Gateway usage is recorded separately from user charges.
+        $pricing = $seed ? ['reserved_fen'=>0] : $hub->pricing();
         if (!$submit) {
             return ['status'=>'ready', 'reserved_fen'=>$pricing['reserved_fen'],
-                'quote_key'=>self::token($key, $pricing, $prior)];
+                'quote_key'=>self::token($key, $pricing, $prior)] + ($seed ? ['engine'=>'seed'] : []);
+        }
+        // Tabs opened before wallet billing showed that LAS was platform-funded.
+        if (!$seed && ($body['wallet_version'] ?? null) !== $pricing['wallet_version']) {
+            throw new InvalidArgumentException('LAS 已改为从个人算力预占，请刷新页面并确认最新报价。');
+        }
+        $context = [];
+        $previous = $body['previous_seed_task_id'] ?? null;
+        if ($seed && is_int($previous) && $previous > 0 && $input['shots'][0]['start'] > 0) {
+            $earlier = AiAppTask::where($scope + ['id'=>$previous, 'status'=>'success'])->find();
+            if ($earlier) $context = RemixSeedBatch::context($earlier, $input);
         }
         $attempt = bin2hex(random_bytes(16));
-        $task = Db::transaction(static function () use ($scope, $key, $input, $body, $pricing, $attempt) {
+        $task = Db::transaction(static function () use ($scope, $key, $input, $body, $pricing, $attempt, $seed) {
             self::source($scope, true);
             $prior = AiAppTask::where($key)->lock(true)->find();
             if ($cached = self::existing($prior)) return $cached;
@@ -135,24 +176,32 @@ final class RemixStoryboardService
                 'request_summary'=>$input + ['attempt'=>$attempt, 'reserved_fen'=>$pricing['reserved_fen']],
                 'result_summary'=>[]];
             if ($prior) {
+                if ($seed) $fields['result_summary'] = RemixSeedBatch::resume($prior, $input);
                 // Preserve the failed receipt for bill review. Late polls must not touch the retry.
                 $prior->save(['idempotency_key'=>sha1('closed:'.$prior['task_no'])]);
             }
-            return AiAppTask::create($fields + $key + [
+            $task = AiAppTask::create($fields + $key + [
                 'task_no'=>'RMS'.bin2hex(random_bytes(12)),
-                'estimated_tenant_cost'=>0, 'estimated_user_price'=>0, 'create_time'=>time(),
+                'estimated_tenant_cost'=>$pricing['reserved_fen'], 'estimated_user_price'=>$pricing['reserved_fen'],
+                'create_time'=>time(),
             ]);
+            if (!$seed) RemixLasBilling::reserve($task, $pricing);
+            return $task;
         });
         if (is_array($task)) return $task;
+        if ($seed) {
+            $task = RemixSeedBatch::run($task, $hub, $url, $context);
+            return self::existing($task) ?? throw new InvalidArgumentException(self::seedError($task['result_summary']));
+        }
         try {
             $reply = $hub->submit('las-'.$attempt, $url, $input);
         } catch (InvalidArgumentException $e) {
-            $task->save(['status'=>'failed', 'finish_time'=>time(), 'update_time'=>time()]);
+            RemixLasBilling::bind($task, null);
             throw $e;
         } catch (\Throwable) {
-            throw new InvalidArgumentException('暂未收到分镜反推回执，请稍后按相同设置查询，避免重复提交。');
+            throw new InvalidArgumentException('暂未收到 LAS 回执，已保留预占并安排后台核对，请勿重复提交。');
         }
-        $task->save(['result_summary'=>['receipt'=>$reply['id']], 'update_time'=>time()]);
+        RemixLasBilling::bind($task, $reply['id']);
         return self::result($task, $reply);
     }
 
@@ -161,19 +210,46 @@ final class RemixStoryboardService
         $scope = self::owner($tenant, $user, $file);
         self::source($scope);
         $task = AiAppTask::where($scope + ['id'=>$id])->find();
-        if (!$task || ($task['request_summary']['model'] ?? '') !== RemixPromptClient::MODEL) {
+        $seed = ($task['request_summary']['engine'] ?? '') === 'seed';
+        if (!$task || ($task['request_summary']['model'] ?? '') !== ($seed ? RemixSeedPromptClient::MODEL : RemixPromptClient::MODEL)) {
             throw new InvalidArgumentException('未找到对应的分镜反推任务。');
         }
         $cached = self::existing($task);
-        if (!$cached) throw new InvalidArgumentException('分镜反推失败，请检查原片或调整分镜后重试。');
+        if (!$cached) {
+            throw new InvalidArgumentException($seed
+                ? self::seedError($task['result_summary'])
+                : '分镜反推失败，请检查原片或调整分镜后重试。');
+        }
         $receipt = $task['result_summary']['receipt'] ?? '';
-        if (!$receipt || $cached['status'] === 'done') return $cached;
+        if ($seed || !$receipt || $cached['status'] === 'done') return $cached;
         return self::result($task, RemixPromptClient::configured()->poll($receipt));
+    }
+
+    private static function seedError(array $summary): string
+    {
+        $code = $summary['error_code'] ?? '';
+        $kept = count($summary['partial_items'] ?? []);
+        $missing = implode('、', $summary['missing_ids'] ?? []);
+        if ($kept && $missing !== '') {
+            return "本批已保存 {$kept} 个镜头，第 {$missing} 个镜头尚未完成。重新确认后只补缺失镜头，不扣个人算力。";
+        }
+        return match ($code) {
+            'seed_truncated' => 'Seed 输出达到长度上限，分镜脚本被截断。请缩短原片或分批反推。',
+            'seed_invalid_json' => 'Seed 返回的脚本格式有误，无法解析，请重新反推。',
+            'seed_invalid_result' => $missing === '' ? 'Seed 未返回完整的分镜提示词，请重新反推。'
+                : "Seed 未返回本批第 {$missing} 个镜头的有效提示词，请重新反推。",
+            'seed_recovery_deadline' => '分镜补全时间不足，请重新反推。',
+            'offline_mode' => '反推服务暂未开启，请联系管理员。',
+            default => '反推失败，请检查原片或稍后重试。',
+        };
     }
 
     private static function result(AiAppTask $task, array $reply): array
     {
         if ($reply['status'] === 'unknown') {
+            if (!empty($task['request_summary']['model_hub_call_id']) && RemixLasBilling::markUnknown($task)) {
+                throw new InvalidArgumentException('本次反推账单已核对，未取得分镜脚本，可重新报价后重试。');
+            }
             throw new InvalidArgumentException('分镜反推结果待核对，请稍后刷新，暂勿重复提交。');
         }
         if ($reply['status'] === 'failed') {

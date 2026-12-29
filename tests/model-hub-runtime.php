@@ -206,6 +206,7 @@ namespace {
     ) use ($app): \think\Response {
         $request = new \app\Request();
         $request->tenantId = $tenantId;
+        $request->withServer(['REQUEST_METHOD' => $method]); // param() 合并请求体时读取原始 HTTP 方法。
         $request->setMethod($method)->setPathinfo('api/' . $path);
         $request->withHeader($headers + ['content-type' => 'application/json', 'token' => $token]);
         $request->withGet($query);

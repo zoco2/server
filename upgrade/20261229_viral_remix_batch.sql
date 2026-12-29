@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS `la_viral_remix_batch` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `environment` varchar(16) NOT NULL COMMENT 'development 或 production，禁止跨环境认领',
+  `tenant_id` int unsigned NOT NULL,
+  `user_id` int unsigned NOT NULL,
+  `quote_key` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `request_id` char(36) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL COMMENT '仅用户确认后写入',
+  `input_hash` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `plan` mediumtext NOT NULL COMMENT '固定分段、素材、模型和费用上限，不存签名地址',
+  `progress` text NOT NULL COMMENT '分段调用单、派单凭证和成片任务编号',
+  `status` varchar(12) NOT NULL COMMENT 'quoted/queued/running/merging/success/failed',
+  `next_tick` int unsigned NOT NULL COMMENT '报价过期、下次轮询或认领到期时间',
+  `lease` char(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+  `create_time` int unsigned NOT NULL,
+  `update_time` int unsigned NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `quote_key` (`quote_key`),
+  UNIQUE KEY `owner_request` (`environment`, `tenant_id`, `user_id`, `request_id`),
+  KEY `worker` (`environment`, `status`, `next_tick`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='精准复刻批量分镜任务';
