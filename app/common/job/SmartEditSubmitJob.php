@@ -11,6 +11,7 @@ use app\common\service\smart_edit\SmartEditMaterialService;
 use app\common\service\smart_edit\SmartEditModelHubClips;
 use app\common\service\smart_edit\SmartEditService;
 use app\common\service\smart_edit\ImsClient;
+use app\common\service\smart_edit\ImsApiException;
 use think\facade\Log;
 
 /**
@@ -62,6 +63,7 @@ class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
             }
             // 手动重试会更新预占轮次，旧消息即使看到「提交中」也要跳过。
             if ((string)$task['status'] !== SmartEditTask::STATUS_SUBMITTING
+                || (string)$task['provider_job_id'] !== ''
                 || SmartEditBillingService::attempt($task) !== (int)($this->data['billing_attempt'] ?? 0)) {
                 Log::channel('mns')->info(sprintf(
                     '[smart_edit] submit job skipped id=%d status=%s',
@@ -92,22 +94,27 @@ class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
                 continue;
             }
             $stage = 'clip_config';
+            $clip = 0;
+            $urls = [];
             try {
-                if ($this->stageNextClip($task, $stage)) {
+                if ($this->stageNextClip($task, $stage, $clip, $urls)) {
                     continue;
                 }
             } catch (\Throwable $error) {
-                $clip = (int)($task['params_json']['next_model_hub_clip'] ?? 0) + 1;
                 SmartEditFailure::report($stage, (string)$task['task_no'], $error, $clip);
                 $failures[SmartEditFailure::message($error, SmartEditFailure::CLIP)][] = $taskId;
                 continue;
             }
-            SmartEditBillingService::withCurrentTask($task, function ($locked) use (&$failures, $taskId) {
-                $failure = $this->submitOne($locked);
-                if ($failure !== null) {
+            $uncertain = false;
+            SmartEditBillingService::withCurrentTask($task, function ($locked) use (&$failures, $taskId, $urls, &$uncertain) {
+                $failure = $this->submitOne($locked, $urls, $uncertain);
+                if ($failure !== null && !$uncertain) {
                     $failures[$failure][] = $taskId;
                 }
             });
+            if ($uncertain) {
+                $this->finishFailure([$taskId], $tenantId, $this->data['model_hub_clip_index'] ?? null, SmartEditFailure::SUBMIT);
+            }
         }
 
         foreach ($failures as $message => $taskIds) {
@@ -115,28 +122,45 @@ class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
         }
     }
 
-    /** 一条消息准备一段素材，成功后继续投递。准备进度随任务存储。 */
-    private function stageNextClip(SmartEditTask $task, string &$stage): bool
+    /** 每条消息至多转存一个缺少直链的分镜。可直接提交时只在内存中传递本次签名。 */
+    private function stageNextClip(SmartEditTask $task, string &$stage, int &$clip, array &$urls): bool
     {
         $params = (array)$task['params_json'];
         $index = (int)($params['next_model_hub_clip'] ?? 0);
-        if (isset($this->data['model_hub_clip_index']) && ($this->data['model_hub_clip_index'] !== $index)) {
+        $attempt = (int)($this->data['attempt'] ?? 0);
+        if (($this->data['model_hub_clip_index'] ?? $index) !== $index
+            || ($params['model_hub_submit_attempt'] ?? -1) >= $attempt) {
             return true;
         }
-        if (!isset($params['model_hub_video_ids'][$index])) {
+        $ids = $params['model_hub_video_ids'] ?? [];
+        if (!$ids) {
             return false;
         }
 
         $config = SmartEditImsConfigService::requirePlatform();
         SmartEditModelHubClips::checkConfig($task, $config);
-        SmartEditModelHubClips::stage($config, $params['clips'][$index]['uri'], $params['model_hub_video_ids'][$index], $stage);
+        $staged = SmartEditModelHubClips::stagedIndexes($params);
+        $pending = array_diff_key($ids, array_flip($staged));
+        $urls = SmartEditModelHubClips::directUrls(array_values($pending));
+        $missing = array_diff($pending, array_keys($urls));
+        if (!$missing) {
+            return !$this->claimSubmission($task, $index, $attempt);
+        }
+
+        $source = array_key_first($missing);
+        $position = $params['model_hub_clip_positions'][$source] ?? $source;
+        $clip = $position + 1;
+        SmartEditModelHubClips::stage($config, $params['clips'][$position]['uri'], $ids[$source], $stage);
         $stage = 'clip_progress';
         $advanced = false;
-        SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $locked) use ($index, &$advanced) {
+        SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $locked) use ($index, $source, $staged, $attempt, &$advanced) {
             $params = (array)$locked['params_json'];
-            if ((int)($params['next_model_hub_clip'] ?? 0) === $index) {
+            if ((int)($params['next_model_hub_clip'] ?? 0) === $index
+                && ($params['model_hub_submit_attempt'] ?? -1) < $attempt) {
+                $params['model_hub_staged_indexes'] = [...$staged, $source];
                 $params['next_model_hub_clip'] = $index + 1;
                 $params['model_hub_stage_recoveries'] = 0;
+                unset($params['model_hub_submit_attempt']);
                 $locked->save([
                     'params_json' => $params, 'update_time' => time(),
                     'next_poll_time' => time() + SmartEditService::CLIP_STAGE_TIMEOUT,
@@ -151,7 +175,7 @@ class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
                     'model_hub_clip_index' => $index + 1,
                 ], 0, '', (int)$task['tenant_id']);
             } catch (\Throwable $error) {
-                SmartEditFailure::report('clip_dispatch', (string)$task['task_no'], $error, $index + 1);
+                SmartEditFailure::report('clip_dispatch', (string)$task['task_no'], $error, $clip);
                 // 投递层已经对明确的 DNS 失败退避过一次。收不到应答时不能再自行发送一条新消息。
                 $this->finishFailure(
                     [(int)$task['id']], (int)$task['tenant_id'], $index + 1,
@@ -162,14 +186,32 @@ class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
         return true;
     }
 
+    /** 在调用 IMS 之前单独提交标记，避免进程被中断后由轮询或同一条消息重放外部请求。 */
+    private function claimSubmission(SmartEditTask $task, int $index, int $attempt): bool
+    {
+        $claimed = false;
+        SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $locked) use ($index, $attempt, &$claimed) {
+            $params = (array)$locked['params_json'];
+            if ((int)($params['next_model_hub_clip'] ?? 0) !== $index
+                || ($params['model_hub_submit_attempt'] ?? -1) >= $attempt) {
+                return;
+            }
+            $params['model_hub_submit_attempt'] = $attempt;
+            $locked->save(['params_json' => $params, 'next_poll_time' => 0, 'update_time' => time()]);
+            $claimed = true;
+        });
+        return $claimed;
+    }
+
     /**
      * 提交单条任务。
      *
      * @param SmartEditTask $task 任务
      * @return string|null 失败时返回用户提示，由调用方统一安排重投
      */
-    private function submitOne(SmartEditTask $task): ?string
+    private function submitOne(SmartEditTask $task, array $urls, bool &$uncertain): ?string
     {
+        $sending = false;
         $timeline = (array)$task['timeline_json'];
         try {
             $config = SmartEditImsConfigService::requirePlatform();
@@ -186,17 +228,27 @@ class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
             }
             if (!empty($params['model_hub_video_ids'])) {
                 SmartEditModelHubClips::checkConfig($task, $config);
-                foreach ($params['clips'] as $index => $clip) {
-                    $timeline['VideoTracks'][0]['VideoTrackClips'][$index]['MediaURL'] =
-                        SmartEditImsConfigService::signedOriginUrl($config, $clip['uri']);
+                if (($params['model_hub_submit_attempt'] ?? null) !== (int)($this->data['attempt'] ?? 0)
+                    || (isset($this->data['model_hub_clip_index'])
+                        && $this->data['model_hub_clip_index'] !== (int)($params['next_model_hub_clip'] ?? 0))) {
+                    return null;
+                }
+                $offset = empty($params['cover_uri']) ? 0 : 1;
+                foreach ($params['model_hub_video_ids'] as $index => $id) {
+                    $position = $params['model_hub_clip_positions'][$index] ?? $index;
+                    $timeline['VideoTracks'][0]['VideoTrackClips'][$position + $offset]['MediaURL'] =
+                        $urls[$id] ?? SmartEditImsConfigService::signedOriginUrl($config, $params['clips'][$position]['uri']);
                 }
             }
             [$outputWidth, $outputHeight] = SmartEditService::resolveOutputSize((string)($params['aspect_ratio'] ?? ''));
             $output = SmartEditMaterialService::outputTarget($config, (string)$task['task_no']);
 
             $client = new ImsClient($config['access_key'], $config['secret_key'], $config['region']);
+            $sending = !empty($params['model_hub_video_ids']);
             $jobId = $client->submit($timeline, $output['url'], $outputWidth, $outputHeight);
         } catch (\Throwable $e) {
+            // 已发出却未收到有效回执时，无法确认 IMS 是否已受理，不能改走转存或再次提交。
+            $uncertain = $sending && !($e instanceof ImsApiException);
             SmartEditFailure::report('ims_submit', (string)$task['task_no'], $e);
             return SmartEditFailure::message($e, SmartEditFailure::SUBMIT);
         }

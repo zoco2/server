@@ -124,7 +124,9 @@ class SmartEditService
     }
 
     /** 现有智能剪辑和独立剪辑入口共用单条成片的预占和投递。 */
-    public static function submitSingleTask(int $tenantId, int $userId, array $shared, array $clips, array $params): array
+    public static function submitSingleTask(
+        int $tenantId, int $userId, array $shared, array $clips, array $params, array $modelHubVideoIds = []
+    ): array
     {
         // 分段复刻跨页面恢复时复用同一拼接任务。并发首提由 task_no 唯一索引兜底，
         // 建单和预占在同一事务内，同一请求不会重复扣费或重复投递。
@@ -133,10 +135,11 @@ class SmartEditService
             return self::formatTask($existing->toArray());
         }
         $shared['unit_points'] = SmartEditBillingService::quote($params);
-        $task = Db::transaction(static function () use ($tenantId, $userId, $shared, $clips, $params) {
+        $task = Db::transaction(static function () use ($tenantId, $userId, $shared, $clips, $params, $modelHubVideoIds) {
             $workGroupId = self::lockOutputGroup($tenantId, $userId, $params);
             $fileIds = SmartEditMaterialUsage::eligibleFiles($tenantId, $userId, $clips);
-            $task = self::createTask($tenantId, $userId, $shared, $clips, workGroupId: $workGroupId, materialFileIds: $fileIds);
+            $task = self::createTask($tenantId, $userId, $shared, $clips, workGroupId: $workGroupId,
+                modelHubVideoIds: $modelHubVideoIds, materialFileIds: $fileIds);
             SmartEditBillingService::reserve($tenantId, $userId, $shared['unit_points'], 1, (string)$task['task_no']);
             return $task;
         });
@@ -197,7 +200,7 @@ class SmartEditService
      * @param string $batchNo    所属组号，空串表示单任务
      * @param int    $comboIndex 组内组合序号，从 1 起
      * @param int    $workGroupId 当前事务已校验的视频作品分组
-     * @param list<string> $modelHubVideoIds 已校验归属的内部合并素材，不能来自接口参数
+     * @param array<int,string> $modelHubVideoIds 以时间线片段位置为键，值只允许来自已校验归属的内部产物
      * @return SmartEditTask
      */
     public static function createTask(
@@ -224,15 +227,26 @@ class SmartEditService
         [, $outputHeight] = self::resolveOutputSize($aspectRatio);
 
         $items = [];
+        // 分镜只存内部标识和备用转存键。签名地址由消费者在提交 IMS 前取得。
+        $hub = [];
         if ($modelHubVideoIds !== []) {
-            $clips = array_map(static fn(string $videoId): array => [
-                'uri' => SmartEditModelHubClips::objectKey($tenantId, $userId, $videoId),
-            ], $modelHubVideoIds);
+            ksort($modelHubVideoIds);
+            $hub = ['model_hub_video_ids' => array_values($modelHubVideoIds), 'model_hub_clip_bucket' => $config['bucket']];
+            foreach ($modelHubVideoIds as $position => $videoId) {
+                $clips[$position] = ['uri' => SmartEditModelHubClips::objectKey($tenantId, $userId, $videoId)];
+            }
+            ksort($clips);
+            if (!array_is_list($clips)) {
+                throw new InvalidArgumentException('分镜顺序不完整');
+            }
+            if (count($clips) !== count($modelHubVideoIds)) {
+                $hub['model_hub_clip_positions'] = array_keys($modelHubVideoIds);
+            }
         }
-        foreach ($clips as $clip) {
+        foreach ($clips as $position => $clip) {
             $uri = (string)($clip['uri'] ?? '');
             $items[] = [
-                'media_url' => $clip['url'] ?? ($modelHubVideoIds === []
+                'media_url' => $clip['url'] ?? (!isset($modelHubVideoIds[$position])
                     ? SmartEditMaterialService::mediaUrl($config, $tenantId, $uri)
                     : SmartEditImsConfigService::joinUrl($config['domain'], $uri)),
                 'in' => (float)($clip['in'] ?? 0),
@@ -350,9 +364,7 @@ class SmartEditService
             ] + array_intersect_key($shared, [
                 'subtitle_mode' => true, 'auto_subtitle_style' => true, 'reference_id' => true, 'font_template' => true,
                 'remix_media' => true,
-            ]) + ($modelHubVideoIds === [] ? [] : [
-                'model_hub_video_ids' => $modelHubVideoIds, 'model_hub_clip_bucket' => $config['bucket'],
-            ]),
+            ]) + $hub,
             'timeline_json' => $timeline,
             'provider' => 'aliyun_ims',
             'region' => $config['region'],
@@ -597,6 +609,7 @@ class SmartEditService
             $params['billing_attempt'] = SmartEditBillingService::attempt($task) + 1;
             $stagedClips = !empty($params['model_hub_video_ids']);
             if ($stagedClips) {
+                unset($params['model_hub_staged_indexes'], $params['model_hub_submit_attempt']);
                 $params['next_model_hub_clip'] = 0;
                 $params['model_hub_stage_recoveries'] = 0;
             }
@@ -705,7 +718,7 @@ class SmartEditService
             $index = $params['next_model_hub_clip'] ?? 0;
             $ids = $params['model_hub_video_ids'] ?? [];
             if ($current['status'] !== SmartEditTask::STATUS_SUBMITTING || $current['provider_job_id'] !== ''
-                || $due <= 0 || $due > $cutoff || $due !== (int)$task['next_poll_time']
+                || isset($params['model_hub_submit_attempt']) || $due <= 0 || $due > $cutoff || $due !== (int)$task['next_poll_time']
                 || !is_int($index) || !is_array($ids) || !array_is_list($ids) || !is_string($ids[$index] ?? null)
                 || $ids[$index] === '' || $index !== ($task['params_json']['next_model_hub_clip'] ?? 0)
                 || ($params['model_hub_stage_recoveries'] ?? 0) !== ($task['params_json']['model_hub_stage_recoveries'] ?? 0)) {
@@ -796,6 +809,19 @@ class SmartEditService
                 : SmartEditImsConfigService::joinUrl($coverDomain, $coverUri);
             $row['status_text'] = self::statusText((string)($row['status'] ?? ''));
             $row['items'] = $itemMap[(int)$row['id']] ?? [];
+            // 直链分镜没有备用桶对象，不把转存键当作预览链接返回。
+            $params = $row['params_json'] ?? [];
+            if (!empty($params['model_hub_video_ids'])) {
+                $staged = SmartEditModelHubClips::stagedIndexes($params);
+                $offset = empty($params['cover_uri']) ? 0 : 1;
+                foreach (array_keys($params['model_hub_video_ids']) as $index) {
+                    $position = ($params['model_hub_clip_positions'][$index] ?? $index) + $offset;
+                    if (!in_array($index, $staged, true) && isset($row['items'][$position])) {
+                        $row['items'][$position]['source_url'] = '';
+                        $row['items'][$position]['raw_meta'] = '{}';
+                    }
+                }
+            }
         }
         unset($row);
         return $rows;
