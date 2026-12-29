@@ -2,6 +2,7 @@
 
 namespace app\common\job;
 
+use app\common\service\smart_edit\SmartEditFailure;
 use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\model_hub\RemixBatchMedia;
 use app\common\service\smart_edit\SmartEditBillingService;
@@ -21,7 +22,7 @@ use think\facade\Log;
  * 消息体带的是任务 ID 数组，单任务就是长度为 1 的数组；
  * 批量场景（分镜混剪等）一次投递多条，逐条提交，互不影响。
  */
-class SmartEditSubmitJob extends Job
+class SmartEditSubmitJob extends Job implements RetryOnDnsFailure
 {
     /** 单条任务最多尝试 3 次（首次 + 两次重投） */
     public const MAX_ATTEMPTS = 3;
@@ -45,13 +46,14 @@ class SmartEditSubmitJob extends Job
         $attempt = (int)($this->data['attempt'] ?? 0);
         $tenantId = (int)($this->tenantId ?? 0);
         Log::channel('mns')->info(sprintf(
-            '[smart_edit] submit job start tenant=%d attempt=%d ids=%s',
+            '[smart_edit] submit job start tenant=%d attempt=%d ids=%s pid=%d',
             $tenantId,
             $attempt,
-            implode(',', $taskIds)
+            implode(',', $taskIds),
+            getmypid()
         ));
 
-        $failedTaskIds = [];
+        $failures = [];
         foreach ($taskIds as $taskId) {
             $task = SmartEditTask::findOrEmpty($taskId);
             if ($task->isEmpty()) {
@@ -89,29 +91,32 @@ class SmartEditSubmitJob extends Job
                 ]);
                 continue;
             }
+            $stage = 'clip_config';
             try {
-                if ($this->stageNextClip($task)) {
+                if ($this->stageNextClip($task, $stage)) {
                     continue;
                 }
             } catch (\Throwable $error) {
-                Log::channel('mns')->error('[smart_edit] 素材准备失败 task=' . $task['task_no'] . ' ' . $error->getMessage());
-                $failedTaskIds[] = $taskId;
+                $clip = (int)($task['params_json']['next_model_hub_clip'] ?? 0) + 1;
+                SmartEditFailure::report($stage, (string)$task['task_no'], $error, $clip);
+                $failures[SmartEditFailure::message($error, SmartEditFailure::CLIP)][] = $taskId;
                 continue;
             }
-            SmartEditBillingService::withCurrentTask($task, function ($locked) use (&$failedTaskIds, $taskId) {
-                if (!$this->submitOne($locked)) {
-                    $failedTaskIds[] = $taskId;
+            SmartEditBillingService::withCurrentTask($task, function ($locked) use (&$failures, $taskId) {
+                $failure = $this->submitOne($locked);
+                if ($failure !== null) {
+                    $failures[$failure][] = $taskId;
                 }
             });
         }
 
-        if ($failedTaskIds !== []) {
-            $this->retryOrFail($failedTaskIds, $attempt, $tenantId, $this->data['model_hub_clip_index'] ?? null);
+        foreach ($failures as $message => $taskIds) {
+            $this->retryOrFail($taskIds, $attempt, $tenantId, $this->data['model_hub_clip_index'] ?? null, $message);
         }
     }
 
     /** 一条消息准备一段素材，成功后继续投递。准备进度随任务存储。 */
-    private function stageNextClip(SmartEditTask $task): bool
+    private function stageNextClip(SmartEditTask $task, string &$stage): bool
     {
         $params = (array)$task['params_json'];
         $index = (int)($params['next_model_hub_clip'] ?? 0);
@@ -124,7 +129,8 @@ class SmartEditSubmitJob extends Job
 
         $config = SmartEditImsConfigService::requirePlatform();
         SmartEditModelHubClips::checkConfig($task, $config);
-        SmartEditModelHubClips::stage($config, $params['clips'][$index]['uri'], $params['model_hub_video_ids'][$index]);
+        SmartEditModelHubClips::stage($config, $params['clips'][$index]['uri'], $params['model_hub_video_ids'][$index], $stage);
+        $stage = 'clip_progress';
         $advanced = false;
         SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $locked) use ($index, &$advanced) {
             $params = (array)$locked['params_json'];
@@ -145,8 +151,12 @@ class SmartEditSubmitJob extends Job
                     'model_hub_clip_index' => $index + 1,
                 ], 0, '', (int)$task['tenant_id']);
             } catch (\Throwable $error) {
-                Log::channel('mns')->error('[smart_edit] 素材准备继续投递失败 task=' . $task['task_no'] . ' ' . $error->getMessage());
-                $this->retryOrFail([(int)$task['id']], 0, (int)$task['tenant_id'], $index + 1);
+                SmartEditFailure::report('clip_dispatch', (string)$task['task_no'], $error, $index + 1);
+                // 投递层已经对明确的 DNS 失败退避过一次。收不到应答时不能再自行发送一条新消息。
+                $this->finishFailure(
+                    [(int)$task['id']], (int)$task['tenant_id'], $index + 1,
+                    SmartEditFailure::message($error, SmartEditFailure::QUEUE)
+                );
             }
         }
         return true;
@@ -156,9 +166,9 @@ class SmartEditSubmitJob extends Job
      * 提交单条任务。
      *
      * @param SmartEditTask $task 任务
-     * @return bool 是否提交成功；失败时由调用方统一安排重投
+     * @return string|null 失败时返回用户提示，由调用方统一安排重投
      */
-    private function submitOne(SmartEditTask $task): bool
+    private function submitOne(SmartEditTask $task): ?string
     {
         $timeline = (array)$task['timeline_json'];
         try {
@@ -187,12 +197,8 @@ class SmartEditSubmitJob extends Job
             $client = new ImsClient($config['access_key'], $config['secret_key'], $config['region']);
             $jobId = $client->submit($timeline, $output['url'], $outputWidth, $outputHeight);
         } catch (\Throwable $e) {
-            Log::channel('mns')->error(sprintf(
-                '[smart_edit] submit failed task=%s %s',
-                (string)$task['task_no'],
-                $e->getMessage()
-            ));
-            return false;
+            SmartEditFailure::report('ims_submit', (string)$task['task_no'], $e);
+            return SmartEditFailure::message($e, SmartEditFailure::SUBMIT);
         }
 
         $task->save([
@@ -211,7 +217,7 @@ class SmartEditSubmitJob extends Job
             (int)$task['id'],
             $jobId
         ));
-        return true;
+        return null;
     }
 
     /**
@@ -224,7 +230,7 @@ class SmartEditSubmitJob extends Job
      * @param int             $attempt  已尝试次数
      * @param int             $tenantId 租户 ID
      */
-    private function retryOrFail(array $taskIds, int $attempt, int $tenantId, ?int $clipIndex = null): void
+    private function retryOrFail(array $taskIds, int $attempt, int $tenantId, ?int $clipIndex, string $message): void
     {
         $nextAttempt = $attempt + 1;
         Log::channel('mns')->error(sprintf(
@@ -247,16 +253,18 @@ class SmartEditSubmitJob extends Job
                 );
                 return;
             } catch (\Throwable $dispatchError) {
-                Log::channel('mns')->error(
-                    '[smart_edit] submit retry dispatch failed ids=' . implode(',', $taskIds)
-                    . ' ' . $dispatchError->getMessage()
-                );
+                SmartEditFailure::report('retry_dispatch', implode(',', $taskIds), $dispatchError);
+                $message = SmartEditFailure::message($dispatchError, SmartEditFailure::QUEUE);
             }
         }
+        $this->finishFailure($taskIds, $tenantId, $clipIndex, $message);
+    }
 
+    private function finishFailure(array $taskIds, int $tenantId, ?int $clipIndex, string $message): void
+    {
         SmartEditBillingService::failSubmission($tenantId, $taskIds, (int)($this->data['billing_attempt'] ?? 0), [
             'status' => SmartEditTask::STATUS_FAILED, 'error_code' => 'SUBMIT_FAILED',
-            'error_message' => '剪辑任务提交失败，请稍后重试', 'finish_time' => time(), 'update_time' => time(),
+            'error_message' => $message, 'finish_time' => time(), 'update_time' => time(),
         ], $clipIndex);
     }
 

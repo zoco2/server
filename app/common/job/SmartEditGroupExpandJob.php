@@ -2,6 +2,7 @@
 
 namespace app\common\job;
 
+use app\common\service\smart_edit\SmartEditFailure;
 use app\common\model\smart_edit\SmartEditGroup;
 use app\common\service\smart_edit\SmartEditGroupService;
 use app\common\service\smart_edit\SmartEditService;
@@ -17,7 +18,7 @@ use think\facade\Log;
  * 展开可能产生上千条任务，放在 HTTP 请求里会超时，所以整个展开过程在消费端完成。
  * 组行在投递前已存好 shots_json 与 config_json，消费端可直接重放。
  */
-class SmartEditGroupExpandJob extends Job
+class SmartEditGroupExpandJob extends Job implements RetryOnDnsFailure
 {
     /** 展开最多尝试 3 次（首次 + 两次重投） */
     public const MAX_ATTEMPTS = 3;
@@ -88,13 +89,8 @@ class SmartEditGroupExpandJob extends Job
                 return;
             }
         } catch (\Throwable $e) {
-            Log::channel('mns')->error(sprintf(
-                '[smart_edit] group expand failed batch=%s attempt=%d %s',
-                $batchNo,
-                $attempt,
-                $e->getMessage()
-            ));
-            $this->retryOrFail($group, $attempt, $tenantId, $e);
+            SmartEditFailure::report('group_expand', $batchNo, $e);
+            $this->retryOrFail($group, $attempt, $tenantId);
             return;
         }
 
@@ -112,15 +108,9 @@ class SmartEditGroupExpandJob extends Job
             } catch (\Throwable $e) {
                 SmartEditBillingService::failSubmission($tenantId, $chunk, 0, [
                     'status' => SmartEditTask::STATUS_FAILED, 'error_code' => 'DISPATCH_FAILED',
-                    'error_message' => '剪辑任务投递失败，请重试', 'update_time' => time(), 'finish_time' => time(),
+                    'error_message' => SmartEditFailure::message($e, SmartEditFailure::QUEUE), 'update_time' => time(), 'finish_time' => time(),
                 ]);
-                Log::channel('mns')->error(sprintf(
-                    '[smart_edit] group submit dispatch failed batch=%s chunk=%d ids=%s %s',
-                    $batchNo,
-                    $chunkIndex + 1,
-                    implode(',', $chunk),
-                    $e->getMessage()
-                ));
+                SmartEditFailure::report('group_submit_dispatch', $batchNo . ',' . implode(',', $chunk), $e);
             }
         }
 
@@ -174,14 +164,7 @@ class SmartEditGroupExpandJob extends Job
                     materialFileIds: $fileIds
                 );
             } catch (\Throwable $e) {
-                // 带上组合序号和素材，排查时直接知道是哪条视频出的问题
-                Log::channel('mns')->error(sprintf(
-                    '[smart_edit] group create task failed batch=%s combo=%d uris=%s %s',
-                    $batchNo,
-                    $index + 1,
-                    implode(',', array_column($clips, 'uri')),
-                    $e->getMessage()
-                ));
+                SmartEditFailure::report('group_create_task', $batchNo . ',' . ($index + 1), $e);
                 throw $e;
             }
             $taskIds[] = (int)$task['id'];
@@ -202,9 +185,8 @@ class SmartEditGroupExpandJob extends Job
      * @param SmartEditGroup $group    组
      * @param int            $attempt  已尝试次数
      * @param int            $tenantId 租户 ID
-     * @param \Throwable     $e        异常
      */
-    private function retryOrFail(SmartEditGroup $group, int $attempt, int $tenantId, \Throwable $e): void
+    private function retryOrFail(SmartEditGroup $group, int $attempt, int $tenantId): void
     {
         $nextAttempt = $attempt + 1;
         if ($nextAttempt < self::MAX_ATTEMPTS) {
@@ -217,13 +199,12 @@ class SmartEditGroupExpandJob extends Job
                 );
                 return;
             } catch (\Throwable $dispatchError) {
-                Log::channel('mns')->error(
-                    '[smart_edit] group expand retry dispatch failed batch=' . $group['batch_no']
-                    . ' ' . $dispatchError->getMessage()
-                );
+                SmartEditFailure::report('group_expand_retry_dispatch', (string)$group['batch_no'], $dispatchError);
+                SmartEditGroupService::failPending($group, 'DISPATCH_FAILED', SmartEditFailure::message($dispatchError, SmartEditFailure::QUEUE));
+                return;
             }
         }
 
-        SmartEditGroupService::failPending($group, 'EXPAND_FAILED', '生成任务失败：' . $e->getMessage());
+        SmartEditGroupService::failPending($group, 'EXPAND_FAILED', SmartEditFailure::EXPAND);
     }
 }

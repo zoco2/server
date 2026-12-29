@@ -39,9 +39,15 @@ namespace app\common\service\mq {
     final class LightMqService
     {
         public static array $queue = [];
+        public static int $failedSends = 0;
+        public static bool $timeout = false;
 
         public function dispatchJob(string $queueName, object $job, int $delay): void
         {
+            if (self::$timeout) {
+                self::$failedSends++;
+                throw new \RuntimeException('发送消息失败: cURL error 28: Operation timed out https://mns.invalid/?signature=private');
+            }
             self::$queue[] = $job->getPayload();
         }
     }
@@ -54,6 +60,7 @@ namespace OSS {
         public const OSS_CONTENT_TYPE = 'Content-Type';
         public static array $uploads = [];
         public static array $storageRequests = [];
+        public static string $denyKey = '';
 
         public function __construct(
             string $accessKey, string $secretKey, private string $endpoint, private bool $isCName = false
@@ -65,6 +72,12 @@ namespace OSS {
         public function doesObjectExist(string $bucket, string $key): bool
         {
             self::$storageRequests[] = ['HEAD', $this->endpoint, $this->isCName, $bucket];
+            if ($key === self::$denyKey) {
+                throw new \OSS\Core\OssException([
+                    'status' => '403', 'request-id' => 'OSS-HEAD-576',
+                    'code' => '', 'message' => '', 'body' => 'https://private.invalid/?signature=secret',
+                ]);
+            }
             return isset(self::$uploads[$key]);
         }
 
@@ -705,6 +718,49 @@ namespace {
         && MiniDramaProductRewrite::run(1, $truncatedInput + ['lookup_only' => true]) === $truncated
         && count(Requests::$textRequests) === $beforeCalls + 3,
         'A length-stopped response produces no partial patch, settles reported usage and replays without another request');
+
+    // Reproduce a bodyless OSS HEAD refusal on clip two, after the first clip was staged.
+    $before = count(PointService::$settled);
+    $submitted = count(ImsClient::$submissions);
+    $task = SmartEditService::createTask(1, 1, ['unit_points' => 7], [], modelHubVideoIds: ['vid_first', 'vid_denied']);
+    SmartEditBillingService::reserve(1, 1, 7, 1, $task['task_no']);
+    OssClient::$denyKey = SmartEditModelHubClips::objectKey(1, 1, 'vid_denied');
+    $lines = '';
+    $app->event->listen(\think\event\LogRecord::class, static function ($event) use (&$lines) {
+        $lines .= $event->message . "\n";
+    });
+    SmartEditService::dispatch($task);
+    drainQueue();
+    $task = $task->refresh();
+    check($task['status'] === 'failed' && $task['params_json']['next_model_hub_clip'] === 1
+        && $task['error_code'] === 'SUBMIT_FAILED' && str_contains($task['error_message'], '分镜视频转存失败')
+        && count(ImsClient::$submissions) === $submitted && count(PointService::$settled) === $before + 1
+        && PointService::$settled[$before][5] === 0, 'A rejected second clip cannot submit IMS or double settle');
+    check(substr_count($lines, 'stage=oss_head') === 3 && str_contains($lines, 'pid=' . getmypid() . ' clip=2')
+        && str_contains($lines, 'http=403 code=- request_id=OSS-HEAD-576') && !str_contains($lines, 'signature=')
+        && !str_contains($task['error_message'], 'OSS-HEAD-576'), 'Missing safe clip-level diagnostic');
+    echo "PASS second-clip OSS refusal, retries, refund and safe diagnostics\n";
+
+    // A read timeout may hide a successful delivery. Do not blindly resend the continuation or the retry.
+    foreach (['vid_first' => 1, 'vid_denied' => 0] as $source => $cursor) {
+        $task = SmartEditService::createTask(1, 1, ['unit_points' => 7], [], modelHubVideoIds: [$source]);
+        SmartEditBillingService::reserve(1, 1, 7, 1, $task['task_no']);
+        SmartEditService::dispatch($task);
+        $original = LightMqService::$queue[0];
+        $before = count(PointService::$settled);
+        LightMqService::$timeout = true;
+        LightMqService::$failedSends = 0;
+        drainQueue();
+        SmartEditSubmitJob::fromPayload($original)->handle();
+        LightMqService::$timeout = false;
+        $task = $task->refresh();
+        check(($task['params_json']['next_model_hub_clip'] ?? 0) === $cursor
+            && $task['status'] === 'failed' && str_contains($task['error_message'], '投递失败')
+            && LightMqService::$failedSends === 1 && count(PointService::$settled) === $before + 1
+            && PointService::$settled[$before][5] === 0 && count(ImsClient::$submissions) === $submitted
+            && !str_contains($lines, 'signature='), 'Uncertain delivery must not trigger a second send or duplicate settlement');
+    }
+    echo "PASS clip continuation and retry dispatch timeout with duplicate delivery\n";
 
     echo "MiniDrama video merge integration passed\n";
 }

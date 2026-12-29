@@ -2,6 +2,7 @@
 
 namespace app\common\job;
 
+use app\common\service\smart_edit\SmartEditFailure;
 use app\common\model\smart_edit\SmartEditGroup;
 use app\common\service\smart_edit\SmartEditDubbingService;
 use app\common\service\smart_edit\SmartEditGroupService;
@@ -15,7 +16,7 @@ use think\facade\Log;
  *
  * 没有选配音演员时直接跳过这一步，保持旧流程。
  */
-class SmartEditDubbingJob extends Job
+class SmartEditDubbingJob extends Job implements RetryOnDnsFailure
 {
     /** 配音最多尝试 2 次（首次 + 一次重投） */
     public const MAX_ATTEMPTS = 2;
@@ -87,13 +88,8 @@ class SmartEditDubbingJob extends Job
                 $volume
             );
         } catch (\Throwable $e) {
-            Log::channel('mns')->error(sprintf(
-                '[smart_edit] dubbing failed batch=%s attempt=%d %s',
-                $batchNo,
-                $attempt,
-                $e->getMessage()
-            ));
-            $this->retryOrFail($group, $attempt, $tenantId, $e);
+            SmartEditFailure::report('dubbing', $batchNo, $e);
+            $this->retryOrFail($group, $attempt, $tenantId);
             return;
         }
 
@@ -112,7 +108,8 @@ class SmartEditDubbingJob extends Job
             SmartEditGroupExpandJob::dispatch(['batch_no' => $batchNo], 0, '', $tenantId);
         } catch (\Throwable $e) {
             $group['status'] = SmartEditGroup::STATUS_EXPANDING;
-            SmartEditGroupService::failPending($group, 'DISPATCH_FAILED', '任务投递失败：' . $e->getMessage());
+            SmartEditFailure::report('dubbing_expand_dispatch', $batchNo, $e);
+            SmartEditGroupService::failPending($group, 'DISPATCH_FAILED', SmartEditFailure::message($e, SmartEditFailure::QUEUE));
             return;
         }
 
@@ -122,7 +119,7 @@ class SmartEditDubbingJob extends Job
     /**
      * 失败后按次数重投，用尽才把组置失败。
      */
-    private function retryOrFail(SmartEditGroup $group, int $attempt, int $tenantId, \Throwable $e): void
+    private function retryOrFail(SmartEditGroup $group, int $attempt, int $tenantId): void
     {
         $nextAttempt = $attempt + 1;
         if ($nextAttempt < self::MAX_ATTEMPTS) {
@@ -135,13 +132,12 @@ class SmartEditDubbingJob extends Job
                 );
                 return;
             } catch (\Throwable $dispatchError) {
-                Log::channel('mns')->error(
-                    '[smart_edit] dubbing retry dispatch failed batch=' . $group['batch_no']
-                    . ' ' . $dispatchError->getMessage()
-                );
+                SmartEditFailure::report('dubbing_retry_dispatch', (string)$group['batch_no'], $dispatchError);
+                SmartEditGroupService::failPending($group, 'DISPATCH_FAILED', SmartEditFailure::message($dispatchError, SmartEditFailure::QUEUE));
+                return;
             }
         }
 
-        SmartEditGroupService::failPending($group, 'DUBBING_FAILED', '配音生成失败：' . $e->getMessage());
+        SmartEditGroupService::failPending($group, 'DUBBING_FAILED', SmartEditFailure::DUBBING);
     }
 }

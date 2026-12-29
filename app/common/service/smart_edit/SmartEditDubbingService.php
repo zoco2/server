@@ -5,7 +5,6 @@ namespace app\common\service\smart_edit;
 use app\common\model\smart_edit\SmartEditDubbing;
 use app\common\service\MediaDurationService;
 use Exception;
-use think\facade\Log;
 
 /**
  * 智能剪辑 TTS 口播编排。
@@ -214,15 +213,10 @@ class SmartEditDubbingService
                 ]);
                 $done++;
             } catch (\Throwable $e) {
-                Log::channel('mns')->error(sprintf(
-                    '[smart_edit] dubbing failed batch=%s voice=%s %s',
-                    $batchNo,
-                    $voiceKey,
-                    $e->getMessage()
-                ));
+                SmartEditFailure::report('voice_synthesis', $batchNo, $e);
                 $row->save([
                     'status' => SmartEditDubbing::STATUS_FAILED,
-                    'error_message' => mb_substr($e->getMessage(), 0, 480),
+                    'error_message' => SmartEditFailure::message($e, SmartEditFailure::DUBBING),
                     'update_time' => time(),
                 ]);
                 throw $e;

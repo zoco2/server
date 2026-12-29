@@ -356,7 +356,7 @@ final class VideoEditService
             'unit_points' => (int)($task['params_json']['unit_points'] ?? 0),
             'charged_points' => (float)($task['user_charge_points'] ?? 0),
             'error_code' => (string)($task['error_code'] ?? ''),
-            'error_message' => (string)($task['error_message'] ?? ''),
+            'error_message' => SmartEditFailure::publicMessage($task),
         ];
     }
 }

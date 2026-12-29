@@ -543,7 +543,7 @@ class SmartEditService
             $job = $client->getJob((string)$task['provider_job_id']);
         } catch (\Throwable $e) {
             // 查询失败只记录并延后重试，不直接判失败
-            Log::write('[smart_edit] 查询失败 task=' . $task['task_no'] . ' ' . $e->getMessage());
+            SmartEditFailure::report('ims_poll', (string)$task['task_no'], $e);
             $job = [];
         }
 
@@ -660,12 +660,13 @@ class SmartEditService
             SmartEditSubmitJob::dispatch($payload, 0, '', $tenantId);
             Log::channel('mns')->info('[smart_edit] submit dispatched task=' . $task['task_no'] . ' id=' . (int)$task['id']);
         } catch (\Throwable $e) {
-            Log::channel('mns')->error('[smart_edit] 投递失败 task=' . $task['task_no'] . ' ' . $e->getMessage());
+            SmartEditFailure::report('dispatch', (string)$task['task_no'], $e);
+            $failure = self::failPayload(SmartEditFailure::message($e, SmartEditFailure::QUEUE));
             if ($clipIndex === null) {
-                SmartEditBillingService::fail($task, self::failPayload($e));
+                SmartEditBillingService::fail($task, $failure);
             } else {
                 SmartEditBillingService::failSubmission(
-                    $tenantId, [(int)$task['id']], SmartEditBillingService::attempt($task), self::failPayload($e), $clipIndex
+                    $tenantId, [(int)$task['id']], SmartEditBillingService::attempt($task), $failure, $clipIndex
                 );
             }
         }
@@ -682,7 +683,7 @@ class SmartEditService
             if ($due > 0 && $due <= $cutoff && !empty($params['model_hub_video_ids'])) {
                 $recoveries = (int)($params['model_hub_stage_recoveries'] ?? 0);
                 if ($recoveries >= 2) {
-                    SmartEditBillingService::fail($current, self::failPayload(new Exception('分镜视频准备超时，请重新合并')));
+                    SmartEditBillingService::fail($current, self::failPayload(SmartEditFailure::TIMEOUT));
                     return;
                 }
                 $params['model_hub_stage_recoveries'] = $recoveries + 1;
@@ -757,6 +758,7 @@ class SmartEditService
             }
         }
         foreach ($rows as &$row) {
+            $row['error_message'] = SmartEditFailure::publicMessage($row);
             $row['output_url'] = self::outputUrl($row);
             $coverUri = (string)($row['cover_uri'] ?? '');
             $coverDomain = (string)($row['storage_domain'] ?? '');
@@ -805,6 +807,7 @@ class SmartEditService
 
     public static function formatTask(array $row): array
     {
+        $row['error_message'] = SmartEditFailure::publicMessage($row);
         $row['output_url'] = self::outputUrl($row);
         // 封面同样按任务落库的域名拼，未设置时为空串。
         $coverUri = (string)($row['cover_uri'] ?? '');
@@ -1989,7 +1992,7 @@ class SmartEditService
         try {
             self::refresh((int)$task['id']);
         } catch (\Throwable $e) {
-            Log::write('[smart_edit] 详情刷新失败 task=' . $task['task_no'] . ' ' . $e->getMessage());
+            SmartEditFailure::report('task_refresh', (string)$task['task_no'], $e);
         }
     }
 
@@ -1998,13 +2001,12 @@ class SmartEditService
         return (int)min(60, max(5, 5 * (int)ceil($attempt / 10)));
     }
 
-    private static function failPayload(\Throwable $e): array
+    private static function failPayload(string $message): array
     {
-        $code = $e instanceof ImsApiException ? ($e->errorCode !== '' ? $e->errorCode : 'IMS_ERROR') : 'SUBMIT_FAILED';
         return [
             'status' => SmartEditTask::STATUS_FAILED,
-            'error_code' => $code,
-            'error_message' => mb_substr($e->getMessage(), 0, 480),
+            'error_code' => 'SUBMIT_FAILED',
+            'error_message' => $message,
             'finish_time' => time(),
             'update_time' => time(),
         ];

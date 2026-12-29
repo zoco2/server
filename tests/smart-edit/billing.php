@@ -7,7 +7,12 @@ namespace app\common\service\mq {
     class LightMqService
     {
         public static array $messages = [];
-        public function dispatchJob($queue, $job, $delay): void { self::$messages[] = $job; }
+        public static string $failure = '';
+        public function dispatchJob($queue, $job, $delay): void
+        {
+            if (self::$failure !== '') throw new \RuntimeException(self::$failure);
+            self::$messages[] = $job;
+        }
     }
 }
 
@@ -55,7 +60,8 @@ namespace think\facade {
     {
         public static function channel($name): self { return new self(); }
         public function info($message): void {}
-        public function error($message): void {}
+        public static array $errors = [];
+        public function error($message): void { self::$errors[] = $message; }
     }
 }
 
@@ -274,6 +280,55 @@ namespace {
     check(Group::where('batch_no', $queued['batch_no'])->value('status') === Group::STATUS_FAILED, 'Deleted output group accepted at expansion');
     check(Task::where('batch_no', $queued['batch_no'])->count() === 0 && Db::name('work_item')->count() === 7, 'Failed expansion left partial results');
     balance(95);
+    $raw = '发送消息失败: cURL error 28: Resolving timed out after 3000 milliseconds for https://test.invalid/?signature=private';
+    LightMqService::$failure = $raw;
+    $rejected = Tasks::generate(3, 8, ['clips' => $clips, 'expected_unit_points' => 9]);
+    check($rejected['status'] === 'failed' && str_contains($rejected['error_message'], '投递失败')
+        && Task::find($rejected['id'])['error_message'] === $rejected['error_message'], 'Raw dispatch error persisted');
+    balance(95);
+    $groupParams = ['shots' => [['videos' => [$clips[0]]], ['videos' => [$clips[1]]]]];
+    $rejectedGroup = Groups::create(3, 8, $groupParams);
+    check($rejectedGroup['status'] === 'failed' && str_contains($rejectedGroup['error_message'], '投递失败')
+        && Group::find($rejectedGroup['id'])['error_message'] === $rejectedGroup['error_message'], 'Raw group error persisted');
+    balance(95);
+    LightMqService::$failure = '';
+    $groupSubmit = Groups::create(3, 8, $groupParams);
+    balance(86);
+    LightMqService::$failure = $raw;
+    $expand = new SmartEditGroupExpandJob(['batch_no' => $groupSubmit['batch_no']]);
+    $expand->handle();
+    $expand->handle();
+    $children = Groups::detail(3, 8, $groupSubmit['batch_no'])['tasks'];
+    check(count($children) === 1 && $children[0]['status'] === 'failed'
+        && str_contains($children[0]['error_message'], '投递失败'), 'A failed chunk must settle once and expose safe details');
+    balance(95);
+    Task::where('id', $rejected['id'])->update(['error_message' => $raw, 'error_code' => '']);
+    Group::where('id', $rejectedGroup['id'])->update(['error_message' => '任务投递失败：' . $raw]);
+    $legacy = [
+        Tasks::detail(3, 8, $rejected['id']),
+        Groups::detail(3, 8, $rejectedGroup['batch_no'])['group'],
+        \app\common\service\smart_edit\VideoEditService::historyStatus(Task::find($rejected['id']), [], null),
+    ];
+    foreach ($legacy as $row) {
+        check($row['error_message'] === $rejected['error_message'], 'A legacy error escaped public presentation');
+    }
+    Task::where('id', $rejected['id'])->update([
+        'error_message' => 'cURL error 28: Resolving timed out https://private.invalid/?signature=private',
+    ]);
+    check(!str_contains(Tasks::detail(3, 8, $rejected['id'])['error_message'], 'private'),
+        'A legacy transport error without queue prefix or error code must be sanitized');
+    LightMqService::$failure = 'MNS 配置不完整，请配置 mns.endpoint、mns.access_key_id、mns.access_key_secret';
+    Tasks::retry(Task::find($rejected['id']));
+    $retry = Task::find($rejected['id']);
+    check($retry['status'] === 'failed' && str_contains($retry['error_message'], '管理员')
+        && !str_contains($retry['error_message'], 'mns.') && Billing::attempt($retry) === 1, 'Failed retry lost its billing round or exposed configuration');
+    balance(95);
+    LightMqService::$failure = '';
+    $logs = implode("\n", \think\facade\Log::$errors);
+    check(str_contains($logs, 'code=DNS') && str_contains($logs, 'code=CONFIG')
+        && !str_contains($logs, 'private') && !str_contains($logs, 'access_key'), 'Unsafe or missing queue diagnostics');
+    echo "PASS queue failure, batch submission, legacy details, admin retry and refunds\n";
+
     echo "PASS smart-edit billing, owned output groups, retries, batch expansion and completed group listing\n";
 
     // 仅模拟 IMS，不执行 HTTPS 下载。使用公网地址格式验证直传及签名保留。

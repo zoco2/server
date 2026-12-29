@@ -3,6 +3,7 @@
 namespace app\common\service\mq;
 
 use app\common\job\Job;
+use app\common\job\RetryOnDnsFailure;
 use app\common\service\ConfigService;
 use AliyunMNS\Client;
 use AliyunMNS\Exception\MnsException;
@@ -150,7 +151,20 @@ class LightMqService
     public function dispatchJob(string $queueName, Job $job, int $delaySeconds = 0): array
     {
         $payload = $job->getPayload();
-        $result = $this->sendMessage($queueName, $payload, $delaySeconds);
+        try {
+            $result = $this->sendMessage($queueName, $payload, $delaySeconds);
+        } catch (\RuntimeException $error) {
+            // cURL 28 也可能是已送达后的读超时。仅接受明确的 DNS 失败，复用同一份载荷和预占轮次。
+            if (!$job instanceof RetryOnDnsFailure || !preg_match(
+                '/\A(?:发送消息失败[:：]\s*)?cURL error (?:28: Resolving timed out\b|6: Could not resolve host\b)/i',
+                $error->getMessage()
+            )) {
+                throw $error;
+            }
+            Log::channel('mns')->warning(sprintf('[mns] DNS retry job=%s id=%s pid=%d', get_class($job), $job->getId(), getmypid()));
+            usleep(200000);
+            $result = $this->sendMessage($queueName, $payload, $delaySeconds);
+        }
         return [
             'job_id' => $job->getId(),
             'job_class' => get_class($job),

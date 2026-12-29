@@ -19,22 +19,27 @@ final class SmartEditModelHubClips
         return 'smart-edit-generated/minidrama/' . hash('sha256', "$tenant:$user:$videoId") . '.mp4';
     }
 
-    public static function stage(array $config, string $key, string $videoId): void
+    public static function stage(array $config, string $key, string $videoId, string &$stage = ''): void
     {
+        $stage = 'oss_config';
         $storage = SmartEditImsConfigService::originClient($config);
         $storage->setConnectTimeout(5);
         $storage->setTimeout(120);
         $bucket = $config['bucket'];
+        $stage = 'oss_head';
         if ($storage->doesObjectExist($bucket, $key)) {
             return;
         }
 
+        $stage = 'clip_temp';
         $filename = tempnam(sys_get_temp_dir(), 'smart-edit-clip-');
         if ($filename === false) {
             throw new RuntimeException('无法创建分镜视频临时文件');
         }
         try {
+            $stage = 'clip_download';
             $type = ModelHubVideoClient::configured()->downloadForMerge($videoId, $filename);
+            $stage = 'oss_put';
             $storage->uploadFile($bucket, $key, $filename, [OssClient::OSS_CONTENT_TYPE => $type]);
         } finally {
             unlink($filename);

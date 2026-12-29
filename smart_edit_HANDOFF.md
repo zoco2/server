@@ -5,6 +5,13 @@
 
 ---
 
+## 剪辑发布和故障核验（2026-12-29）
+
+1. 发布时按实例和生产队列核对 Workerman 主进程及所有 `mns-consumer` 的 PID、父进程、工作目录、启动时间和预期实例数。确认新版健康且旧进程没有在途工作后，按现有运维流程平滑退出旧实例。仅重载当前主进程无法清理其进程树之外的孤儿。重新核对旧 PID 已退出，确认新进程正常消费。
+2. 在 `runtime/log/mns/` 按任务号查 `[smart_edit]`。用 `pid` 关联消费者，`clip` 从 1 起算。区分 `oss_head`、`clip_download`、`oss_put`、`clip_dispatch`、`ims_submit` 和 `retry_dispatch`。OSS HEAD 返回 404 表示待转存，403 则按 `request_id` 核对访问日志、请求方法与域名。服务端检查和上传必须直连 OSS，避免改动播放域名。排障不复制签名链接、请求正文或密钥。
+3. 剪辑消息在明确主机解析失败时等待 200 毫秒，按同一消息重发一次。普通读超时不能确认是否送达，先核实任务状态和结算，再决定是否重新提交。频繁出现 `DNS retry` 时检查对应实例的 DNS 和出口网络。配置错误先核对队列所属环境和 SDK。
+4. 离线回归运行 `php tests/smart-edit/dispatch.php`、`php tests/minidrama-video-merge.php`、`php tests/smart-edit/billing.php` 和 `php tests/workerman/mns-isolation.php`。线上验证可观察下一笔正常任务的片段进度、IMS 任务号和最终结算，无需自动重放失败任务。
+
 ## 短剧带货分镜转存与剪辑（2026-12-24）
 
 - 短剧带货沿用平台智能剪辑配置。Workerman 消费 `SmartEditSubmitJob` 时，由 `SmartEditModelHubClips` 按分镜顺序检查和转存视频。检查和上传共用 `SmartEditImsConfigService::originClient()`，按配置地域直连 OSS。若将带签名的 HEAD 请求发给 CDN，回源时可能因请求方法改变而返回 403。
