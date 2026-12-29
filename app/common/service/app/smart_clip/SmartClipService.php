@@ -10,6 +10,8 @@ use app\common\model\app\smart_clip\SmartClipTask;
 use app\common\service\app\AppDisplayConfigService;
 use app\common\service\FileService;
 use app\common\service\point\PointService;
+use app\common\service\smart_edit\SmartEditService;
+use app\common\service\smart_edit\VideoEditService;
 use app\common\service\storage\StorageConfigService;
 use Exception;
 use think\facade\Db;
@@ -91,7 +93,7 @@ class SmartClipService
         return SmartClipChannelService::estimate($tenantId, $params);
     }
 
-    public static function generate(int $tenantId, int $userId, array $params): array
+    public static function generate(int $tenantId, int $userId, array $params, bool $temporaryVideoUrl = false): array
     {
         $payload = self::normalizeSubmit($params, true);
         self::checkSensitiveWords($tenantId, implode(' ', array_filter([
@@ -115,7 +117,8 @@ class SmartClipService
             'scene' => self::sceneForApi($payload['api']),
             'style_id' => $payload['styleId'],
             'title' => $payload['title'],
-            'video_url' => $payload['videoUrl'],
+            // 分镜临时签名只交给本次供应商请求，重试时按原成片任务重新获取。
+            'video_url' => $temporaryVideoUrl ? '' : $payload['videoUrl'],
             'audio_url' => $payload['audioUrl'],
             'materials' => $payload['materials'],
             'introduce_card' => $payload['introduceCard'],
@@ -301,7 +304,22 @@ class SmartClipService
     public static function retryTask(int $tenantId, int $taskId): array
     {
         $task = self::taskDetail($tenantId, $taskId);
-        return self::generate($tenantId, (int)$task['user_id'], [
+        $userId = (int)$task['user_id'];
+        $temporary = $task['source_app'] === self::SOURCE_VIDEO_EDIT_FONT_TEMPLATE && $task['video_url'] === '';
+        if ($temporary) {
+            $edit = SmartEditService::findOwned($tenantId, $userId, (int)$task['source_result_id']);
+            $videoId = $edit['params_json']['source_hub_video_id'] ?? '';
+            if ($videoId === '') {
+                throw new Exception('找不到原始分镜，请重新选择视频');
+            }
+            $template = $edit['params_json']['font_template'] ?? [];
+            if (!in_array($task['status'], ['failed', 'canceled'], true)
+                || (int)($template['task_id'] ?? $taskId) !== $taskId || ($template['id'] ?? '') !== $task['style_id']) {
+                throw new Exception('模板任务状态已更新，请刷新后重试');
+            }
+            $task['video_url'] = VideoEditService::templateSourceUrl($tenantId, $userId, $videoId);
+        }
+        $result = self::generate($tenantId, $userId, [
             'api' => $task['clip_type'],
             'styleId' => $task['style_id'],
             'title' => $task['title'],
@@ -316,7 +334,11 @@ class SmartClipService
             'duration' => (int)$task['duration'],
             'source_app' => $task['source_app'],
             'source_result_id' => $task['source_result_id'],
-        ]);
+        ], $temporary);
+        if ($temporary) {
+            VideoEditService::linkTemplateRetry($tenantId, $userId, (int)$task['source_result_id'], $taskId, (int)$result['task_id']);
+        }
+        return $result;
     }
 
     public static function deleteTask(int $tenantId, int $taskId, int $userId = 0): void

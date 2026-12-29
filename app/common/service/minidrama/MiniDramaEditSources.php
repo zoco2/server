@@ -50,7 +50,7 @@ final class MiniDramaEditSources
         }
 
         $byId = [];
-        foreach ($query->field('j.id,j.input_json,c.result,a.gateway_resource_id')->select() as $row) {
+        foreach ($query->field('j.id,j.input_json,s.duration_ms,c.result,a.gateway_resource_id')->select() as $row) {
             $id = (int)$row['id'];
             $videoId = $row['gateway_resource_id'];
             $bill = json_decode((string)$row['result'], true);
@@ -65,7 +65,9 @@ final class MiniDramaEditSources
             $seconds = $input['seconds'] ?? 0;
             $byId[$id] = [
                 'video_id' => $videoId,
-                'seconds' => is_numeric($seconds) ? max(0, (int)$seconds) : 0,
+                // 早期任务可能没有记录生成秒数，优先沿用生成快照，其次取分镜时长。
+                'seconds' => is_numeric($seconds) && (int)$seconds > 0 ? (int)$seconds
+                    : max(0, (int)ceil((int)$row['duration_ms'] / 1000)),
                 'dialogue' => MiniDramaSubtitleDialogue::extract(is_string($input['prompt'] ?? null) ? $input['prompt'] : ''),
             ];
         }

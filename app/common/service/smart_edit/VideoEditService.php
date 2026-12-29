@@ -6,6 +6,7 @@ namespace app\common\service\smart_edit;
 
 use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\app\smart_clip\SmartClipService;
+use app\common\service\minidrama\MiniDramaEditSources;
 use app\common\service\minidrama\MiniDramaScripts;
 use app\common\service\minidrama\MiniDramaShotVideos;
 use app\common\service\open_platform\OpenSafeHttp;
@@ -19,9 +20,18 @@ final class VideoEditService
 
     public static function submit(int $tenant, int $user, array $input): array
     {
-        $videos = $input['videos'] ?? null;
+        $fromProject = array_key_exists('shot_job_ids', $input);
+        $videos = $fromProject ? $input['shot_job_ids'] : ($input['videos'] ?? null);
         if (!is_array($videos) || !array_is_list($videos) || $videos === [] || count($videos) > SmartEditService::MAX_CLIPS) {
             throw new InvalidArgumentException('请选择 1 至 ' . SmartEditService::MAX_CLIPS . ' 段视频');
+        }
+        if ($fromProject) {
+            $project = $input['project_id'] ?? null;
+            if (!is_int($project) || $project < 1 || array_key_exists('videos', $input)) {
+                throw new InvalidArgumentException('请指定分镜所属项目，不能同时提交视频链接');
+            }
+            $input['reference_id'] ??= 'minidrama:' . $project;
+            $videos = array_map(static fn($id) => ['project_id' => $project, 'shot_job_id' => $id], $videos);
         }
         $subtitleMode = $input['subtitle_mode'] ?? '';
         if (!in_array($subtitleMode, ['', 'AI_ASR', self::TEMPLATE_MODE], true)) {
@@ -46,9 +56,21 @@ final class VideoEditService
         }
 
         $style = $subtitleMode === 'AI_ASR' ? self::subtitleStyle($input) : [];
-        $clips = self::clips($videos);
+        [$clips, $sources] = self::clips($tenant, $user, $videos);
+        if ($sources !== [] && $referenceId !== null && !str_starts_with($referenceId, 'canvas:')
+            && !in_array($referenceId, array_column($sources, 'reference_id'), true)) {
+            throw new InvalidArgumentException('分镜来源与所选项目不符');
+        }
         if (!empty($style['options']['align_dialogue'])) {
-            $style = self::alignShots($tenant, $user, $style, $input['subtitle_job_ids'] ?? null, $referenceId, $clips);
+            if ($sources === []) {
+                $style = self::alignShots($tenant, $user, $style, $input['subtitle_job_ids'] ?? null, $referenceId, $clips);
+            } else {
+                if (isset($input['subtitle_job_ids']) && $input['subtitle_job_ids'] !== array_column($sources, 'job_id')) {
+                    throw new InvalidArgumentException('字幕分镜顺序与视频不符');
+                }
+                // 以同一批已校验的分镜为准，混排的外部视频留空，不挪用相邻片段的对白。
+                $style = SmartEditSubtitleStyle::withDialogue($style, array_replace($clips, $sources));
+            }
         }
         $template = [];
         if ($subtitleMode === self::TEMPLATE_MODE) {
@@ -66,12 +88,16 @@ final class VideoEditService
             ]];
             if (count($clips) === 1 && $clips[0]['in'] === 0.0 && $clips[0]['out'] === 0.0
                 && !isset($input['aspect_ratio'])) {
-                $duration = SmartClipService::estimateInputDuration(['duration' => $input['video_duration'] ?? 0]);
+                $duration = SmartClipService::estimateInputDuration([
+                    'duration' => ($sources[0]['seconds'] ?? 0) ?: ($input['video_duration'] ?? 0),
+                ]);
+                $source = isset($sources[0]) ? ['source_hub_video_id' => $sources[0]['video_id']]
+                    : ['source_video_url' => $clips[0]['url']];
                 $task = SmartEditTask::create([
                     'tenant_id' => $tenant, 'user_id' => $user, 'title' => trim($title),
                     'task_no' => bin2hex(random_bytes(16)), 'edit_type' => 'font_template',
                     'provider' => 'smart_clip', 'status' => SmartEditTask::STATUS_PROCESSING,
-                    'params_json' => $template + ['reference_id' => $referenceId, 'source_video_url' => $clips[0]['url']],
+                    'params_json' => $template + ['reference_id' => $referenceId] + $source,
                     'duration' => $duration, 'create_time' => time(), 'update_time' => time(),
                 ]);
                 return self::describe($task->toArray() + ['output_url' => '']);
@@ -86,7 +112,7 @@ final class VideoEditService
         ] + $template, $clips, [
             'expected_unit_points' => $expectedPoints,
             'work_group_id' => $input['work_group_id'] ?? 0,
-        ]);
+        ], array_map(static fn(array $source): string => $source['video_id'], $sources));
 
         $result = self::describe($task);
         if ($template !== [] && $result['status'] === 'success') {
@@ -134,14 +160,18 @@ final class VideoEditService
         $sourceUrl = $params['source_video_url'] ?? $result['video_url'];
         $result['video_url'] = '';
         $result['status'] = 'processing';
-        $result['stage'] = $sourceUrl === '' ? 'merging' : 'applying_template';
+        $hubVideo = $params['source_hub_video_id'] ?? null;
+        $result['stage'] = $sourceUrl === '' && !$hubVideo ? 'merging' : 'applying_template';
         $clipId = (int)($template['task_id'] ?? 0);
         if ($clipId === 0) {
             $clipId = SmartClipService::taskIdForSource($tenant, $user, SmartClipService::SOURCE_VIDEO_EDIT_FONT_TEMPLATE, $id, $template['id']);
         }
-        if ($advance && $sourceUrl !== '' && $clipId === 0 && self::claimTemplate($tenant, $user, $id)) {
+        if ($advance && ($sourceUrl !== '' || $hubVideo) && $clipId === 0 && self::claimTemplate($tenant, $user, $id)) {
             try {
-                $clip = SmartClipService::generate($tenant, $user, self::templateClipParams($task, $sourceUrl));
+                if ($hubVideo) {
+                    $sourceUrl = self::templateSourceUrl($tenant, $user, $hubVideo);
+                }
+                $clip = SmartClipService::generate($tenant, $user, self::templateClipParams($task, $sourceUrl), (bool)$hubVideo);
                 $clipId = (int)$clip['task_id'];
                 self::saveTemplate($tenant, $user, $id, ['state' => 'submitted', 'task_id' => $clipId]);
             } catch (\Throwable $error) {
@@ -177,6 +207,19 @@ final class VideoEditService
         return $result;
     }
 
+    /** 只在后台套用字幕或重试时取链接。单段原画幅沿用原计费路径，不额外创建合并任务。 */
+    public static function templateSourceUrl(int $tenant, int $user, string $videoId): string
+    {
+        $url = SmartEditModelHubClips::directUrls([$videoId])[$videoId] ?? null;
+        if ($url !== null) {
+            return $url;
+        }
+        $config = SmartEditImsConfigService::requirePlatform();
+        $key = SmartEditModelHubClips::objectKey($tenant, $user, $videoId);
+        SmartEditModelHubClips::stage($config, $key, $videoId);
+        return SmartEditImsConfigService::signedOriginUrl($config, $key);
+    }
+
     private static function templateClipParams(array $task, string $sourceUrl): array
     {
         $template = $task['params_json']['font_template'];
@@ -210,12 +253,24 @@ final class VideoEditService
         });
     }
 
-    private static function saveTemplate(int $tenant, int $user, int $id, array $state): void
+    public static function linkTemplateRetry(int $tenant, int $user, int $id, int $previous, int $next): void
     {
-        $row = SmartEditService::findOwned($tenant, $user, $id);
-        $params = $row['params_json'];
-        $params['font_template'] = $state + $params['font_template'];
-        $row->save(['params_json' => $params]);
+        self::saveTemplate($tenant, $user, $id, ['state' => 'submitted', 'task_id' => $next], $previous);
+    }
+
+    private static function saveTemplate(int $tenant, int $user, int $id, array $state, ?int $previous = null): void
+    {
+        Db::transaction(static function () use ($tenant, $user, $id, $state, $previous): void {
+            $row = SmartEditTask::where(['tenant_id' => $tenant, 'user_id' => $user, 'id' => $id])->lock(true)->findOrFail();
+            $params = $row['params_json'];
+            $current = (int)($params['font_template']['task_id'] ?? 0);
+            // 重试后，旧子任务的迟到回执不能把成片重新标记为失败。
+            if ($current && $current !== ($previous ?? $state['task_id'] ?? 0)) {
+                return;
+            }
+            $params['font_template'] = $state + $params['font_template'];
+            $row->save(['params_json' => $params, 'next_poll_time' => $previous === null ? $row['next_poll_time'] : 0]);
+        });
     }
 
     public static function subtitleStyle(array $input): array
@@ -268,11 +323,22 @@ final class VideoEditService
         return SmartEditSubtitleStyle::withDialogue($style, $sources);
     }
 
-    private static function clips(array $videos): array
+    /** 画布可混排已上传的外部素材和不同项目的分镜。按项目批量核对，保留时间线位置。 */
+    private static function clips(int $tenant, int $user, array $videos): array
     {
-        $clips = [];
+        $clips = $byProject = $sources = [];
         $validated = [];
-        foreach ($videos as $input) {
+        foreach ($videos as $position => $input) {
+            if (is_array($input) && array_key_exists('shot_job_id', $input)) {
+                $project = $input['project_id'] ?? null;
+                $job = $input['shot_job_id'];
+                if (!is_int($project) || $project <= 0 || !is_int($job) || $job <= 0 || count($input) !== 2) {
+                    throw new InvalidArgumentException('分镜编号或来源无效');
+                }
+                $byProject[$project][$position] = $job;
+                $clips[] = ['in' => 0.0, 'out' => 0.0];
+                continue;
+            }
             $video = is_string($input) ? ['url' => $input] : $input;
             $url = is_array($video) ? ($video['url'] ?? null) : null;
             if (!is_string($url) || strlen($url) > 8192 || str_contains($url, '\\') || !filter_var($url, FILTER_VALIDATE_URL)) {
@@ -296,7 +362,14 @@ final class VideoEditService
         if (strlen(json_encode($clips, JSON_THROW_ON_ERROR)) > 48000) {
             throw new InvalidArgumentException('视频地址总长度超出限制');
         }
-        return $clips;
+        foreach ($byProject as $project => $jobs) {
+            $details = MiniDramaEditSources::resolveDetails($tenant, $user, $project, array_values($jobs));
+            foreach (array_keys($jobs) as $i => $position) {
+                $sources[$position] = $details[$i] + ['job_id' => $jobs[$position], 'reference_id' => 'minidrama:' . $project];
+            }
+        }
+        ksort($sources);
+        return [$clips, $sources];
     }
 
     private static function seconds(mixed $value): float
@@ -317,7 +390,8 @@ final class VideoEditService
         if ($template === null || in_array($result['status'], ['failed', 'canceled'], true)) {
             return $result;
         }
-        $result['stage'] = !empty($row['params_json']['source_video_url']) || !empty($row['output_uri'])
+        $result['stage'] = !empty($row['params_json']['source_video_url']) || !empty($row['params_json']['source_hub_video_id'])
+            || !empty($row['output_uri'])
             ? 'applying_template' : 'merging';
         if (($clip['status'] ?? '') === 'success') {
             $result['status'] = 'success';

@@ -5,6 +5,13 @@
 
 ---
 
+## 短剧优先直用 Model Hub 归档地址（2026-12-29）
+
+- 先更新服务端与目标环境的 Workerman 消费进程，再发布 PC。测试与正式环境分别核对工作目录、进程及队列。无需改表。旧版 PC 的视频链接请求仍可用。
+- 单项目向 `v1.video_edit/submit` 提交 `project_id` 和有序的 `shot_job_ids`。混排画布在 `videos` 里按顺序放置外部链接或带 `project_id`、`shot_job_id` 的分镜。服务端校验租户、用户、项目、分镜、结算和视频产物，按原顺序生成时间线。单段原画幅字体模板由后台直接取源，不额外合并。
+- Workerman 在提交 IMS 前批量取可用的 OSS 地址。只对没有有效直链的分镜沿用下文的转存流程。任务和消息保留内部来源与进度，临时签名仅供当前请求使用。若有 `model_hub_submit_attempt` 而无 IMS 单号，先查是否已受理，避免重复提交。
+- 离线验证可运行 `php tests/minidrama/edit-sources.php` 和 `php tests/minidrama-video-merge.php`。浏览器中应能看到按剪辑顺序提交的任务号，剪辑提交不再调用分镜内容接口或上传分镜。
+
 ## 剪辑发布和故障核验（2026-12-29）
 
 启用 POSIX 的 `mns-consumer` 在启动时记录父进程。每轮拉取和剪辑轮询前若发现父进程已变更，会记录 `consumer reparented` 并退出该消费者。已取出的消息按原流程处理和确认。不同主进程可独立运行。没有 `posix_getppid` 时沿用现有行为。此保护不覆盖发布前已驻留的旧进程或父进程仍在的重复部署，首次上线仍需人工核对进程树。离线验证运行 `php tests/workerman/mns-parent.php`。
@@ -16,7 +23,7 @@
 3. 剪辑消息在明确主机解析失败时等待 200 毫秒，按同一消息重发一次。普通读超时不能确认是否送达，先核实任务状态和结算，再决定是否重新提交。频繁出现 `DNS retry` 时检查对应实例的 DNS 和出口网络。配置错误先核对队列所属环境和 SDK。
 4. 离线回归运行 `php tests/smart-edit/dispatch.php`、`php tests/minidrama-video-merge.php`、`php tests/smart-edit/billing.php` 和 `php tests/workerman/mns-isolation.php`。线上验证可观察下一笔正常任务的片段进度、IMS 任务号和最终结算，无需自动重放失败任务。
 
-## 短剧带货分镜转存与剪辑（2026-12-24）
+## 历史分镜和缺少有效直链时的备用转存流程（2026-12-24）
 
 - 短剧带货沿用平台智能剪辑配置。Workerman 消费 `SmartEditSubmitJob` 时，由 `SmartEditModelHubClips` 按分镜顺序检查和转存视频。检查和上传共用 `SmartEditImsConfigService::originClient()`，按配置地域直连 OSS。若将带签名的 HEAD 请求发给 CDN，回源时可能因请求方法改变而返回 403。
 - 已转存的分镜可直接复用。提交 IMS 时才生成有效期 6 小时的 OSS 读取链接。商家端继续使用任务保存的播放域名，私有播放按原配置签名。更新代码后需重载负责剪辑的 Workerman 消费进程。

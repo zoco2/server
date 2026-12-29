@@ -42,14 +42,14 @@ $db->setConfig(['default' => 'test', 'connections' => ['test' => [
 ]]]);
 $owner = 'id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER';
 $db->execute("CREATE TABLE la_minidrama_project ($owner, delete_time INTEGER)");
-$db->execute("CREATE TABLE la_minidrama_shot ($owner, project_id INTEGER, dialogue TEXT, delete_time INTEGER)");
+$db->execute("CREATE TABLE la_minidrama_shot ($owner, project_id INTEGER, dialogue TEXT, delete_time INTEGER, duration_ms INTEGER)");
 $db->execute("CREATE TABLE la_minidrama_job ($owner, project_id INTEGER, shot_id INTEGER, action TEXT, status TEXT,
     model_hub_call_id INTEGER, input_json TEXT)");
 $db->execute("CREATE TABLE la_model_hub_call ($owner, capability TEXT, status TEXT, result TEXT)");
 $db->execute("CREATE TABLE la_minidrama_asset ($owner, target_kind TEXT, target_id INTEGER, job_id INTEGER,
     media_kind TEXT, output_no INTEGER, gateway_resource_id TEXT, delete_time INTEGER)");
 $db->execute('INSERT INTO la_minidrama_project VALUES (532,7,8,NULL),(533,7,8,NULL)');
-$db->execute("INSERT INTO la_minidrama_shot VALUES (755,7,8,532,'改过的新台词',NULL),(756,7,8,532,'新台词',NULL)");
+$db->execute("INSERT INTO la_minidrama_shot VALUES (755,7,8,532,'改过的新台词',NULL,12000),(756,7,8,532,'新台词',NULL,9500)");
 foreach ([
     [486, 755, 'vid_old', 5, "画面：门头“咖啡店”\n台词：小林（惊喜）：“今天有优惠吗？”\n店员：“有！”"],
     [487, 756, 'vid_other', '6', '旁白：等你来。'],
@@ -123,7 +123,10 @@ foreach (['{', 'null', '{}', '{"minidrama_shot_video":1}', '{"minidrama_shot_vid
 }
 $db->name('model_hub_call')->where('id', 586)->update(['result' => '{"minidrama_shot_video":true}']);
 $db->name('minidrama_job')->where('id', 486)->update(['input_json' => null]);
-check($resolve([486]) === [['video_id' => 'vid_old', 'seconds' => 0, 'dialogue' => '']], '历史记录不应从新剧本补取台词');
+check($resolve([486]) === [['video_id' => 'vid_old', 'seconds' => 12, 'dialogue' => '']],
+    '缺少生成快照时可沿用分镜时长，不能从新剧本补取台词');
+$db->name('minidrama_shot')->where('id', 755)->update(['duration_ms' => null]);
+check($resolve([486])[0]['seconds'] === 0, '缺少分镜时长时保留未知值');
 $db->name('minidrama_asset')->where('id', 686)->update(['gateway_resource_id' => 'https://example.invalid/clip.mp4']);
 reject([486], '产物不能使用外部 URL');
 

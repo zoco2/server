@@ -914,5 +914,85 @@ namespace {
         'Unknown IMS result may not trigger a duplicate submission');
     echo "PASS explicit IMS rejection refresh and ambiguous result protection\n";
 
+    $reservation = count(PointService::$reserved);
+    $manualInput = [
+        'project_id' => 10, 'shot_job_ids' => [44, 42, 44], 'subtitle_job_ids' => [44, 42, 44],
+        'subtitle_mode' => 'AI_ASR', 'subtitle_options' => ['align_dialogue' => true],
+        'expected_unit_points' => 7,
+    ];
+    foreach ([
+        ['videos' => [$full]], ['project_id' => 11], ['reference_id' => 'minidrama:11'],
+        ['shot_job_ids' => [43]], ['shot_job_ids' => ['vid_first']], ['shot_job_ids' => [42.5]],
+        ['subtitle_job_ids' => [42, 44, 44]],
+    ] as $change) {
+        rejects(fn() => VideoEditService::submit(1, 1, $change + $manualInput));
+    }
+    try {
+        VideoEditService::submit(1, 1, ['expected_unit_points' => 6] + $manualInput);
+        throw new RuntimeException('Expected stale price to be rejected');
+    } catch (RuntimeException $error) {
+        check(str_contains($error->getMessage(), '单价已更新'), 'Reject stale price');
+    }
+    rejects(fn() => VideoEditService::submit(2, 1, $manualInput));
+    rejects(fn() => VideoEditService::submit(1, 2, $manualInput));
+    $ref = ['project_id' => 10, 'shot_job_id' => 42];
+    rejects(fn() => VideoEditService::submit(1, 1, ['videos' => [$ref + ['url' => $full]]]));
+    check(count(PointService::$reserved) === $reservation && !LightMqService::$queue,
+        'Invalid IDs, scope, mixed declarations, price and subtitle order must be rejected before billing');
+
+    $first = $archive('vid_first', 'first');
+    $second = $archive('vid_second', 'second');
+    Requests::$lookups = Requests::$downloads = OssClient::$storageRequests = [];
+    Requests::$archives = [[$first, $second]];
+    $manualEdit = VideoEditService::submit(1, 1, $manualInput);
+    check($manualEdit['reference_id'] === 'minidrama:10' && $manualEdit['unit_points'] === 7
+        && count(PointService::$reserved) === $reservation + 1 && count(LightMqService::$queue) === 1
+        && !Requests::$lookups, 'Manual edit validates and queues once without fetching media on the HTTP thread');
+    drainQueue();
+    $clips = end(ImsClient::$submissions)[0]['VideoTracks'][0]['VideoTrackClips'];
+    check($lastUrls() === [$second['url'], $first['url'], $second['url']] && count(Requests::$lookups) === 1
+        && array_map(static fn($clip) => $clip['Effects'][0]['AlignmentText'] ?? '', $clips)
+            === ['二十九块九？', '订了顿狠的！', '二十九块九？']
+        && !str_contains(json_encode(SmartEditTask::find($manualEdit['id'])->toArray()), 'signature='),
+        'Manual edit resolves ordered duplicates and matching dialogue just before submission');
+
+    Requests::$archives = [[$first, $second]];
+    $canvasEdit = VideoEditService::submit(1, 1, [
+        'reference_id' => 'canvas:board', 'videos' => [$ref, $full, ['project_id' => 10, 'shot_job_id' => 44]],
+    ]);
+    drainQueue();
+    check(SmartEditTask::find($canvasEdit['id'])['params_json']['model_hub_clip_positions'] === [0, 2]
+        && $lastUrls() === [$first['url'], $full, $second['url']] && !OssClient::$storageRequests && !Requests::$downloads,
+        'Canvas leaves external clips in place and uses direct links for both shots');
+
+    $items = SmartEditService::decorateRows([SmartEditTask::find($canvasEdit['id'])->toArray()])[0]['items'];
+    check(array_column($items, 'source_url') === ['', $full, ''], 'No synthetic source URLs for untransferred shots');
+    $legacy = VideoEditService::submit(1, 1, [
+        'project_id' => 10, 'shot_job_ids' => [44], 'subtitle_mode' => 'AI_FONT_TEMPLATE',
+        'subtitle_template_id' => 'sample',
+    ]);
+    check((int)SmartEditTask::find($legacy['id'])['duration'] === 4, 'Older snapshots fall back to shot duration');
+    Db::name('minidrama_job')->where('id', 42)->update(['input_json' => json_encode(['seconds' => 15])]);
+    $font = VideoEditService::submit(1, 1, [
+        'project_id' => 10, 'shot_job_ids' => [42], 'subtitle_mode' => 'AI_FONT_TEMPLATE',
+        'subtitle_template_id' => 'sample', 'video_duration' => 1,
+    ]);
+    $source = SmartEditTask::find($font['id']);
+    Requests::$archives = [[$first]];
+    check((int)$source['duration'] === 15 && $source['params_json']['source_hub_video_id'] === 'vid_first'
+        && !isset($source['params_json']['source_video_url']) && !LightMqService::$queue
+        && count(PointService::$reserved) === $reservation + 2
+        && VideoEditService::templateSourceUrl(1, 1, 'vid_first') === $first['url'] && !Requests::$downloads,
+        'Single template uses trusted duration and a fresh URL without a second merge or reservation');
+    $params = $source['params_json'];
+    $params['font_template'] = ['state' => 'failed', 'task_id' => 51] + $params['font_template'];
+    $source->save(['params_json' => $params, 'next_poll_time' => time() + 60]);
+    VideoEditService::linkTemplateRetry(1, 1, $font['id'], 51, 52);
+    VideoEditService::linkTemplateRetry(1, 1, $font['id'], 51, 53);
+    $template = $source->refresh()['params_json']['font_template'];
+    check($template['state'] === 'submitted' && $template['task_id'] === 52 && (int)$source['next_poll_time'] === 0,
+        'Retry updates the parent while ignoring stale child updates');
+    echo "PASS manual job IDs, ownership, billing, dialogue, mixed canvas and single template\n";
+
     echo "MiniDrama video merge integration passed\n";
 }
