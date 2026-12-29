@@ -7,6 +7,7 @@ use app\common\service\model_hub\ModelHubVideoClient;
 use app\common\service\model_hub\ModelHubVideoService;
 use app\common\service\InfiniteCanvasMedia;
 use app\common\service\InfiniteCanvasLibrary;
+use app\common\service\InfiniteCanvasLibraryImage;
 use InvalidArgumentException;
 use think\Response;
 use think\facade\Db;
@@ -34,6 +35,18 @@ class InfiniteCanvasController extends BaseApiController
             }, 'id', 'desc');
             return $results;
         });
+    }
+
+    public function libraryImage()
+    {
+        return $this->respond(function () {
+            return InfiniteCanvasLibraryImage::copy(
+                $this->userId,
+                $this->request->post('kind'),
+                $this->integer('id', 1, PHP_INT_MAX),
+                $this->request->post('path', null, null)
+            );
+        }, true);
     }
 
     public function thumbnail()

@@ -37,14 +37,19 @@ class UploadService
      * @author 段誉
      * @date 2021/12/29 16:30
      */
-    public static function image($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/images', string $uploadOrigin = 'local')
+    public static function image($cid, int $sourceId = 0, int $source = FileEnum::SOURCE_ADMIN, string $saveDir = 'uploads/images', string $uploadOrigin = 'local', ?string $internalFile = null)
     {
         try {
             // 租户端文件配置默认获取平台端
             $config = self::getUploadFileConfig();
             // 2、执行文件上传
             $StorageDriver = new StorageDriver($config);
-            $StorageDriver->setUploadFile('file');
+            if ($internalFile === null) {
+                $StorageDriver->setUploadFile('file');
+            } else {
+                // 仅供服务端已校验的临时图片使用，不接收请求中的本地路径。
+                $StorageDriver->setUploadFileByReal($internalFile);
+            }
             $fileName = $StorageDriver->getFileName();
             $fileInfo = $StorageDriver->getFileInfo();
 
