@@ -336,7 +336,10 @@ namespace {
     // Remove the initial queue message and recover the durable task when the next poll is due.
     LightMqService::$queue = [];
     Db::name('smart_edit_task')->where('id', $id)->update(['next_poll_time' => 1]);
-    SmartEditService::recoverClipSubmission(SmartEditTask::find($id));
+    $stale = SmartEditTask::find($id);
+    SmartEditService::recoverDueClips();
+    SmartEditService::recoverDueClips();
+    SmartEditService::recoverClipSubmission($stale);
     check(count(LightMqService::$queue) === 1, 'Expired preparation is queued again');
     $duplicate = LightMqService::$queue[0];
     LightMqService::$queue[] = $duplicate;
@@ -761,6 +764,39 @@ namespace {
             && !str_contains($lines, 'signature='), 'Uncertain delivery must not trigger a second send or duplicate settlement');
     }
     echo "PASS clip continuation and retry dispatch timeout with duplicate delivery\n";
+
+    // Only unfinished clip staging is safe to recover. Simulate two workers reading the same snapshot.
+    $before = [count(PointService::$reserved), count(PointService::$settled), count(ImsClient::$submissions)];
+    $waiting = SmartEditService::createTask(1, 1, [], [], modelHubVideoIds: ['vid_first', 'vid_second']);
+    $params = $waiting['params_json'];
+    $waiting->save(['next_poll_time' => 1]);
+    $stale = SmartEditTask::find($waiting['id']);
+    foreach ([
+        ['status' => 'failed'], ['status' => 'canceled'], ['status' => 'processing'],
+        ['provider_job_id' => 'already-accepted'], ['next_poll_time' => 0], ['next_poll_time' => time() + 600],
+        ['params_json' => []], ['params_json' => $params + ['next_model_hub_clip' => 2]],
+        ['params_json' => ['model_hub_video_ids' => ['invalid' => 'vid_first']]],
+    ] as $invalid) {
+        $waiting->save($invalid + ['status' => 'submitting', 'provider_job_id' => '', 'params_json' => $params, 'next_poll_time' => 1]);
+        SmartEditService::recoverDueClips();
+        SmartEditService::recoverClipSubmission($waiting);
+        check(!LightMqService::$queue, 'Recovered a terminal, ineligible, not due or potentially submitted task');
+    }
+    $waiting->save(['params_json' => $params + ['next_model_hub_clip' => 1]]);
+    SmartEditService::recoverClipSubmission($stale);
+    $oldRound = SmartEditTask::find($waiting['id']);
+    $waiting->save(['params_json' => $params + ['next_model_hub_clip' => 1, 'billing_attempt' => 2]]);
+    SmartEditService::recoverClipSubmission($oldRound);
+    check(!LightMqService::$queue, 'Stale cursor or billing attempt dispatched');
+    $snapshot = SmartEditTask::find($waiting['id']);
+    SmartEditService::recoverDueClips();
+    $waiting->refresh()->save(['next_poll_time' => 1]);
+    SmartEditService::recoverClipSubmission($snapshot);
+    check(count(LightMqService::$queue) === 1 && LightMqService::$queue[0]['data']['data'] === [
+        'task_ids' => [(int)$waiting['id']], 'billing_attempt' => 2, 'model_hub_clip_index' => 1,
+    ] && $before === [count(PointService::$reserved), count(PointService::$settled), count(ImsClient::$submissions)],
+        'Recovery must resume the current clip once, without new billing or IMS submission');
+    echo "PASS bounded recovery, terminal exclusions, stale snapshots and current billing attempt\n";
 
     echo "MiniDrama video merge integration passed\n";
 }

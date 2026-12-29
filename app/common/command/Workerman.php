@@ -204,8 +204,9 @@ class Workerman extends Command
     {
         $parent = function_exists('posix_getppid') ? posix_getppid() : 0;
         Log::channel('mns')->info(sprintf('[mns] consumer started queue=%s pid=%d ppid=%d', $queue, getmypid(), $parent));
-        self::consume($queue, $worker, $parent);
-        self::pollSmartEdit($worker, $parent);
+        $queueReady = false;
+        self::consume($queue, $worker, $parent, $queueReady);
+        self::pollSmartEdit($worker, $parent, $queueReady);
     }
 
     /** 只在两次同步任务之间检查自己启动时的父进程，不干扰其它实例和已取出的消息。 */
@@ -233,7 +234,7 @@ class Workerman extends Command
     /**
      * 常驻消费循环。
      */
-    private static function consume(string $queue, Worker $worker, int $parent): void
+    private static function consume(string $queue, Worker $worker, int $parent, bool &$queueReady): void
     {
         $state = [
             'service' => null,
@@ -241,7 +242,7 @@ class Workerman extends Command
             'lastHeartbeat' => time(),
         ];
 
-        Timer::add(self::CONSUMER_INTERVAL, function () use ($queue, $worker, $parent, &$state) {
+        Timer::add(self::CONSUMER_INTERVAL, function () use ($queue, $worker, $parent, &$state, &$queueReady) {
             if ($worker->stopping) {
                 Log::channel('mns')->info('[mns] consumer stopping');
                 return;
@@ -250,6 +251,7 @@ class Workerman extends Command
             if (self::stopIfReparented($parent)) {
                 return;
             }
+            $queueReady = false;
             try {
                 // 懒加载：首次或连接失效后重建，避免每轮都读配置
                 if ($state['service'] === null) {
@@ -261,6 +263,9 @@ class Workerman extends Command
                 // 不自动删除：成功才删，失败留给 MNS 重投
                 $message = $service->receiveMessage($queue, self::CONSUMER_WAIT_SECONDS, false);
                 if ($message === null) {
+                    // 正式默认队列拉取为空才恢复，避免积压时重复投递或误处理测试库导入的数据。
+                    $queueReady = config('mns.environment') === 'production'
+                        && $queue === (string)config('mns.default_queue');
                     $state['idle']++;
                     $now = time();
                     if (($now - $state['lastHeartbeat']) >= self::IDLE_HEARTBEAT_SECONDS) {
@@ -302,9 +307,9 @@ class Workerman extends Command
      *
      * 独立定时器，与 MNS 消费互不阻塞；替代原先单独启动的 smart-edit:worker。
      */
-    private static function pollSmartEdit(Worker $worker, int $parent = 0): void
+    private static function pollSmartEdit(Worker $worker, int $parent = 0, bool &$queueReady = false): void
     {
-        Timer::add(self::SMART_EDIT_POLL_INTERVAL, function () use ($worker, $parent) {
+        Timer::add(self::SMART_EDIT_POLL_INTERVAL, function () use ($worker, $parent, &$queueReady) {
             if ($worker->stopping || self::stopIfReparented($parent)) {
                 return;
             }
@@ -316,9 +321,6 @@ class Workerman extends Command
                     ->order('next_poll_time', 'asc')
                     ->limit(self::SMART_EDIT_POLL_BATCH)
                     ->column('id');
-                if ($tasks === []) {
-                    return;
-                }
                 foreach ($tasks as $taskId) {
                     try {
                         SmartEditService::refresh((int)$taskId);
@@ -329,6 +331,9 @@ class Workerman extends Command
                             $e->getMessage()
                         ));
                     }
+                }
+                if ($queueReady) {
+                    SmartEditService::recoverDueClips();
                 }
             } catch (\Throwable $e) {
                 Log::channel('mns')->error(sprintf(

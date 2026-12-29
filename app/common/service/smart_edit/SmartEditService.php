@@ -672,24 +672,53 @@ class SmartEditService
         }
     }
 
+    /** 仅恢复尚有分镜待转存的任务。全部转存后 IMS 可能已受理，不能凭单号为空重发。 */
+    public static function recoverDueClips(): void
+    {
+        $json = 'CASE WHEN JSON_VALID(params_json) THEN params_json END';
+        $sqlite = Db::connect()->getConfig('type') === 'sqlite';
+        $length = $sqlite ? 'JSON_ARRAY_LENGTH' : 'JSON_LENGTH';
+        $tasks = SmartEditTask::where('status', SmartEditTask::STATUS_SUBMITTING)
+            ->where('provider_job_id', '')->where('next_poll_time', '>', 0)->where('next_poll_time', '<=', time())
+            ->whereRaw($sqlite ? "JSON_TYPE($json, '$.model_hub_video_ids') = 'array'"
+                : "JSON_TYPE(JSON_EXTRACT($json, '$.model_hub_video_ids')) = 'ARRAY'")
+            ->whereRaw("COALESCE(JSON_EXTRACT($json, '$.next_model_hub_clip'), 0) < $length($json, '$.model_hub_video_ids')")
+            ->order('next_poll_time', 'asc')->limit(5)->select();
+        foreach ($tasks as $task) {
+            try {
+                self::recoverClipSubmission($task);
+            } catch (\Throwable $error) {
+                SmartEditFailure::report('clip_recovery', (string)$task['task_no'], $error);
+            }
+        }
+    }
+
     /** 已提交的素材准备在进程异常退出后仍可由剪辑轮询进程恢复。 */
     public static function recoverClipSubmission(SmartEditTask $task): void
     {
         $requeue = null;
         $cutoff = time();
-        SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $current) use (&$requeue, $cutoff) {
+        // withCurrentTask 在行锁内校验状态、单号及预占轮次，再核对扫描时的分镜和恢复轮次。
+        SmartEditBillingService::withCurrentTask($task, static function (SmartEditTask $current) use (&$requeue, $cutoff, $task) {
             $due = (int)$current['next_poll_time'];
             $params = (array)$current['params_json'];
-            if ($due > 0 && $due <= $cutoff && !empty($params['model_hub_video_ids'])) {
-                $recoveries = (int)($params['model_hub_stage_recoveries'] ?? 0);
-                if ($recoveries >= 2) {
-                    SmartEditBillingService::fail($current, self::failPayload(SmartEditFailure::TIMEOUT));
-                    return;
-                }
-                $params['model_hub_stage_recoveries'] = $recoveries + 1;
-                $current->save(['next_poll_time' => $cutoff + self::CLIP_STAGE_TIMEOUT, 'params_json' => $params]);
-                $requeue = $current;
+            $index = $params['next_model_hub_clip'] ?? 0;
+            $ids = $params['model_hub_video_ids'] ?? [];
+            if ($current['status'] !== SmartEditTask::STATUS_SUBMITTING || $current['provider_job_id'] !== ''
+                || $due <= 0 || $due > $cutoff || $due !== (int)$task['next_poll_time']
+                || !is_int($index) || !is_array($ids) || !array_is_list($ids) || !is_string($ids[$index] ?? null)
+                || $ids[$index] === '' || $index !== ($task['params_json']['next_model_hub_clip'] ?? 0)
+                || ($params['model_hub_stage_recoveries'] ?? 0) !== ($task['params_json']['model_hub_stage_recoveries'] ?? 0)) {
+                return;
             }
+            $recoveries = (int)($params['model_hub_stage_recoveries'] ?? 0);
+            if ($recoveries >= 2) {
+                SmartEditBillingService::fail($current, self::failPayload(SmartEditFailure::TIMEOUT));
+                return;
+            }
+            $params['model_hub_stage_recoveries'] = $recoveries + 1;
+            $current->save(['next_poll_time' => $cutoff + self::CLIP_STAGE_TIMEOUT, 'params_json' => $params]);
+            $requeue = $current;
         });
         if ($requeue !== null) {
             self::dispatch($requeue);

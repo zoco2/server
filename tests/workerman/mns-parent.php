@@ -14,6 +14,11 @@ namespace Workerman {
 }
 
 namespace app\common\command {
+    function config(string $key): string
+    {
+        $env = $GLOBALS['fixtureEnvironment'] ?? 'production';
+        return $key === 'mns.environment' ? $env : ($env === 'development' ? 'offline-dev' : 'offline');
+    }
     function posix_getppid(): int { return $GLOBALS['fixtureParent']; }
 }
 
@@ -44,6 +49,14 @@ namespace app\common\model\smart_edit {
     }
 }
 
+namespace app\common\service\smart_edit {
+    final class SmartEditService
+    {
+        public static int $scans = 0;
+        public static function recoverDueClips(): void { self::$scans++; }
+    }
+}
+
 namespace app\common\service\mq {
     final class LightMqService
     {
@@ -51,11 +64,14 @@ namespace app\common\service\mq {
             RECEIVE_KEY_MESSAGE_ID = 'message', RECEIVE_KEY_DEQUEUE_COUNT = 'count';
         public static array $events = [];
         public static bool $changeDuringReceive = false;
+        public static bool $failed = false;
+        public static bool $busy = false;
         public function receiveMessage(...$args): ?array
         {
             self::$events[] = 'receive';
-            if (!self::$changeDuringReceive) return null;
-            $GLOBALS['fixtureParent'] = 900;
+            if (self::$failed) throw new \RuntimeException('fixture unavailable');
+            if (!self::$changeDuringReceive && !self::$busy) return null;
+            if (self::$changeDuringReceive) $GLOBALS['fixtureParent'] = 900;
             return ['payload' => ['job' => 'offline'], 'receipt' => 'offline'];
         }
         public static function restoreJob(array $payload): self { return new self(); }
@@ -70,6 +86,7 @@ namespace {
     use app\common\command\Workerman;
     use app\common\model\smart_edit\SmartEditTask;
     use app\common\service\mq\LightMqService as Queue;
+    use app\common\service\smart_edit\SmartEditService;
     use think\facade\Log;
     use Workerman\Timer;
     use Workerman\Worker;
@@ -122,13 +139,44 @@ namespace {
             'Consumer did not shut down cleanly');
     }
     $b = start(200);
+    Timer::$ticks[1]();
+    check(SmartEditService::$scans === 0, 'Recovery started before the queue was ready');
     Timer::$ticks[0]();
     Timer::$ticks[1]();
-    check(!$b->stopping && Queue::$events === ['receive'] && SmartEditTask::$polls === 1, 'Independent master affected');
+    check(!$b->stopping && Queue::$events === ['receive'] && SmartEditTask::$polls === 2
+        && SmartEditService::$scans === 1, 'Independent master or default queue recovery affected');
+    Queue::$failed = true;
+    try {
+        Timer::$ticks[0]();
+        throw new LogicException('Expected a receive failure');
+    } catch (LogicException $error) {
+        check(str_contains($error->getMessage(), 'fixture unavailable'), 'Unexpected receive error');
+    }
+    Timer::$ticks[1]();
+    check(SmartEditService::$scans === 1, 'Recovery after a failed receive');
+    Queue::$failed = false;
     $local = new Worker();
     (new ReflectionMethod(Workerman::class, 'pollSmartEdit'))->invoke(null, $local);
     $GLOBALS['fixtureParent'] = 900;
     Timer::$ticks[2]();
-    check(!$local->stopping && SmartEditTask::$polls === 2 && !Timer::$exits, 'Local-only poller affected');
+    check(!$local->stopping && SmartEditTask::$polls === 4 && SmartEditService::$scans === 1 && !Timer::$exits, 'Local-only poller affected');
+    (new ReflectionMethod(Workerman::class, 'startMnsConsumer'))->invoke(null, 'custom', new Worker());
+    Timer::$ticks[3]();
+    Timer::$ticks[4]();
+    check(SmartEditService::$scans === 1, 'Custom queue should not requeue default work');
+    $GLOBALS['fixtureParent'] = 200;
+    Queue::$busy = true;
+    Timer::$ticks[0]();
+    Timer::$ticks[1]();
+    check(SmartEditService::$scans === 1, 'Do not recover while the queue has a backlog');
+    Queue::$busy = false;
+    $GLOBALS['fixtureEnvironment'] = 'development';
+    $beforePolls = SmartEditTask::$polls;
+    $beforeReceives = count(Queue::$events);
+    (new ReflectionMethod(Workerman::class, 'startMnsConsumer'))->invoke(null, 'offline-dev', new Worker());
+    Timer::$ticks[5]();
+    Timer::$ticks[6]();
+    check(count(Queue::$events) === $beforeReceives + 1 && SmartEditTask::$polls === $beforePolls + 1
+        && SmartEditService::$scans === 1, 'Development should receive and poll without recovering imported records');
     echo "PASS MNS reparenting, in-flight ack, isolated masters and local polling\n";
 }
