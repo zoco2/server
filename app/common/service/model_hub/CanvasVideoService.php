@@ -98,7 +98,7 @@ final class CanvasVideoService
         return $response;
     }
 
-    public static function submit(int $user, array $target, array $options, array $input): ModelHubCall
+    private static function submission(array $target, array $options, array $input): array
     {
         $requestId = $input['request_id'] ?? null;
         $quoteKey = $input['quote_key'] ?? null;
@@ -112,7 +112,21 @@ final class CanvasVideoService
             'estimated_units' => 1,
             'parameters' => $options + $target + ['quote_key' => $quoteKey],
         ];
-        $key = 'infinite-canvas-video:' . $requestId;
+        return ['infinite-canvas-video:' . $requestId, $request];
+    }
+
+    /** 网络中断后只查原调用，不预占、不重新派单。 */
+    public static function findSubmitted(int $user, array $target, array $options, array $input): ?ModelHubCall
+    {
+        [$key, $request] = self::submission($target, $options, $input);
+        return ModelHubRuntimeService::findCallForUser($user, $key, $request);
+    }
+
+    public static function submit(int $user, array $target, array $options, array $input): ModelHubCall
+    {
+        [$key, $request] = self::submission($target, $options, $input);
+        $requestId = $input['request_id'];
+        $quoteKey = $input['quote_key'];
         $existing = ModelHubRuntimeService::findCallForUser($user, $key, $request);
         if ($existing !== null) {
             return ModelHubVideoService::refresh($existing);

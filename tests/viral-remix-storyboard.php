@@ -23,6 +23,23 @@ namespace app\common\service {
         }
     }
 }
+namespace app\common\service\model_hub {
+    use app\common\model\ai\AiAppTask;
+
+    // The real ledger and its transaction boundaries are covered in viral-remix-las-wallet.php.
+    final class RemixLasBilling {
+        public static array $reserved = [];
+        public static function reserve(AiAppTask $task, array $pricing): void {
+            check(!isset(self::$reserved[$task['id']]) && $pricing['reserved_fen'] === 50.0);
+            check($task['estimated_user_price'] === 50.0 && $task['estimated_tenant_cost'] === 50.0);
+            self::$reserved[$task['id']] = $task['request_summary']['attempt'];
+        }
+        public static function bind(AiAppTask $task, ?string $receipt): void {
+            check($receipt === 'req_123' && self::$reserved[$task['id']] === $task['request_summary']['attempt']);
+            $task->save(['result_summary'=>['receipt'=>$receipt], 'update_time'=>time()]);
+        }
+    }
+}
 namespace WpOrg\Requests {
     class Requests {
         public static int $submits = 0;
@@ -39,6 +56,7 @@ namespace WpOrg\Requests {
                     'sku_id'=>'sku_las', 'provider'=>'las', 'price_version'=>self::$version, 'reserved_amount_nano'=>'500000000'])];
             }
             check($url === 'http://127.0.0.1:18090/v1/video-prompts' && str_starts_with($headers['Idempotency-Key'],'las-'));
+            check($headers['Idempotency-Key'] === 'las-'.(\app\common\service\model_hub\RemixLasBilling::$reserved[self::$submits+1] ?? ''));
             self::$submits++;
             self::$payload = $body;
             return (object)['status_code'=>202,'body'=>json_encode(['model'=>$body['model'],'id'=>'req_123','status'=>'running'])];
@@ -82,7 +100,7 @@ namespace {
     }
     $price = Story::quote(7,99,11,$input);
     check($price['reserved_fen'] === 50.0 && Hub::$submits === 0 && $price['status'] === 'ready');
-    $body = $input + ['quote_key'=>$price['quote_key']];
+    $body = $input + ['quote_key'=>$price['quote_key'], 'wallet_version'=>1];
     reject(fn()=>Story::describe(7,99,11,['prompt_profile'=>'home_textile']+$body));
     reject(fn()=>Story::describe(7,99,11,['output_template'=>'新格式']+$body));
     Hub::$version++;
@@ -106,7 +124,7 @@ namespace {
     check($done['status']==='done' && $done['items'][0]['prompt']==='镜头一' && $done['total_tokens']===891);
     check(Story::quote(7,99,11,$input) === $done && Hub::$submits === 1);
     $input['prompt_profile']='general';
-    $body = $input + ['quote_key'=>Story::quote(7,99,11,$input)['quote_key']];
+    $body = $input + ['quote_key'=>Story::quote(7,99,11,$input)['quote_key'], 'wallet_version'=>1];
     Story::describe(7,99,11,$body);
     Hub::$status='failed';
     reject(fn()=>Story::status(7,99,11,2));
@@ -132,8 +150,8 @@ namespace {
         $submits = Hub::$submits;
         $quote = Story::quote(7,99,11,$short);
         check($quote['status'] === 'ready' && $quote['reserved_fen'] === 50.0);
-        reject(fn()=>Story::describe(7,99,11,$short + ['quote_key'=>$body['quote_key']]));
-        $request = $short + ['quote_key'=>$quote['quote_key']];
+        reject(fn()=>Story::describe(7,99,11,$short + ['quote_key'=>$body['quote_key'], 'wallet_version'=>1]));
+        $request = $short + ['quote_key'=>$quote['quote_key'], 'wallet_version'=>1];
         Hub::$status = 'running';
         $pending = Story::describe(7,99,11,$request);
         $id = $pending['task_id'];

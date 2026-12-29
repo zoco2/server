@@ -17,7 +17,7 @@ final class ModelHubMediaSettlement
     }
 
     /** 媒体终态先持久化，取到真实账单后只在同一笔调用单的行锁下结算一次。 */
-    public static function reconcile(ModelHubCall $call, ModelHubBillingClient $client): ModelHubCall
+    public static function reconcile(ModelHubCall $call, ModelHubBillingClient $client, ?callable $onSettled = null): ModelHubCall
     {
         if (!self::pending($call)) {
             return $call;
@@ -33,7 +33,7 @@ final class ModelHubMediaSettlement
         $lock = static fn(): ModelHubCall => ModelHubCall::where('id', (int)$call['id'])
             ->where('user_id', (int)$call['user_id'])->lock(true)->findOrFail();
         try {
-            return Db::transaction(static function () use ($lock, $bill): ModelHubCall {
+            return Db::transaction(static function () use ($lock, $bill, $onSettled): ModelHubCall {
                 $current = $lock();
                 if (!self::pending($current)) {
                     return $current;
@@ -44,10 +44,13 @@ final class ModelHubMediaSettlement
                     $result['model_hub_request_id'] = $bill['request_id'];
                     $current->result = $result;
                 }
-                $failed = !empty($result['submission_rejected']) || ($result['video_status'] ?? $result['image_status'] ?? $result['audio_status'] ?? '') === 'failed';
+                $failed = !empty($result['submission_rejected'])
+                    || ($current['capability'] === 'video_prompt' && ($bill['status'] ?? '') === 'released')
+                    || ($result['video_status'] ?? $result['image_status'] ?? $result['audio_status'] ?? '') === 'failed';
                 $points = ModelHubBillingClient::chargePoints($bill['charged_amount_nano'] ?? 0, $result['billing_quote']);
                 ModelHubRuntimeService::finishReservedCall($current, $failed ? 0 : 1, $failed && $points == 0,
                     $failed ? ($result['error_code'] ?? $current['capability'] . '_failed') : '', $points);
+                if ($onSettled !== null) $onSettled($current);
                 return $current;
             });
         } catch (Throwable) {

@@ -39,7 +39,7 @@ final class ModelHubChatClient
 
     /**
      * @param list<array{role: string, content: string|list<array>, tool_calls?: array, tool_call_id?: string}> $messages
-     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array, remix_vision?: bool} $options
+     * @param array{provider?: 'ark'|'bailian'|'gemini', reasoning_effort?: string, tools?: array, tool_choice?: string, timeout_seconds?: int, temperature?: float, enable_thinking?: bool, thinking_budget?: int, enable_search?: bool, search_options?: array, remix_vision?: bool, response_format?: array} $options
      * @return array{status: 'success'|'failed'|'unknown', usage_units?: int, result: array}
      */
     public function completeMessages(
@@ -52,6 +52,7 @@ final class ModelHubChatClient
         $provider = $options['provider'] ?? 'bailian';
         $thinking = match ($provider) {
             'ark' => ['thinking' => ['type' => !empty($options['enable_thinking']) ? 'enabled' : 'disabled']]
+                + array_intersect_key($options, ['response_format' => true])
                 + (!empty($options['enable_thinking']) ? array_intersect_key($options, ['reasoning_effort' => true]) : []),
             'gemini' => array_intersect_key($options, ['reasoning_effort' => true]),
             'bailian' => ['enable_thinking' => $options['enable_thinking'] ?? false]

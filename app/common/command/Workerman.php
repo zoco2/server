@@ -7,6 +7,8 @@ use app\common\job\Job;
 use app\common\model\smart_edit\SmartEditTask;
 use app\common\service\ai\WorkermanAiTaskGroup;
 use app\common\service\model_hub\ModelHubSeedCardJobService;
+use app\common\service\model_hub\RemixBatchWorker;
+use app\common\service\model_hub\RemixLasBilling;
 use app\common\service\geo\GeoDiagnosisService;
 use app\common\service\geo\GeoOrderService;
 use app\common\service\mq\LightMqService;
@@ -56,6 +58,7 @@ class Workerman extends Command
         $this->setName('workerman')
             ->addArgument('action', Argument::OPTIONAL, 'start|stop|restart|reload|status|connections', 'start')
             ->addOption('daemon', 'd', Option::VALUE_NONE, '以守护进程运行')
+            ->addOption('remix-only', null, Option::VALUE_NONE, '仅运行爆款复刻分镜任务（适用于 Windows）')
             ->addOption('queue', null, Option::VALUE_OPTIONAL, '队列名，默认取 mns.default_queue', '')
             ->setDescription('MNS 队列常驻消费者');
     }
@@ -84,7 +87,8 @@ class Workerman extends Command
         // 未配置独立队列的本地工作台仍需要数据库队列和智能剪辑轮询。
         $localOnly = $development && !$override && !config('mns.endpoint')
             && !config('mns.access_key_id') && !config('mns.access_key_secret');
-        if (in_array($action, ['start', 'restart'], true) && !$localOnly) {
+        $remixOnly = (bool)$input->getOption('remix-only');
+        if (in_array($action, ['start', 'restart'], true) && !$localOnly && !$remixOnly) {
             LightMqService::assertQueue($queue);
         }
 
@@ -95,6 +99,21 @@ class Workerman extends Command
         Worker::$logFile = $logDir . 'workerman.log';
         Worker::$stdoutFile = $logDir . 'stdout.log';
         Worker::$pidFile = $logDir . 'workerman.pid';
+
+        // Windows 单个入口只运行第一个 Worker。独立启动时也使用完全相同的任务队列与认领逻辑。
+        if ($remixOnly) {
+            Worker::$pidFile = $logDir . 'remix.pid';
+            self::registerTaskWorker('viral-remix-batch', static function (): void {
+                static $nextBilling = 0;
+                RemixBatchWorker::work();
+                if (time() >= $nextBilling) {
+                    $nextBilling = time() + 15;
+                    if (RemixLasBilling::work()) $nextBilling = time() + 2;
+                }
+            }, 2);
+            Worker::runAll();
+            return 0;
+        }
 
         $worker = new Worker();
         $worker->name = $localOnly ? 'smart-edit-poller' : 'mns-consumer';
@@ -118,6 +137,9 @@ class Workerman extends Command
         }
         self::registerTaskWorker('wenan-seed-card-runner', [SeedCardJobService::class, 'work']);
         self::registerTaskWorker('model-hub-seed-card-runner', [ModelHubSeedCardJobService::class, 'work']);
+        // 一个进程处理较长的 FFmpeg 合成时，另一进程可继续发起分镜并跟踪其它批次。
+        self::registerTaskWorker('viral-remix-batch', [RemixBatchWorker::class, 'work'], 2, 2);
+        self::registerTaskWorker('viral-remix-las-billing', [RemixLasBilling::class, 'work'], 5);
         self::registerTaskWorker('minidrama-model-hub-poller',
             [\app\common\service\minidrama\MiniDramaVisualImages::class, 'pollDue'], 3);
 
@@ -154,11 +176,11 @@ class Workerman extends Command
         return 0;
     }
 
-    private static function registerTaskWorker(string $name, callable $tick, int $interval = 1): void
+    private static function registerTaskWorker(string $name, callable $tick, int $interval = 1, int $count = 1): void
     {
         $worker = new Worker();
         $worker->name = $name;
-        $worker->count = 1;
+        $worker->count = $count;
         $worker->onWorkerStart = static function (Worker $worker) use ($name, $tick, $interval): void {
             Worker::log(sprintf('[%s] started', $name));
             $retryAt = 0;

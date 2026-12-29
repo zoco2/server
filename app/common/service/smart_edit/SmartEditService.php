@@ -128,14 +128,9 @@ class SmartEditService
     {
         // 分段复刻跨页面恢复时复用同一拼接任务。并发首提由 task_no 唯一索引兜底，
         // 建单和预占在同一事务内，同一请求不会重复扣费或重复投递。
-        $number = self::remixMergeNumber($tenantId, $userId, $shared);
-        if ($number !== null) {
-            $existing = SmartEditTask::where([
-                'tenant_id' => $tenantId, 'user_id' => $userId, 'task_no' => $number,
-            ])->find();
-            if ($existing !== null) {
-                return self::formatTask($existing->toArray());
-            }
+        $existing = self::existingRemixMerge($tenantId, $userId, $shared);
+        if ($existing !== null) {
+            return self::formatTask($existing->toArray());
         }
         $shared['unit_points'] = SmartEditBillingService::quote($params);
         $task = Db::transaction(static function () use ($tenantId, $userId, $shared, $clips, $params) {
@@ -149,6 +144,15 @@ class SmartEditService
         self::dispatch($task);
 
         return self::formatTask($task->refresh()->toArray());
+    }
+
+    /** 复刻后台中断重入时，在下载、渲染和预占前复用原任务。 */
+    public static function existingRemixMerge(int $tenant, int $user, array $shared): ?SmartEditTask
+    {
+        $number = self::remixMergeNumber($tenant, $user, $shared);
+        return $number === null ? null : SmartEditTask::where([
+            'tenant_id' => $tenant, 'user_id' => $user, 'task_no' => $number,
+        ])->find();
     }
 
     private static function remixMergeNumber(int $tenant, int $user, array $shared): ?string
@@ -345,6 +349,7 @@ class SmartEditService
                 'combo_index' => $comboIndex,
             ] + array_intersect_key($shared, [
                 'subtitle_mode' => true, 'auto_subtitle_style' => true, 'reference_id' => true, 'font_template' => true,
+                'remix_media' => true,
             ]) + ($modelHubVideoIds === [] ? [] : [
                 'model_hub_video_ids' => $modelHubVideoIds, 'model_hub_clip_bucket' => $config['bucket'],
             ]),
@@ -621,8 +626,15 @@ class SmartEditService
 
     private static function shouldSubmitRemixInline(int $tenantId, int $userId, array $params): bool
     {
-        if (config('mns.remix_inline') !== true || $tenantId !== (int)request()->tenantId) {
+        if ($tenantId !== (int)request()->tenantId) {
             return false;
+        }
+        // 本机独立复刻 Worker 可显式启用无队列模式，线上与其它剪辑任务仍走 MNS。
+        if (config('mns.remix_inline') !== true) {
+            return PHP_SAPI === 'cli' && getenv('REMIX_WORKER_INLINE') === '1'
+                && !empty($params['remix_media']) && self::remixMergeNumber($tenantId, $userId, $params) !== null
+                && env('mns.remix_inline', false) === true && config('mns.endpoint') === ''
+                && rtrim((string)env('model_hub.base_url', ''), '/') === 'http://127.0.0.1:18090';
         }
         $ref = (string)($params['reference_id'] ?? '');
         return self::remixMergeNumber($tenantId, $userId, $params) !== null

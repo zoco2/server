@@ -14,10 +14,11 @@ final class RemixPromptClient extends ModelHubBillingClient
     public function pricing(): array
     {
         $quote = $this->quote('las', ['model'=>self::MODEL, 'capability'=>'video_prompt']);
-        if (!isset($quote['reserved_amount_nano'])) {
+        if (($quote['reserved_amount_nano'] ?? 0) <= 0) {
             throw new InvalidArgumentException('智能分镜反推计费暂未就绪，请联系管理员配置。');
         }
-        return $quote + ['reserved_fen'=>self::points($quote['reserved_amount_nano'], true)];
+        // Invalidate confirmations from versions that did not charge the user wallet.
+        return $quote + ['reserved_fen'=>self::points($quote['reserved_amount_nano'], true), 'wallet_version'=>1];
     }
 
     public function submit(string $key, string $url, array $input): array
@@ -35,6 +36,10 @@ final class RemixPromptClient extends ModelHubBillingClient
         ], json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
             ['timeout'=>45, 'max_bytes'=>4194304] + self::options());
         $code = (int)$response->status_code;
+        if ($code === 503 && (json_decode($response->body, true)['error']['code'] ?? '') === 'las_not_configured'
+            && empty($response->headers['x-request-id'])) {
+            throw new InvalidArgumentException('LAS 反推服务暂未配置，请联系管理员。');
+        }
         if (in_array($code, [400, 401, 402, 403, 404, 413, 422, 429], true)) {
             throw new InvalidArgumentException(match ($code) {
                 402 => '当前服务算力余额不足，暂时无法发起分镜反推。',
@@ -43,10 +48,17 @@ final class RemixPromptClient extends ModelHubBillingClient
                 default => '分镜反推参数未被接受，请检查原片、时间范围或高级输出要求。',
             });
         }
-        if ($code >= 500 && self::validId($response->headers['x-request-id'] ?? null)) {
-            // The gateway may already have reserved funds. Query the receipt instead of resubmitting.
-            return ['id'=>$response->headers['x-request-id'], 'status'=>'submitting'];
-        }
+        return self::decode($response);
+    }
+
+    /** A lost POST response must never trigger a second dispatch, even if the signed URL expired. */
+    public function recover(string $attempt): ?array
+    {
+        if (!preg_match('/\A[a-f0-9]{32}\z/', $attempt)) throw new RuntimeException('LAS 请求号无效');
+        $response = Requests::get($this->baseUrl.'/video-prompts/by-key', $this->headers() + [
+            'Idempotency-Key'=>'las-'.$attempt,
+        ], ['max_bytes'=>4194304] + self::options());
+        if ((int)$response->status_code === 404) return null;
         return self::decode($response);
     }
 

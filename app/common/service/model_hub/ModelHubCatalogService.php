@@ -265,6 +265,11 @@ final class ModelHubCatalogService
         return [$sku, $variant, $limits, self::rates($sku, $capability)];
     }
 
+    public static function supportsVideoProvider(string $provider): bool
+    {
+        return isset(self::VIDEO_VARIANTS[$provider]);
+    }
+
     private static function videoVariant(string $provider, string $model, string $size): ?string
     {
         if ($provider === 'bailian' && $model === 'happywan') {

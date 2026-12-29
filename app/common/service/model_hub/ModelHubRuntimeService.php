@@ -113,7 +113,8 @@ final class ModelHubRuntimeService
             }
             // 报价在预占事务以外读取；账单以网关终态金额为准，价格版本留在原调用单。
             $initialResult['billing_quote'] = $mediaQuote();
-            $reservedPoints = ModelHubBillingClient::points($initialResult['billing_quote']['estimated_amount_nano'], true);
+            $amount = $capability === 'video_prompt' ? 'reserved_amount_nano' : 'estimated_amount_nano';
+            $reservedPoints = ModelHubBillingClient::points($initialResult['billing_quote'][$amount], true);
             $unitPrice = 0;
         } else {
             ['unit_price' => $unitPrice, 'reserved_points' => $reservedPoints] =
@@ -140,7 +141,8 @@ final class ModelHubRuntimeService
                 ]);
                 PointService::reserveBusinessAmountsInCurrentTransaction(
                     $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-reserve',
-                    'Model Hub 预占', ['model_hub_call_id' => (int)$call['id']]
+                    $capability === 'video_prompt' ? 'LAS Pro 反推预占' : 'Model Hub 预占',
+                    ['model_hub_call_id' => (int)$call['id']]
                 );
                 return $call;
             });
@@ -215,15 +217,16 @@ final class ModelHubRuntimeService
         $reservedPoints = (float)$call['reserved_points'];
         $actualPoints = $chargedPoints ?? round($actualUnits * (float)$call['unit_price'], 2);
         $extra = ['model_hub_call_id' => (int)$call['id']];
+        $prompt = $call['capability'] === 'video_prompt';
         if ($failed) {
             PointService::releaseReservedBusinessAmountsInCurrentTransaction(
                 $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-release',
-                'Model Hub 执行失败退款', $extra
+                $prompt ? 'LAS Pro 反推释放预占' : 'Model Hub 执行失败退款', $extra
             );
         } else {
             PointService::settleReservedBusinessAmountsInCurrentTransaction(
                 $tenantId, $userId, $reservedPoints, $reservedPoints,
-                $actualPoints, $actualPoints, $pointSource, 'Model Hub 结算', $extra
+                $actualPoints, $actualPoints, $pointSource, $prompt ? 'LAS Pro 反推结算' : 'Model Hub 结算', $extra
             );
         }
         $call->save([

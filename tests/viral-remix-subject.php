@@ -29,7 +29,8 @@ namespace WpOrg\Requests {
             self::$body = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
             check($url === 'https://hub.test/v1/chat/completions' && $headers['X-Model-Hub-Provider'] === 'ark', 'Ark only');
             check(($headers['X-Remix-Vision'] ?? '') === '1', 'dedicated remix vision request');
-            check(!$options['follow_redirects'] && $options['timeout'] === 180, 'single bounded request');
+            $cuts = (self::$body['response_format']['json_schema']['name'] ?? '') === 'remix_cut_review';
+            check(!$options['follow_redirects'] && $options['timeout'] === ($cuts ? 45 : 180), 'single bounded request');
             if (self::$during) {
                 $callback = self::$during;
                 self::$during = null;
@@ -48,7 +49,8 @@ namespace WpOrg\Requests {
             }
             $usage = 1500;
             return (object)['status_code'=>200, 'headers'=>['x-model-hub-usage-source'=>'upstream'],
-                'body'=>json_encode(['choices'=>[['message'=>['content'=>$GLOBALS['reply']]]],
+                'body'=>json_encode(['choices'=>[['message'=>['content'=>$GLOBALS['reply']],
+                    'finish_reason'=>self::$status === 'truncated' ? 'length' : 'stop']],
                     'usage'=>['prompt_tokens'=>$usage-100, 'completion_tokens'=>100, 'total_tokens'=>$usage]])];
         }
     }
@@ -268,6 +270,110 @@ namespace {
         check($finished['id'] === $rejected['id'] && $finished['task_no'] === $rejected['task_no']
             && $finished['status'] === 'success' && json_decode($finished['result_summary'],true)['usage_units'] === 1500,
             'original task holds the single accepted receipt');
+
+        // A complete Seed run may have descriptions but omit individual crop boxes.
+        $db->name('tenant_file')->insert(['id'=>29]+$file);
+        $las(29,3000,5000);
+        $db->name('ai_app_task')->where(['business_id'=>29, 'action_code'=>'remix_describe'])->update([
+            'request_summary'=>json_encode(['model'=>'doubao-seed-2-0-lite-260428', 'engine'=>'seed', 'duration_ms'=>5000])
+        ]);
+        $calls = Hub::$count;
+        check($locate(['file_id'=>29, 'duration_ms'=>5001]+$input)['data'] === $empty && Hub::$count === $calls,
+            'Seed supplemental location requires matching source duration');
+        $seedResult = $locate(['file_id'=>29]+$input);
+        check($seedResult === $result && $locate(['file_id'=>29]+$input) === $result
+            && Hub::$count === $calls+1 && $task(29)->count() === 1, 'one zero-point lookup after Seed, replayed across shots');
+
+        // The cut reviewer examines the uploaded original before any prompt or LAS task exists.
+        $route = 'viral_remix/remixCutReview';
+        $review = static fn(array $args) => $send($args, $token, path: $route);
+        $db->name('tenant_file')->insert(['id'=>20]+$file);
+        $body = ['file_id'=>20,'owner_id'=>2,'tenant_id'=>2,'duration_ms'=>66154,'candidates'=>[
+            ['time'=>6000,'kind'=>'scene'], ['time'=>19200,'kind'=>'split'], ['time'=>23000,'kind'=>'scene'],
+            ['time'=>28200,'kind'=>'scene'], ['time'=>33200,'kind'=>'split'], ['time'=>37000,'kind'=>'split'],
+            ['time'=>47000,'kind'=>'scene'], ['time'=>57000,'kind'=>'split'], ['time'=>65000,'kind'=>'split'],
+        ]];
+        $count = Hub::$count;
+        check($send($body, path: $route)['code'] !== 1, 'review requires authentication');
+        check($send(['owner_id'=>3]+$body, $sameTenantOtherToken, path: $route)['code'] === 0, 'review owner');
+        check($send($body, $token, 'GET', path: $route, query: $body)['code'] === 0, 'review POST only');
+        check($send($body, $token, tenantId:1, path: $route)['code'] === 0, 'review tenant');
+        foreach ([['file_id'=>12], ['file_id'=>'20'], ['duration_ms'=>360001], ['duration_ms'=>0],
+            ['candidates'=>[]], ['candidates'=>array_fill(0,81,$body['candidates'][0])],
+            ['candidates'=>array_fill(0,2,$body['candidates'][0])], ['candidates'=>array_reverse($body['candidates'])],
+            ['candidates'=>[['time'=>66154,'kind'=>'scene']]], ['candidates'=>[['time'=>0,'kind'=>'scene']]],
+            ['candidates'=>[['time'=>'500','kind'=>'scene']]], ['candidates'=>[['time'=>500,'kind'=>'flash']]],
+            ['candidates'=>[['time'=>500,'kind'=>'scene','prompt'=>'unsafe']]],
+            ['source_video_url'=>'https://elsewhere.test/video']] as $change) {
+            check($review($change + $body)['code'] === 0, 'invalid review input');
+        }
+        check(Hub::$count === $count, 'no dispatch for invalid candidates');
+        $decision = static fn($id,$kind,$time) => ['id'=>$id, 'kind'=>$kind, 'suggested_ms'=>$time];
+        $GLOBALS['reply'] = json_encode(['decisions'=>[
+            $decision(7,'flash',47000), $decision(1,'scene',6033), $decision(2,'continuous',21200),
+            $decision(3,'pause',22000), $decision(4,'scene',28200), $decision(4,'flash',28200),
+            $decision(5,'pause',35201), $decision(6,'unsafe',37000), $decision('8','pause',57000),
+            $decision(9,'pause',66154), $decision(10,'pause',57000), $decision(-1,'scene',6000),
+        ],'comment'=>'private text']);
+        $during = null;
+        Hub::$during = static function () use ($body, &$during) {
+            $during = \app\common\service\model_hub\RemixCutReviewService::review(2, 2, $body);
+        };
+        $result = $review($body);
+        check($during === ['status'=>'pending','decisions'=>[]], 'overlap must not resubmit');
+        $kept = [
+            ['time'=>6000,'kind'=>'scene','suggested'=>6033], ['time'=>19200,'kind'=>'continuous','suggested'=>21200],
+            ['time'=>23000,'kind'=>'pause','suggested'=>22000], ['time'=>47000,'kind'=>'flash','suggested'=>47000],
+        ];
+        check($result['code'] === 1 && $result['data'] === ['status'=>'done','decisions'=>$kept], 'validated time mapping');
+        $sent = Hub::$body;
+        $content = $sent['messages'][1]['content'];
+        check($sent['model'] === 'doubao-seed-2-0-lite-260428' && $sent['thinking']['type'] === 'disabled'
+            && $sent['response_format']['json_schema']['strict'] === true
+            && $content[1]['video_url'] === ['url'=>'https://cdn.example.test/clip.mp4?Signature=temporary','fps'=>1]
+            && json_decode($content[0]['text'],true)['candidates'][1] === ['id'=>2,'time_ms'=>19200,'kind'=>'split'],
+            'review uses the signed source, fixed model, schema and server IDs');
+        $task = static fn(int $fileId) => $db->name('ai_app_task')
+            ->where(['action_code'=>'remix_cut_review','business_id'=>$fileId]);
+        $record = $task(20)->find();
+        check($record['status'] === 'success' && json_decode($record['result_summary'], true)['usage_units'] === 1500
+            && !str_contains(json_encode($record),'Signature') && !str_contains(json_encode($record),'private text'),
+            'review stores receipt without URL or raw reply');
+        check($review($body) === $result, 'review replays decisions');
+        $changed = ['candidates'=>[['time'=>6000,'kind'=>'split'],$body['candidates'][1]]] + $body;
+        check($review($changed)['data']['decisions'] === [$kept[1]], 'only replay matching candidates');
+        check($review(['duration_ms'=>66155]+$body)['data']['decisions'] === [] && Hub::$count === $count + 1,
+            'duration changes cannot cause a second dispatch');
+        $db->name('tenant_file')->where('id',20)->update(['delete_time'=>time()]);
+        check($review($body)['code'] === 0, 'no access to cached cuts after deletion');
+        $empty = ['status'=>'done','decisions'=>[]];
+        $db->name('tenant_file')->insert(['id'=>21, 'uri'=>'https://untrusted.test/video'] + $file);
+        check($review(['file_id'=>21]+$body)['data'] === $empty && Hub::$count === $count + 1, 'external source ignored');
+        foreach ([22=>'offline', 23=>'unknown', 24=>'truncated', 25=>'invalid_json', 26=>'reject', 27=>'offline_id'] as $id=>$mode) {
+            $db->name('tenant_file')->insert(['id'=>$id]+$file);
+            Hub::$status = $mode;
+            if ($mode === 'invalid_json') $GLOBALS['reply'] = '{"decisions":[';
+            $args = ['file_id'=>$id]+$body;
+            $count = Hub::$count;
+            check($review($args)['data'] === $empty && $review($args)['data'] === $empty && Hub::$count === $count + 1,
+                'review fallback with no redispatch: '.$mode);
+            $expected = in_array($mode, ['unknown','offline_id'], true) ? 'needs_review' : 'failed';
+            check($task($id)->value('status') === $expected, 'review receipt: '.$mode);
+        }
+        $count = Hub::$count;
+        $task(23)->update(['status'=>'running', 'create_time'=>time()-120]);
+        check($review(['file_id'=>23]+$body)['data'] === $empty && Hub::$count === $count, 'no stale retry');
+        $db->name('tenant_file')->insert(['id'=>28]+$file);
+        Hub::$status = 'ok';
+        $GLOBALS['reply'] = json_encode(['decisions'=>array_map(
+            static fn($i) => $decision($i, 'scene', $i*4000), range(1,80)
+        )]);
+        $max = ['file_id'=>28, 'duration_ms'=>360000, 'candidates'=>array_map(
+            static fn($i) => ['time'=>$i*4000,'kind'=>'scene'], range(1,80)
+        )] + $body;
+        check($review(['candidates'=>[...$max['candidates'], ['time'=>324000,'kind'=>'scene']]]+$max)['code'] === 0
+            && count($review($max)['data']['decisions']) === 80 && Hub::$body['max_tokens'] <= 3200
+            && Hub::$count === $count + 1, 'a six-minute original fits one bounded semantic review');
         check((float)$db->name('user')->where('id',2)->value('user_money') === 50.0 &&
             (float)$db->name('tenant')->where('id',2)->value('point_balance') === 50.0, 'wallet untouched');
     } finally {
@@ -275,4 +381,5 @@ namespace {
         if (is_dir($cachePath)) rmdir($cachePath);
     }
     echo "PASS remix subject routing, ownership, validation, platform payment, replay and timeout\n";
+    echo "PASS semantic cut review routing, validation, duplicate protection, fallback and zero wallet cost\n";
 }
