@@ -8,6 +8,7 @@ use app\common\service\model_hub\CanvasVideoService;
 use app\common\service\model_hub\RemixBatchService;
 use app\common\service\model_hub\RemixCutReviewService;
 use app\common\service\model_hub\RemixLibraryService;
+use app\common\service\model_hub\RemixShareService;
 use app\common\service\model_hub\RemixSpeechService;
 use app\common\service\model_hub\RemixStoryboardService;
 use app\common\service\model_hub\RemixSubjectService;
@@ -154,6 +155,13 @@ final class ViralRemixController extends BaseApiController
             $target['board_id'] = 'tool:viral-remix';
         }
         return CanvasVideoService::ownedCall($this->id('task_id'), $this->userId, $target);
+    }
+
+    public function importShare()
+    {
+        return $this->respond(fn() => RemixShareService::import(
+            $this->tenant(), $this->userId, $this->request->post(false)['url'] ?? null
+        ), write: true);
     }
 
     public function sourceMaterial()
