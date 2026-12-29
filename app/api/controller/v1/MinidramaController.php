@@ -517,11 +517,7 @@ final class MinidramaController extends BaseApiController
         if ($media === null) {
             return $this->fail('视频尚未完成')->code(409);
         }
-        return response($media['body'], 200, [
-            'Content-Type' => $media['type'],
-            'X-Content-Type-Options' => 'nosniff',
-            'Cache-Control' => 'private, no-store',
-        ]);
+        return MiniDramaVideoPlayback::response($media, (string)$this->request->header('range', ''), null);
     }
 
     public function shotVideoPlayback(): Response

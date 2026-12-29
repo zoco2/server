@@ -301,7 +301,7 @@ final class MiniDramaShotVideos
             || ($videoHash !== null && !hash_equals($videoHash, hash('sha256', $videoId)))) {
             return null;
         }
-        return ModelHubVideoClient::configured()->content($videoId);
+        return ModelHubVideoClient::configured()->openContent($videoId);
     }
 
     public static function templateVideo(int $user, int $projectId, int $jobId): array
