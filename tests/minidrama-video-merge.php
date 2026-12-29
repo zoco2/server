@@ -104,6 +104,8 @@ namespace WpOrg\Requests {
     final class Requests
     {
         public static array $downloads = [];
+        public static array $lookups = [];
+        public static array $archives = [];
         public static array $textRequests = [];
         public static array $textEdits = [];
         public static ?string $textReply = null;
@@ -125,6 +127,17 @@ namespace WpOrg\Requests {
         public static function post(string $url, array $headers, string $payload, array $options): Response
         {
             $request = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+            if (str_ends_with($url, '/videos/playback-urls')) {
+                self::$lookups[] = $request['video_ids'];
+                $reply = array_shift(self::$archives);
+                if ($reply instanceof \Throwable) {
+                    throw $reply;
+                }
+                $response = new Response();
+                $response->status_code = $reply === null ? 404 : 200;
+                $response->body = json_encode(['items' => $reply], JSON_THROW_ON_ERROR);
+                return $response;
+            }
             self::$textRequests[] = $request;
             $response = new Response();
             $response->status_code = 200;
@@ -150,14 +163,27 @@ namespace WpOrg\Requests {
 }
 
 namespace app\common\service\smart_edit {
+    final class ImsApiException extends \Exception
+    {
+        public int $httpStatus = 429;
+        public string $errorCode = 'Throttled';
+        public array $response = [];
+    }
+
     final class ImsClient
     {
         public static array $submissions = [];
+        public static ?\Throwable $reject = null;
         public static string $status = 'success';
 
         public function submit(array $timeline, string $output, int $width, int $height): string
         {
             self::$submissions[] = [$timeline, $output, $width, $height];
+            if (self::$reject !== null) {
+                $error = self::$reject;
+                self::$reject = null;
+                throw $error;
+            }
             return 'ims-test';
         }
 
@@ -797,6 +823,96 @@ namespace {
     ] && $before === [count(PointService::$reserved), count(PointService::$settled), count(ImsClient::$submissions)],
         'Recovery must resume the current clip once, without new billing or IMS submission');
     echo "PASS bounded recovery, terminal exclusions, stale snapshots and current billing attempt\n";
+
+    LightMqService::$queue = [];
+    $waiting->save(['status' => 'canceled']);
+    Requests::$lookups = Requests::$downloads = OssClient::$storageRequests = [];
+    $archive = static function (string $id, string $token, int $ttl = 3600): array {
+        $key = "archive/videos/$id.mp4";
+        return ['video_id' => $id, 'object_key' => $key, 'expires_at' => time() + $ttl,
+            'url' => "https://media.oss-cn-beijing.aliyuncs.com/$key?signature=$token"];
+    };
+    $a = $archive('vid_a', 'one');
+    $b = $archive('vid_b', 'two');
+    $fresh = $archive('vid_a', 'new');
+    $lastUrls = static fn(): array => array_column(
+        ImsClient::$submissions[array_key_last(ImsClient::$submissions)][0]['VideoTracks'][0]['VideoTrackClips'], 'MediaURL'
+    );
+    $before = count(ImsClient::$submissions);
+    Requests::$archives = [[$b, $a]];
+    $direct = SmartEditService::createTask(1, 1, [], [], modelHubVideoIds: ['vid_a', 'vid_b', 'vid_a']);
+    SmartEditService::dispatch($direct);
+    $duplicate = LightMqService::$queue[0];
+    LightMqService::$queue[] = $duplicate;
+    drainQueue();
+    check(Requests::$lookups === [['vid_a', 'vid_b']] && $lastUrls() === [$a['url'], $b['url'], $a['url']]
+        && count(ImsClient::$submissions) === $before + 1 && !OssClient::$storageRequests && !Requests::$downloads,
+        'All direct clips should reach IMS in order with no object checks or downloads');
+    check(!str_contains(json_encode([$direct->refresh()->toArray(), $duplicate]), 'signature=')
+        && !str_contains($lines, 'signature='), 'Signed archive URL persisted or logged');
+    $near = $archive('vid_a', 'near', 120);
+    Requests::$archives = [[$near, $b], [$fresh]];
+    check(SmartEditModelHubClips::directUrls(['vid_a', 'vid_b']) == ['vid_a' => $fresh['url'], 'vid_b' => $b['url']]
+        && end(Requests::$lookups) === ['vid_a'], 'Refresh only the expiring link');
+    foreach ([
+        $archive('vid_a', 'expired', -10),
+        array_replace($a, ['object_key' => 'other.mp4']),
+        array_replace($a, ['url' => str_replace('aliyuncs.com', 'aliyuncs.com.invalid', $a['url'])]),
+        array_replace($a, ['url' => str_replace('https:', 'http:', $a['url'])]),
+        $b,
+    ] as $bad) {
+        Requests::$archives = [[$bad]];
+        check(!SmartEditModelHubClips::directUrls(['vid_a']), 'Rejected invalid archive link');
+    }
+    echo "PASS trusted archive links, renewal, duplicate clips, redaction, zero staging\n";
+
+    $external = 'https://external.test/video.mp4';
+    Requests::$archives = [[$a], [$fresh]];
+    $mixed = SmartEditService::createTask(1, 1, [], [['url' => $external], [], ['url' => $external], []],
+        modelHubVideoIds: [1 => 'vid_a', 3 => 'vid_b']);
+    SmartEditService::dispatch($mixed);
+    $duplicate = array_shift(LightMqService::$queue);
+    SmartEditSubmitJob::fromPayload($duplicate)->handle();
+    SmartEditSubmitJob::fromPayload($duplicate)->handle();
+    check(count(LightMqService::$queue) === 1 && $mixed->refresh()['params_json']['model_hub_staged_indexes'] === [1]
+        && !str_contains(json_encode([$mixed->toArray(), LightMqService::$queue]), 'signature='),
+        'Mixed staging should persist only compact indexes and advance once');
+    LightMqService::$queue = [];
+    $mixed->save(['next_poll_time' => 1]);
+    SmartEditService::recoverDueClips();
+    drainQueue();
+    $fallback = 'https://clips.oss-cn-test.aliyuncs.com/' . SmartEditModelHubClips::objectKey(1, 1, 'vid_b') . '?signed';
+    check($lastUrls() === [$external, $fresh['url'], $external, $fallback]
+        && OssClient::$storageRequests === [$head, $put] && count(Requests::$downloads) === 1
+        && str_ends_with(Requests::$downloads[0], '/vid_b/content'), 'Only missing clip should stage at its original timeline position');
+    echo "PASS mixed canvas positions, single missing clip, recovery and fresh signature\n";
+
+    Requests::$archives = [[$a], [ $fresh ]];
+    ImsClient::$reject = new \app\common\service\smart_edit\ImsApiException('rejected ?signature=hidden');
+    $retry = SmartEditService::createTask(1, 1, [], [], modelHubVideoIds: ['vid_a']);
+    SmartEditService::dispatch($retry);
+    $original = array_shift(LightMqService::$queue);
+    $before = count(ImsClient::$submissions);
+    SmartEditSubmitJob::fromPayload($original)->handle();
+    $retry->refresh();
+    check((int)$retry['next_poll_time'] === 0 && isset($retry['params_json']['model_hub_submit_attempt']),
+        'IMS in-flight stage must not be picked up by clip recovery');
+    SmartEditService::recoverDueClips();
+    SmartEditSubmitJob::fromPayload($original)->handle();
+    check(count(LightMqService::$queue) === 1 && count(ImsClient::$submissions) === $before + 1,
+        'Old delivery must not submit on top of the explicit retry');
+    drainQueue();
+    check(count(ImsClient::$submissions) === $before + 2 && $lastUrls() === [$fresh['url']]
+        && !str_contains($lines, 'signature='), 'Explicit rejection retries with a fresh link and safe logs');
+    $before = count(ImsClient::$submissions);
+    Requests::$archives = [[$a]];
+    ImsClient::$reject = new RuntimeException('read timeout');
+    $unknown = SmartEditService::createTask(1, 1, [], [], modelHubVideoIds: ['vid_a']);
+    SmartEditService::dispatch($unknown);
+    drainQueue();
+    check($unknown->refresh()['status'] === 'failed' && count(ImsClient::$submissions) === $before + 1,
+        'Unknown IMS result may not trigger a duplicate submission');
+    echo "PASS explicit IMS rejection refresh and ambiguous result protection\n";
 
     echo "MiniDrama video merge integration passed\n";
 }
