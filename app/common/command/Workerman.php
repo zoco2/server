@@ -121,11 +121,10 @@ class Workerman extends Command
         $worker->onWorkerStart = function (Worker $worker) use ($queue, $localOnly) {
             if ($localOnly) {
                 Worker::log('[smart-edit-poller] 本地未启用 DEV_MNS，仅轮询智能剪辑任务');
-            } else {
-                Log::channel('mns')->info(sprintf('[mns] consumer started queue=%s', $queue));
-                self::consume($queue, $worker);
+                self::pollSmartEdit($worker);
+                return;
             }
-            self::pollSmartEdit($worker);
+            self::startMnsConsumer($queue, $worker);
         };
 
         // 任务调度子进程各自运行事件循环，MNS 长轮询和 Job 耗时都不会阻塞调度。
@@ -201,10 +200,40 @@ class Workerman extends Command
         };
     }
 
+    private static function startMnsConsumer(string $queue, Worker $worker): void
+    {
+        $parent = function_exists('posix_getppid') ? posix_getppid() : 0;
+        Log::channel('mns')->info(sprintf('[mns] consumer started queue=%s pid=%d ppid=%d', $queue, getmypid(), $parent));
+        self::consume($queue, $worker, $parent);
+        self::pollSmartEdit($worker, $parent);
+    }
+
+    /** 只在两次同步任务之间检查自己启动时的父进程，不干扰其它实例和已取出的消息。 */
+    private static function stopIfReparented(int $parent): bool
+    {
+        if ($parent <= 0) {
+            return false;
+        }
+        $current = posix_getppid();
+        if ($current <= 0 || $current === $parent) {
+            return false;
+        }
+        try {
+            Log::channel('mns')->warning(sprintf(
+                '[mns] consumer reparented, stopping pid=%d initial_ppid=%d current_ppid=%d',
+                getmypid(), $parent, $current
+            ));
+        } finally {
+            // 子进程调用只停止自己的事件循环，包括同一进程内的剪辑轮询。
+            Worker::stopAll();
+        }
+        return true;
+    }
+
     /**
      * 常驻消费循环。
      */
-    private static function consume(string $queue, Worker $worker): void
+    private static function consume(string $queue, Worker $worker, int $parent): void
     {
         $state = [
             'service' => null,
@@ -212,12 +241,15 @@ class Workerman extends Command
             'lastHeartbeat' => time(),
         ];
 
-        Timer::add(self::CONSUMER_INTERVAL, function () use ($queue, $worker, &$state) {
+        Timer::add(self::CONSUMER_INTERVAL, function () use ($queue, $worker, $parent, &$state) {
             if ($worker->stopping) {
                 Log::channel('mns')->info('[mns] consumer stopping');
                 return;
             }
 
+            if (self::stopIfReparented($parent)) {
+                return;
+            }
             try {
                 // 懒加载：首次或连接失效后重建，避免每轮都读配置
                 if ($state['service'] === null) {
@@ -270,10 +302,10 @@ class Workerman extends Command
      *
      * 独立定时器，与 MNS 消费互不阻塞；替代原先单独启动的 smart-edit:worker。
      */
-    private static function pollSmartEdit(Worker $worker): void
+    private static function pollSmartEdit(Worker $worker, int $parent = 0): void
     {
-        Timer::add(self::SMART_EDIT_POLL_INTERVAL, function () use ($worker) {
-            if ($worker->stopping) {
+        Timer::add(self::SMART_EDIT_POLL_INTERVAL, function () use ($worker, $parent) {
+            if ($worker->stopping || self::stopIfReparented($parent)) {
                 return;
             }
             try {
