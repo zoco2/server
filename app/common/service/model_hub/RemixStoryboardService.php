@@ -100,7 +100,36 @@ final class RemixStoryboardService
         return hash('sha256', json_encode([$key, $pricing, $task['request_summary']['attempt'] ?? ''], JSON_THROW_ON_ERROR));
     }
 
-    private static function existing(?AiAppTask $task): ?array
+    private static function batchKey(array $scope, array $input): string
+    {
+        return sha1(json_encode([$scope, $input], JSON_THROW_ON_ERROR));
+    }
+
+    /** Bind the quote to the complete ordered plan without changing historical batch cache keys. */
+    private static function seedPlan(array $scope, array $input, array $body): array
+    {
+        $batches = $body['seed_batches'] ?? [$input['shots']];
+        if (!is_array($batches) || !array_is_list($batches) || !$batches || count($batches) > 360) {
+            throw new InvalidArgumentException('请重新确认轻量版分镜计划。');
+        }
+        $keys = [];
+        $end = 0;
+        $index = null;
+        foreach ($batches as $i => $shots) {
+            $batch = self::input(['shots'=>$shots] + $input);
+            $ranges = $batch['shots'];
+            if ($ranges[0]['start'] < $end) {
+                throw new InvalidArgumentException('请按时间顺序提交互不重叠的分镜批次。');
+            }
+            $end = $ranges[array_key_last($ranges)]['end'];
+            if ($ranges === $input['shots']) $index = $i;
+            $keys[] = self::batchKey($scope, $batch);
+        }
+        if ($index === null) throw new InvalidArgumentException('当前批次与轻量版分镜计划不匹配。');
+        return ['id'=>hash('sha256', implode('', $keys)), 'earlier'=>array_slice($keys, 0, $index)];
+    }
+
+    private static function existing(?AiAppTask $task, bool $reconcile = false): ?array
     {
         if (!$task || $task['status'] === 'failed') return null;
         $result = $task['result_summary'];
@@ -109,12 +138,21 @@ final class RemixStoryboardService
         if (isset($result['items'])) {
             $items = $result['items'];
             if ($seed) {
-                $extra['task_id'] = (int)$task['id'];
+                $extra['charged_fen'] = (float)($task['actual_user_price'] ?? 0);
                 if (!empty($result['role_aliases'])) $extra['role_aliases'] = $result['role_aliases'];
                 // Old tasks may contain a second script. Only return the original detailed one.
                 $items = array_map(static fn($item) => array_intersect_key($item, ['start'=>1,'end'=>1,'prompt'=>1]), $items);
+            } elseif (!empty($task['request_summary']['model_hub_call_id'])) {
+                $extra = RemixLasBilling::receipt($task, $reconcile);
             }
-            return ['status'=>'done', 'items'=>$items, 'total_tokens'=>$result['total_tokens'] ?? null] + $extra;
+            $tokens = $extra['total_tokens'] ?? $result['total_tokens'] ?? null;
+            // A manually approved amount cannot turn a partial LAS count into the full usage.
+            if (!$seed && ($result['usage_complete'] ?? true) === false) {
+                $tokens = null;
+                $extra['usage_complete'] = false;
+            }
+            return ['status'=>'done', 'items'=>$items, 'total_tokens'=>$tokens,
+                'task_id'=>(int)$task['id'], 'normalize_available'=>true] + $extra;
         }
         if ($task['status'] === 'needs_review'
             || (empty($result['receipt']) && time() - (int)$task->getData('update_time') > ($seed ? 210 : 90))) {
@@ -138,7 +176,7 @@ final class RemixStoryboardService
         $input = self::input($body);
         $scope = self::owner($tenant, $user, $file);
         $source = self::source($scope);
-        $key = $scope + ['idempotency_key'=>sha1(json_encode([$scope, $input], JSON_THROW_ON_ERROR))];
+        $key = $scope + ['idempotency_key'=>self::batchKey($scope, $input)];
         $prior = AiAppTask::where($key)->find();
         if ($cached = self::existing($prior)) return $cached;
         $seed = ($input['engine'] ?? '') === 'seed';
@@ -148,14 +186,16 @@ final class RemixStoryboardService
         }
         $url = self::videoUrl($source);
         $hub = $seed ? RemixSeedPromptClient::configured() : RemixPromptClient::configured();
-        // Seed analysis is platform-funded. Gateway usage is recorded separately from user charges.
-        $pricing = $seed ? ['reserved_fen'=>0] : $hub->pricing();
+        $plan = $seed ? self::seedPlan($scope, $input, $body) : null;
+        $pricing = $seed ? RemixSeedBilling::pricing($scope, $plan, false) : $hub->pricing(count($input['shots']));
         if (!$submit) {
             return ['status'=>'ready', 'reserved_fen'=>$pricing['reserved_fen'],
-                'quote_key'=>self::token($key, $pricing, $prior)] + ($seed ? ['engine'=>'seed'] : []);
+                'quote_key'=>self::token($key, $pricing, $prior)]
+                + ($seed ? ['engine'=>'seed', 'seed_wallet_version'=>$pricing['wallet_version']] : []);
         }
-        // Tabs opened before wallet billing showed that LAS was platform-funded.
-        if (!$seed && ($body['wallet_version'] ?? null) !== $pricing['wallet_version']) {
+        // Older tabs advertised platform-funded analysis. Require explicit reconfirmation.
+        if (($body['wallet_version'] ?? null) !== $pricing['wallet_version']) {
+            if ($seed) throw new InvalidArgumentException('轻量版提示词每次反推扣 1 算力，请刷新页面并确认最新报价。');
             throw new InvalidArgumentException('LAS 已改为从个人算力预占，请刷新页面并确认最新报价。');
         }
         $context = [];
@@ -165,10 +205,11 @@ final class RemixStoryboardService
             if ($earlier) $context = RemixSeedBatch::context($earlier, $input);
         }
         $attempt = bin2hex(random_bytes(16));
-        $task = Db::transaction(static function () use ($scope, $key, $input, $body, $pricing, $attempt, $seed) {
+        $task = Db::transaction(static function () use ($scope, $key, $input, $body, $pricing, $attempt, $seed, $plan) {
             self::source($scope, true);
             $prior = AiAppTask::where($key)->lock(true)->find();
             if ($cached = self::existing($prior)) return $cached;
+            if ($seed) $pricing = RemixSeedBilling::pricing($scope, $plan, true);
             if (!is_string($body['quote_key'] ?? null) || !hash_equals(self::token($key, $pricing, $prior), $body['quote_key'])) {
                 throw new InvalidArgumentException('分镜输入或预留金额已变化，请重新确认。');
             }
@@ -186,6 +227,7 @@ final class RemixStoryboardService
                 'create_time'=>time(),
             ]);
             if (!$seed) RemixLasBilling::reserve($task, $pricing);
+            elseif ($pricing['reserved_fen'] > 0) RemixSeedBilling::reserve($task, $pricing);
             return $task;
         });
         if (is_array($task)) return $task;
@@ -231,7 +273,7 @@ final class RemixStoryboardService
         $kept = count($summary['partial_items'] ?? []);
         $missing = implode('、', $summary['missing_ids'] ?? []);
         if ($kept && $missing !== '') {
-            return "本批已保存 {$kept} 个镜头，第 {$missing} 个镜头尚未完成。重新确认后只补缺失镜头，不扣个人算力。";
+            return "本批已保存 {$kept} 个镜头，第 {$missing} 个镜头尚未完成。重新确认报价后只补缺失镜头。";
         }
         return match ($code) {
             'seed_truncated' => 'Seed 输出达到长度上限，分镜脚本被截断。请缩短原片或分批反推。',
@@ -268,9 +310,16 @@ final class RemixStoryboardService
             if (!is_string($prompt) || trim($prompt) === '') throw new InvalidArgumentException('返回的分镜提示词不完整，请重试。');
             $shots[$i]['prompt'] = trim($prompt);
         }
-        $tokens = $data['usage']['total_tokens'] ?? null;
+        $usage = is_array($data['usage'] ?? null) ? $data['usage'] : [];
+        $tokens = $usage['total_tokens'] ?? null;
+        $summary = ['receipt'=>$reply['id'], 'items'=>$shots,
+            'total_tokens'=>is_int($tokens) && $tokens >= 0 ? $tokens : null];
+        if (array_key_exists('complete', $usage) && $usage['complete'] !== true) {
+            $summary['usage_complete'] = false;
+            $summary['total_tokens'] = null;
+        }
         $task->save(['status'=>'success', 'progress'=>100, 'update_time'=>time(), 'finish_time'=>time(),
-            'result_summary'=>['receipt'=>$reply['id'], 'items'=>$shots, 'total_tokens'=>is_int($tokens) ? $tokens : null]]);
-        return self::existing($task);
+            'result_summary'=>$summary]);
+        return self::existing($task, true);
     }
 }

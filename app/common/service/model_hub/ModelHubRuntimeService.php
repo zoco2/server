@@ -14,19 +14,21 @@ use think\facade\Db;
 
 final class ModelHubRuntimeService
 {
-    private const TEST_PRICES = [
+    private const FIXED_PRICES = [
         // 美拓对话按实报总 Token 计点，Model Hub 另按渠道 SKU 向服务账号结算。
         'chat' => [
             'qwen3.8-flash' => 0.001,
             'doubao-seed-2-1-pro-260915' => 0.001,
             'gemini-helium' => 0.001,
         ],
+        // One user-visible storyboard plan, independent of the number of Seed requests.
+        'remix_seed' => ['doubao-seed-2-0-lite-260428' => 1],
     ];
 
     /** @return array{unit_price:float,reserved_points:float} */
     public static function reservationQuote(string $capability, string $model, int $estimatedUnits): array
     {
-        $unitPrice = self::TEST_PRICES[$capability][$model] ?? null;
+        $unitPrice = self::FIXED_PRICES[$capability][$model] ?? null;
         if ($estimatedUnits <= 0 || $unitPrice === null) {
             throw new InvalidArgumentException('需要有效的请求号、模型和预估用量');
         }
@@ -141,7 +143,11 @@ final class ModelHubRuntimeService
                 ]);
                 PointService::reserveBusinessAmountsInCurrentTransaction(
                     $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-reserve',
-                    $capability === 'video_prompt' ? 'LAS Pro 反推预占' : 'Model Hub 预占',
+                    match ($capability) {
+                        'video_prompt' => 'LAS Pro 反推预占',
+                        'remix_seed' => '爆款复刻轻量版提示词预占',
+                        default => 'Model Hub 预占',
+                    },
                     ['model_hub_call_id' => (int)$call['id']]
                 );
                 return $call;
@@ -209,24 +215,31 @@ final class ModelHubRuntimeService
     }
 
     /** 调用方须在事务中持有调用单写锁，或确定自己是唯一同步执行者。 */
-    public static function finishReservedCall(ModelHubCall $call, int $actualUnits, bool $failed, string $reason = '', ?float $chargedPoints = null): void
+    public static function finishReservedCall(ModelHubCall $call, ?int $actualUnits, bool $failed, string $reason = '', ?float $chargedPoints = null): void
     {
+        if ($actualUnits === null && $chargedPoints === null) {
+            throw new InvalidArgumentException('缺少实际用量和账单金额，无法结算。');
+        }
         $tenantId = (int)$call['tenant_id'];
         $userId = (int)$call['user_id'];
         $pointSource = 'MH-' . substr($call['call_key'], 0, 48);
         $reservedPoints = (float)$call['reserved_points'];
         $actualPoints = $chargedPoints ?? round($actualUnits * (float)$call['unit_price'], 2);
         $extra = ['model_hub_call_id' => (int)$call['id']];
-        $prompt = $call['capability'] === 'video_prompt';
+        $label = match ($call['capability']) {
+            'video_prompt' => 'LAS Pro 反推',
+            'remix_seed' => '爆款复刻轻量版提示词',
+            default => null,
+        };
         if ($failed) {
             PointService::releaseReservedBusinessAmountsInCurrentTransaction(
                 $tenantId, $userId, $reservedPoints, $reservedPoints, $pointSource . '-release',
-                $prompt ? 'LAS Pro 反推释放预占' : 'Model Hub 执行失败退款', $extra
+                $label ? $label . '释放预占' : 'Model Hub 执行失败退款', $extra
             );
         } else {
             PointService::settleReservedBusinessAmountsInCurrentTransaction(
                 $tenantId, $userId, $reservedPoints, $reservedPoints,
-                $actualPoints, $actualPoints, $pointSource, $prompt ? 'LAS Pro 反推结算' : 'Model Hub 结算', $extra
+                $actualPoints, $actualPoints, $pointSource, $label ? $label . '结算' : 'Model Hub 结算', $extra
             );
         }
         $call->save([

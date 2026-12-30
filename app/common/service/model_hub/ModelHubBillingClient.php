@@ -90,11 +90,12 @@ class ModelHubBillingClient
             $detail = is_string($code) && preg_match('/\A[a-zA-Z0-9_.-]{1,48}\z/', $code) ? '，' . $code : '';
             throw new RuntimeException('Model Hub 报价失败（HTTP ' . (int)$response->status_code . $detail . '）');
         }
-        $review = ($spec['capability'] ?? '') === 'video_prompt'
-            && ($body['billing_mode'] ?? '') === 'upstream_bill_review';
-        $field = $review ? 'reserved_amount_nano' : 'estimated_amount_nano';
+        $prompt = ($spec['capability'] ?? '') === 'video_prompt';
+        $mode = $body['billing_mode'] ?? '';
+        $field = $prompt ? 'reserved_amount_nano' : 'estimated_amount_nano';
         $amount = self::parseNano($body[$field] ?? null);
         if ($amount === null
+            || ($prompt && !in_array($mode, ['token_usage', 'upstream_bill_review'], true))
             || !is_string($body['sku_id'] ?? null) || $body['sku_id'] === ''
             || !is_int($body['price_version'] ?? null) || $body['price_version'] < 1 || ($body['provider'] ?? null) !== $provider) {
             throw new RuntimeException('Model Hub 未返回有效报价');
@@ -103,6 +104,12 @@ class ModelHubBillingClient
         $result = array_intersect_key($body, array_flip([
             $field, 'sku_id', 'price_version', 'provider', 'reference_image_count', 'first_frame_image_count',
         ]));
+        if ($prompt) {
+            $result['billing_mode'] = $mode;
+            if (is_int($body['estimated_tokens'] ?? null) && $body['estimated_tokens'] > 0) {
+                $result['estimated_tokens'] = $body['estimated_tokens'];
+            }
+        }
         if (isset($body['reference_video_duration_ms']) && is_int($body['reference_video_duration_ms']) && $body['reference_video_duration_ms'] > 0
             && isset($body['reference_video_reserved_seconds']) && is_int($body['reference_video_reserved_seconds']) && $body['reference_video_reserved_seconds'] > 0) {
             $result['reference_video_duration_ms'] = $body['reference_video_duration_ms'];
@@ -132,7 +139,12 @@ class ModelHubBillingClient
             return null;
         }
         $bill['charged_amount_nano'] = $amount;
-        return array_intersect_key($bill, array_flip(['id', 'request_id', 'status', 'charged_amount_nano']));
+        $result = array_intersect_key($bill, array_flip(['id', 'request_id', 'status', 'charged_amount_nano']));
+        $tokens = $bill['usage']['total_tokens'] ?? null;
+        if (is_int($tokens) && $tokens >= 0 && ($bill['usage']['complete'] ?? true) === true) {
+            $result['usage'] = ['total_tokens' => $tokens];
+        }
+        return $result;
     }
 
     /** 只接受规范的非负十进制字符串，往返比较同时排除溢出、符号、小数与前导零。 */

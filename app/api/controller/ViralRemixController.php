@@ -8,6 +8,7 @@ use app\common\service\model_hub\CanvasVideoService;
 use app\common\service\model_hub\RemixBatchService;
 use app\common\service\model_hub\RemixCutReviewService;
 use app\common\service\model_hub\RemixLibraryService;
+use app\common\service\model_hub\RemixSemanticService;
 use app\common\service\model_hub\RemixShareService;
 use app\common\service\model_hub\RemixSpeechService;
 use app\common\service\model_hub\RemixStoryboardService;
@@ -282,6 +283,13 @@ final class ViralRemixController extends BaseApiController
     {
         return $this->respond(fn() => RemixStoryboardService::status(
             $this->tenant(), $this->userId, $this->id('file_id'), $this->id('task_id')
+        ), write: true);
+    }
+
+    public function remixStoryNormalize()
+    {
+        return $this->respond(fn() => RemixSemanticService::normalize(
+            $this->tenant(), $this->userId, $this->request->post(false)
         ), write: true);
     }
 

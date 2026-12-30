@@ -11,9 +11,11 @@ final class RemixPromptClient extends ModelHubBillingClient
 {
     public const MODEL = 'las-video-prompt-reverse-pro';
 
-    public function pricing(): array
+    public function pricing(int $segmentCount = 1): array
     {
-        $quote = $this->quote('las', ['model'=>self::MODEL, 'capability'=>'video_prompt']);
+        $quote = $this->quote('las', [
+            'model'=>self::MODEL, 'capability'=>'video_prompt', 'segment_count'=>$segmentCount,
+        ]);
         if (($quote['reserved_amount_nano'] ?? 0) <= 0) {
             throw new InvalidArgumentException('智能分镜反推计费暂未就绪，请联系管理员配置。');
         }

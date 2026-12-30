@@ -30,7 +30,7 @@ final class RemixLasBilling
         try {
             [$call, $fresh] = ModelHubRuntimeService::reserveCall(
                 (int)$task['user_id'], 'remix-las:'.$summary['attempt'],
-                self::ROUTE + ['estimated_units'=>1, 'parameters'=>$binding],
+                self::ROUTE + ['estimated_units'=>$pricing['estimated_tokens'] ?? 1, 'parameters'=>$binding],
                 $binding, static fn() => $pricing
             );
         } catch (RuntimeException $e) {
@@ -117,9 +117,23 @@ final class RemixLasBilling
         });
     }
 
-    private static function settle(ModelHubCall $call): void
+    /** Only the first successful poll reads the invoice. Cached scripts use local ledger data. */
+    public static function receipt(AiAppTask $task, bool $reconcile): array
     {
-        ModelHubMediaSettlement::reconcile($call, RemixPromptClient::configured(), static function (ModelHubCall $current) {
+        $call = self::call($task, false);
+        if ($reconcile && ModelHubMediaSettlement::pending($call)) {
+            $call = self::settle($call);
+        }
+        if (!in_array($call['status'], ['settled', 'refunded'], true)) return [];
+        $receipt = ['charged_fen'=>(float)$call['charged_points']];
+        $tokens = $call['result']['billing_charge']['usage']['total_tokens'] ?? null;
+        if (is_int($tokens)) $receipt['total_tokens'] = $tokens;
+        return $receipt;
+    }
+
+    private static function settle(ModelHubCall $call): ModelHubCall
+    {
+        return ModelHubMediaSettlement::reconcile($call, RemixPromptClient::configured(), static function (ModelHubCall $current) {
             // The call row is locked. Update business amounts in the same transaction as both wallet logs.
             $price = (float)$current['charged_points'];
             $task = self::lockedTask($current);

@@ -48,7 +48,12 @@ final class ModelHubMediaSettlement
                     || ($current['capability'] === 'video_prompt' && ($bill['status'] ?? '') === 'released')
                     || ($result['video_status'] ?? $result['image_status'] ?? $result['audio_status'] ?? '') === 'failed';
                 $points = ModelHubBillingClient::chargePoints($bill['charged_amount_nano'] ?? 0, $result['billing_quote']);
-                ModelHubRuntimeService::finishReservedCall($current, $failed ? 0 : 1, $failed && $points == 0,
+                // A manually reviewed LAS invoice may confirm the amount without confirming any token count.
+                $units = $failed ? 0 : 1;
+                if ($current['capability'] === 'video_prompt' && $bill !== null) {
+                    $units = $bill['usage']['total_tokens'] ?? null;
+                }
+                ModelHubRuntimeService::finishReservedCall($current, $units, $failed && $points == 0,
                     $failed ? ($result['error_code'] ?? $current['capability'] . '_failed') : '', $points);
                 if ($onSettled !== null) $onSettled($current);
                 return $current;
