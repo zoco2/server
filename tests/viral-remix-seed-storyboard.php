@@ -25,6 +25,16 @@ namespace app\common\service {
         }
     }
 }
+namespace app\common\service\model_hub {
+    // The SQLite wallet suite covers actual reservations and multi-batch pricing.
+    final class RemixSeedBilling {
+        public static function pricing(array $scope, array $plan, bool $submit): array {
+            return ['wallet_version'=>1, 'seed_plan'=>$plan['id'], 'reserved_fen'=>1];
+        }
+        public static function reserve($task, array $pricing): void {}
+        public static function finish($task, string $state): int { return $state === 'success' ? 1 : 0; }
+    }
+}
 namespace WpOrg\Requests {
     final class Requests {
         public static int $submits = 0;
@@ -96,7 +106,7 @@ namespace {
     }
     Rows::$files[] = ['id'=>11,'type'=>3,'tenant_id'=>7,'source'=>1,'source_id'=>99,'uri'=>'clip.mp4',
         'storage_scope'=>'platform','storage_engine'=>'aliyun','storage_domain'=>'cdn.example.test'];
-    $short = ['engine'=>'seed', 'duration_ms'=>45000, 'prompt_profile'=>'detailed',
+    $short = ['engine'=>'seed', 'wallet_version'=>1, 'duration_ms'=>45000, 'prompt_profile'=>'detailed',
         'shots'=>[['start'=>0,'end'=>45000]], 'output_template'=>'按时间顺序描述'];
     $long = ['duration_ms'=>110000, 'shots'=>[
         ['start'=>51000,'end'=>62000], ['start'=>62000,'end'=>74000],
@@ -110,7 +120,8 @@ namespace {
     reject(fn()=>Story::quote(8,99,11,$short));
     reject(fn()=>Story::quote(7,98,11,$short));
     $price = Story::quote(7,99,11,$short);
-    check($price['status'] === 'ready' && $price['engine'] === 'seed' && $price['reserved_fen'] === 0);
+    check($price['status'] === 'ready' && $price['engine'] === 'seed' && $price['reserved_fen'] === 1
+        && $price['seed_wallet_version'] === 1);
     check(Hub::$submits === 0 && !AiAppTask::$rows);
     $request = $short + ['quote_key'=>$price['quote_key']];
     reject(fn()=>Story::describe(7,99,11,['quote_key'=>'invalid']+$request));
@@ -123,6 +134,7 @@ namespace {
     $done = Story::describe(7,99,11,$request);
     Hub::$onSubmit = null;
     check($done['engine'] === 'seed' && $done['status'] === 'done' && $done['total_tokens'] === 874);
+    check($done['task_id'] === 1 && $done['normalize_available'] === true);
     check($done['items'] === [['start'=>0,'end'=>45000,'prompt'=>'镜头1']]);
     check(Story::quote(7,99,11,$short) === $done && Story::describe(7,99,11,$request) === $done);
     check(Story::quote(7,99,11,['output_template'=>'仅 LAS 的要求']+$short) === $done);
@@ -130,7 +142,7 @@ namespace {
     reject(fn()=>Story::status(7,98,11,1));
     $task = AiAppTask::$rows[1];
     check($task['result_summary']['model_hub_request_id'] === 'req_seed');
-    check($task['result_summary']['usage']['prompt_tokens'] === 820 && $task['actual_user_price'] === 0);
+    check($task['result_summary']['usage']['prompt_tokens'] === 820 && $task['actual_user_price'] === 1);
     check(!str_contains(json_encode($task),'Signature'));
 
     // A truncated but metered response remains auditable and needs a fresh confirmation.
@@ -219,7 +231,7 @@ namespace {
         [[1,2167,4333]], [[1,4333,9600]], [[1,9600,17733]],
     ]);
     $task = AiAppTask::$rows[$nextId];
-    check($task['status'] === 'success' && $task['actual_user_price'] === 0 && $task['actual_tenant_cost'] === 0);
+    check($task['status'] === 'success' && $task['actual_user_price'] === 1 && $task['actual_tenant_cost'] === 1);
     check(count($task['result_summary']['calls']) === 4 && $done['total_tokens'] === 4010);
     check(count(array_unique(array_column($task['result_summary']['calls'],'model_hub_request_id'))) === 4);
     check(!str_contains(json_encode($task),'Signature') && !str_contains(json_encode($task),'"reply"'));

@@ -9,6 +9,7 @@ use app\common\service\ai\WorkermanAiTaskGroup;
 use app\common\service\model_hub\ModelHubSeedCardJobService;
 use app\common\service\model_hub\RemixBatchWorker;
 use app\common\service\model_hub\RemixLasBilling;
+use app\common\service\model_hub\RemixSeedBilling;
 use app\common\service\geo\GeoDiagnosisService;
 use app\common\service\geo\GeoOrderService;
 use app\common\service\mq\LightMqService;
@@ -109,6 +110,7 @@ class Workerman extends Command
                 if (time() >= $nextBilling) {
                     $nextBilling = time() + 15;
                     if (RemixLasBilling::work()) $nextBilling = time() + 2;
+                    if (RemixSeedBilling::work()) $nextBilling = time() + 2;
                 }
             }, 2);
             Worker::runAll();
@@ -139,6 +141,7 @@ class Workerman extends Command
         // 一个进程处理较长的 FFmpeg 合成时，另一进程可继续发起分镜并跟踪其它批次。
         self::registerTaskWorker('viral-remix-batch', [RemixBatchWorker::class, 'work'], 2, 2);
         self::registerTaskWorker('viral-remix-las-billing', [RemixLasBilling::class, 'work'], 5);
+        self::registerTaskWorker('viral-remix-seed-billing', [RemixSeedBilling::class, 'work'], 15);
         self::registerTaskWorker('minidrama-model-hub-poller',
             [\app\common\service\minidrama\MiniDramaVisualImages::class, 'pollDue'], 3);
 

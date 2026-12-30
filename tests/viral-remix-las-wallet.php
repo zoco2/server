@@ -43,7 +43,13 @@ namespace WpOrg\Requests {
         private static array $byKey = [];
         public static int $submitStatus = 202;
         public static bool $lookupPending = false;
+        public static bool $tokenQuote = false;
+        public static ?int $tokens = 891;
+        public static ?bool $complete = null;
         public static array $posted = [], $status = [], $bills = [], $lookups = [], $reads = [];
+        public static array $seedPosts = [];
+        public static string $seedMode = 'ok';
+        public static $onSeed;
 
         private static function reply(int $http, array $body): Response
         {
@@ -56,9 +62,32 @@ namespace WpOrg\Requests {
         public static function post(string $url, array $headers, string $json, array $options): Response
         {
             $body = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+            if ($url === self::BASE.'chat/completions') {
+                check($body['model'] === 'doubao-seed-2-0-lite-260428' && $headers['X-Model-Hub-Provider'] === 'ark',
+                    'Unexpected Seed request');
+                self::$seedPosts[] = wallet(request()->tenantId);
+                if (self::$onSeed) (self::$onSeed)();
+                if (self::$seedMode === 'timeout') throw new \RuntimeException('Lost Seed response');
+                $r = self::reply(200, [
+                    'choices'=>[['finish_reason'=>'stop', 'message'=>['content'=>self::$seedMode === 'bad'
+                        ? '{' : '{"items":[{"id":1,"prompt":"跟拍"}]}']]],
+                    'usage'=>['prompt_tokens'=>100,'completion_tokens'=>50,'total_tokens'=>150],
+                ]);
+                $r->headers['x-request-id'] = 'req_seed_'.count(self::$seedPosts);
+                $r->headers['x-model-hub-usage-source'] = 'upstream';
+                return $r;
+            }
             check($body['model'] === self::MODEL && $headers['X-Model-Hub-Provider'] === 'las', 'Unexpected model');
             if ($url === self::BASE.'billing/quote') {
                 check($body['capability'] === 'video_prompt', 'Unexpected capability');
+                $count = $body['segment_count'];
+                check(is_int($count) && $count > 0 && $count <= 24, 'Invalid segment count');
+                if (self::$tokenQuote) {
+                    return self::reply(200, ['provider'=>'las', 'sku_id'=>'las-pro', 'price_version'=>5,
+                        'billing_mode'=>'token_usage', 'estimated_tokens'=>$count * 1000,
+                        'reserved_amount_nano'=>(string)($count * 60_000_000 + 1)]);
+                }
+                // Original review-mode quotes and late invoices must still reconcile after upgrade.
                 return self::reply(200, ['provider'=>'las', 'sku_id'=>'las-pro', 'price_version'=>4,
                     'billing_mode'=>'upstream_bill_review', 'reserved_amount_nano'=>'6000000000']);
             }
@@ -66,7 +95,8 @@ namespace WpOrg\Requests {
             $key = $headers['Idempotency-Key'];
             check($key !== '', 'Missing idempotency key');
             $id = 'req_las_'.(count(self::$posted) + 1);
-            self::$posted[$id] = ['key'=>$key, 'balance'=>wallet(request()->tenantId)];
+            self::$posted[$id] = ['key'=>$key, 'balance'=>wallet(request()->tenantId),
+                'segments'=>array_column($body['storyboard_segments'], 'segment_id')];
             self::$byKey[$key] = $id;
             if (self::$submitStatus === 0) throw new \RuntimeException('Connection lost after acceptance');
             if (self::$submitStatus === 503) return self::reply(503, ['error'=>['code'=>'las_not_configured']]);
@@ -92,7 +122,9 @@ namespace WpOrg\Requests {
             }
             $state = self::$status[$id] ?? 'running';
             return self::reply(200, ['model'=>self::MODEL, 'id'=>$id, 'status'=>$state, 'data'=>[
-                'items'=>[['segment_id'=>'s0-10000', 'prompt'=>'镜头平移']], 'usage'=>['total_tokens'=>891],
+                'items'=>array_map(fn($segment)=>['segment_id'=>$segment, 'prompt'=>'镜头平移'],
+                    self::$posted[$id]['segments'] ?? ['s0-10000']),
+                'usage'=>['total_tokens'=>self::$tokens] + (self::$complete === null ? [] : ['complete'=>self::$complete]),
             ]]);
         }
     }
@@ -104,6 +136,7 @@ namespace {
     use app\common\model\ai\AiAppTask;
     use app\common\model\ai\ModelHubCall;
     use app\common\service\model_hub\RemixLasBilling;
+    use app\common\service\model_hub\RemixSeedBilling;
     use app\common\service\model_hub\RemixStoryboardService as Story;
     use think\Container;
     use think\DbManager;
@@ -253,7 +286,8 @@ namespace {
         && count(Hub::$posted) === 1 && wallet(1) === [2400.0,1900.0], '进行中任务不重复预占或派单');
     Hub::$status[$id] = 'completed';
     $done = Story::status(1,11,101,$task);
-    check($done['status'] === 'done' && $done['total_tokens'] === 891 && bill($task)['status'] === 'needs_review'
+    check($done['status'] === 'done' && $done['total_tokens'] === 891 && !isset($done['charged_fen'])
+        && bill($task)['status'] === 'needs_review'
         && wallet(1) === [2400.0,1900.0], '成功结果可用，汇总 token 不用于提前结算');
     tick($call['id']);
     check(in_array($id, Hub::$reads, true) && wallet(1) === [2400.0,1900.0], '网关账单待核对时保留预占');
@@ -266,11 +300,13 @@ namespace {
     login(2);
     reject(fn()=>Story::status(2,12,102,$task), '跨租户不能读取任务');
     check(!ModelHubCall::where('id',$call['id'])->find(), '跨租户不可见调用单');
-    Hub::$bills[$id] = ['status'=>'settled','charged_amount_nano'=>'1256450000'];
+    Hub::$bills[$id] = ['status'=>'settled','charged_amount_nano'=>'1256450000', 'usage'=>['total_tokens'=>891]];
     tick($call['id']);
     check(wallet(2) === [1800.0,1600.0] && wallet(1) === [2874.35,2374.35], '125.645 点按 125.65 结算，只退给原租户和用户');
     login(1);
-    check(bill($task)['status'] === 'settled' && (float)bill($task)['charged_points'] === 125.65, '到账金额入账');
+    check(bill($task)['status'] === 'settled' && (float)bill($task)['charged_points'] === 125.65
+        && (int)bill($task)['actual_units'] === 891 && Story::status(1,11,101,$task)['charged_fen'] === 125.65,
+        '后台补账将真实 Token 和算力入账，并可通过缓存脚本读取');
     checkActual($task, 125.65);
     $reads = Hub::$reads;
     tick($call['id']);
@@ -404,7 +440,8 @@ namespace {
         RemixLasBilling::markUnknown($stale);
         $saved = AiAppTask::where('id',$retryTask)->findOrFail();
         check($success['status'] === 'done' && $saved['status'] === 'success'
-            && empty($saved['result_summary']['gateway_unknown']) && Story::quote(1,11,101,$retry) === $success
+            && empty($saved['result_summary']['gateway_unknown'])
+            && Story::quote(1,11,101,$retry) === $success + ['charged_fen'=>0.0]
             && wallet(1) === $after, '核账前后迟到的 unknown 均不得覆盖已成功的脚本');
     }
 
@@ -421,5 +458,176 @@ namespace {
     check(end(Hub::$lookups) === Hub::$posted[$id]['key'] && bill($task)['status'] === 'refunded'
         && AiAppTask::where('id',$task)->value('status') === 'failed' && wallet(1) === $before
         && Story::quote(1,11,101,$body)['status'] === 'ready', '后台查回 unknown 并释放后无需前台轮询即可重新报价');
-    echo "PASS LAS wallet, tenant scope, retries, review, release and adjustment\n";
+    // Dynamic reservation comes exclusively from the validated shot count and the gateway quote.
+    Hub::$submitStatus = 202;
+    Hub::$tokenQuote = true;
+    Hub::$complete = true;
+    $before = wallet(1);
+    $body = ['engine'=>'las', 'duration_ms'=>60000, 'shots'=>[['start'=>0,'end'=>10000],['start'=>10000,'end'=>20000]],
+        'segment_count'=>24, 'estimated_tokens'=>50, 'usage'=>['total_tokens'=>123], 'charged_fen'=>1];
+    $price = Story::quote(1,11,101,$body);
+    check($price['reserved_fen'] === 12.01 && wallet(1) === $before, '按实际两镜报价，预占向上取整且询价不扣款');
+    $body += ['quote_key'=>$price['quote_key'], 'wallet_version'=>1];
+    $task = Story::describe(1,11,101,$body)['task_id'];
+    $id = array_key_last(Hub::$posted);
+    $call = ModelHubCall::order('id','desc')->findOrFail();
+    check((int)$call['estimated_units'] === 2000 && (float)$call['reserved_points'] === 12.01
+        && $call['result']['billing_quote']['billing_mode'] === 'token_usage'
+        && Hub::$posted[$id]['balance'] === array_map(fn($v)=>round($v-12.01,2), $before),
+        '提交前按网关预估 Token 和分镜数预占');
+    Hub::$status[$id] = 'completed';
+    Hub::$bills[$id] = ['status'=>'settled', 'charged_amount_nano'=>'37550000',
+        'usage'=>['total_tokens'=>891, 'untrusted'=>'discard']];
+    $done = Story::status(1,11,101,$task);
+    $saved = ModelHubCall::where('id',$call['id'])->findOrFail();
+    check($done['charged_fen'] === 3.76 && $done['total_tokens'] === 891 && (int)$saved['actual_units'] === 891
+        && $saved['result']['billing_charge']['usage'] === ['total_tokens'=>891]
+        && wallet(1) === array_map(fn($v)=>round($v-3.76,2), $before),
+        '首个完成回执按终态账单立即结算，只记录真实用量且不信任前端金额');
+    checkActual($task, 3.76);
+    $reads = Hub::$reads;
+    $logs = logCounts();
+    tick($call['id']);
+    check(Story::status(1,11,101,$task) === $done && Story::quote(1,11,101,$body) === $done
+        && Story::describe(1,11,101,$body) === $done && Hub::$reads === $reads && logCounts() === $logs,
+        '缓存和后台重试复用同一笔实扣，不重复取账或扣款');
+
+    // An operator may confirm only the invoice amount when the provider omitted usage.
+    Hub::$tokens = null;
+    $before = wallet(1);
+    $body['output_template'] = '缺少用量';
+    $body['quote_key'] = Story::quote(1,11,101,$body)['quote_key'];
+    $task = Story::describe(1,11,101,$body)['task_id'];
+    $call = ModelHubCall::order('id','desc')->findOrFail();
+    $id = array_key_last(Hub::$posted);
+    Hub::$status[$id] = 'completed';
+    $done = Story::status(1,11,101,$task);
+    check($done['total_tokens'] === null && !isset($done['charged_fen'])
+        && wallet(1) === array_map(fn($v)=>round($v-12.01,2), $before),
+        '缺用量时不按预估 Token 或前端输入结算');
+    Hub::$bills[$id] = ['status'=>'settled', 'charged_amount_nano'=>'25000000'];
+    tick($call['id']);
+    $done = Story::status(1,11,101,$task);
+    check($done['total_tokens'] === null && $done['charged_fen'] === 2.5
+        && ModelHubCall::where('id',$call['id'])->findOrFail()['actual_units'] === null
+        && wallet(1) === array_map(fn($v)=>round($v-2.50,2), $before),
+        '人工核实账单后释放预占差额，缺失的 Token 保持未知');
+
+    Hub::$tokens = 891;
+    Hub::$complete = false;
+    $body['output_template'] = '部分调用已返回用量';
+    $body['quote_key'] = Story::quote(1,11,101,$body)['quote_key'];
+    $task = Story::describe(1,11,101,$body)['task_id'];
+    $call = ModelHubCall::order('id','desc')->findOrFail();
+    $id = array_key_last(Hub::$posted);
+    Hub::$status[$id] = 'completed';
+    $done = Story::status(1,11,101,$task);
+    check($done['total_tokens'] === null && $done['usage_complete'] === false && !isset($done['charged_fen']),
+        '部分上游调用缺少用量时不把已知小计显示为整批实耗');
+    Hub::$bills[$id] = ['status'=>'settled', 'charged_amount_nano'=>'25000000',
+        'usage'=>['total_tokens'=>891, 'complete'=>false]];
+    tick($call['id']);
+    $cached = Story::quote(1,11,101,$body);
+    check($cached['charged_fen'] === 2.5 && $cached['total_tokens'] === null && $cached['usage_complete'] === false
+        && ModelHubCall::where('id',$call['id'])->findOrFail()['actual_units'] === null,
+        '人工确认金额后仍不可把不完整的 Token 写为实耗');
+    echo "PASS LAS token settlement, wallet, tenant scope, retries, review, release and adjustment\n";
+
+    login(3);
+    $plan = [[['start'=>0,'end'=>30000]], [['start'=>30000,'end'=>60000]], [['start'=>60000,'end'=>90000]]];
+    $seed = static fn(int $i, array $batches) => ['engine'=>'seed','duration_ms'=>90000,
+        'shots'=>$batches[$i], 'seed_batches'=>$batches];
+    $quote = static function (array $body, int $price): array {
+        $before = wallet(3);
+        $q = Story::quote(3,13,103,$body);
+        check($q['status'] === 'ready' && $q['reserved_fen'] === $price && $q['seed_wallet_version'] === 1
+            && wallet(3) === $before, 'Seed 报价、版本和余额');
+        return $body + ['quote_key'=>$q['quote_key'], 'wallet_version'=>1];
+    };
+    $post = static fn(array $body) => Story::describe(3,13,103,$body);
+    $first = $quote($seed(0,$plan),1);
+    $second = $quote($seed(1,$plan),0);
+    $last = $quote($seed(2,$plan),0);
+    $before = wallet(3);
+    $old = $first;
+    unset($old['wallet_version']);
+    reject(fn()=>$post($old), '旧版免费请求应强制刷新');
+    reject(fn()=>$post(['wallet_version'=>'1']+$first), '拒绝错误版本');
+    reject(fn()=>$post($second), '不能提前提交零价批次');
+    reject(fn()=>$post(['seed_batches'=>[$plan[1]]]+$second), '不能移除计划首批沿用零价报价');
+    reject(fn()=>$post(['seed_batches'=>[$plan[0],$plan[2]]]+$first), '不能替换已确认的后续镜头');
+    reject(fn()=>Story::quote(3,13,103,$seed(0,[$plan[0],$plan[0]])), '拒绝重叠计划');
+    reject(fn()=>Story::quote(3,13,103,['seed_batches'=>[$plan[2]]]+$first), '拒绝计划外的批次');
+    check(!Hub::$seedPosts && wallet(3) === $before, '无效请求不能预占或派单');
+
+    Db::name('user')->where('id',13)->update(['user_money'=>0.99]);
+    reject(fn()=>$post($first), '余额不足不能派单');
+    check(!Hub::$seedPosts && wallet(3) === [$before[0],0.99], '余额不足预占回滚');
+    Db::name('user')->where('id',13)->update(['user_money'=>$before[1]]);
+    Hub::$seedMode = 'bad';
+    reject(fn()=>$post($first), '首批未能交付');
+    $after = [$before[0]-1,$before[1]-1];
+    check(Hub::$seedPosts === [$after] && wallet(3) === $before, '先预占再派单，未交付则退回');
+    reject(fn()=>$post($first), '失败旧报价不能重放');
+    $first = $quote($seed(0,$plan),1);
+    Hub::$seedMode = 'ok';
+    $pending = null;
+    Hub::$onSeed = static function () use ($post,$first,$second,&$pending) {
+        $pending = $post($first);
+        reject(fn()=>$post($second), '首批未交付不能白拿下一批');
+    };
+    $done = $post($first);
+    Hub::$onSeed = null;
+    check($pending['status'] === 'pending' && $done['charged_fen'] == 1 && wallet(3) === $after
+        && count(Hub::$seedPosts) === 2, '首批成功只扣一次，重复提交不再派单');
+    checkActual($done['task_id'],1);
+    $logs = logCounts();
+    check($post($first) === $done && Story::status(3,13,103,$done['task_id']) === $done
+        && Story::quote(3,13,103,$first) === $done, '复用首批');
+    Hub::$seedMode = 'bad';
+    reject(fn()=>$post($second), '续批失败');
+    $retry = $quote($seed(1,$plan),0);
+    Hub::$seedMode = 'ok';
+    $next = $post($retry);
+    $end = $post($last);
+    check($next['charged_fen'] == 0 && $end['charged_fen'] == 0 && wallet(3) === $after
+        && logCounts() === $logs && count(Hub::$seedPosts) === 5, '同一计划续批和重试不重复扣款');
+    checkActual($end['task_id'],0);
+    $changed = [$plan[0], [['start'=>30000,'end'=>61000]], [['start'=>61000,'end'=>90000]]];
+    $new = $quote($seed(1,$changed),1);
+    $quote($seed(2,$changed),0);
+    Hub::$seedMode = 'timeout';
+    reject(fn()=>$post($new), '超时结果未交付');
+    reject(fn()=>$post($new), '结果未知禁止重发');
+    check(wallet(3) === $after && count(Hub::$seedPosts) === 6, '上游结果未知不扣个人算力');
+
+    // Simulate process interruption after the reservation, before the synchronous result checkpoint.
+    $interrupted = $quote(['engine'=>'seed','duration_ms'=>10000,'shots'=>[['start'=>0,'end'=>10000]]],1);
+    $recovered = false;
+    Hub::$onSeed = static function () use (&$recovered) {
+        Db::name('model_hub_call')->where(['capability'=>'remix_seed','status'=>'running'])->update(['update_time'=>time()-600]);
+        $recovered = RemixSeedBilling::work();
+    };
+    try { $post($interrupted); throw new LogicException('超时关闭的任务不能写入迟到结果'); }
+    catch (RuntimeException $e) { check(str_contains($e->getMessage(), '任务已变更'), '迟到结果保护'); }
+    Hub::$onSeed = null;
+    check($recovered && !RemixSeedBilling::work() && wallet(3) === $after, '进程中断由后台退回且只退一次');
+
+    // A pre-upgrade free batch is reusable, but does not pay for a different, new batch.
+    $owner = ['tenant_id'=>3, 'user_id'=>13, 'app_code'=>'viral_remix', 'action_code'=>'remix_describe',
+        'business_table'=>'tenant_file', 'business_id'=>103];
+    $mixed = [[['start'=>0,'end'=>45000]], [['start'=>45000,'end'=>90000]]];
+    $legacy = ['engine'=>'seed', 'model'=>'doubao-seed-2-0-lite-260428', 'duration_ms'=>90000,
+        'shots'=>$mixed[0], 'prompt_profile'=>'detailed'];
+    $task = AiAppTask::create($owner + ['task_no'=>'RMSold', 'status'=>'running', 'update_time'=>time(),
+        'request_summary'=>$legacy + ['attempt'=>str_repeat('0',32),'reserved_fen'=>0],
+        'result_summary'=>[], 'idempotency_key'=>sha1(json_encode([$owner,$legacy], JSON_THROW_ON_ERROR))]);
+    $fresh = $quote($seed(1,$mixed),1);
+    reject(fn()=>$post($fresh), '历史任务运行中先等待');
+    $task->save(['status'=>'success','result_summary'=>['items'=>[$mixed[0][0] + ['prompt'=>'旧脚本']]]]);
+    check($post($seed(0,$mixed))['charged_fen'] == 0 && wallet(3) === $after, '历史脚本不追扣');
+    Hub::$seedMode = 'ok';
+    check($post($fresh)['charged_fen'] == 1 && wallet(3) === [$after[0]-1,$after[1]-1],
+        '同一计划含历史缓存时只在首次新交付扣款');
+    echo "PASS Seed fixed wallet, ordered plans, reuse, retries, release and interruption recovery\n";
 }

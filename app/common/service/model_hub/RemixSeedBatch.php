@@ -153,10 +153,11 @@ final class RemixSeedBatch
                 || $current['request_summary']['attempt'] !== $task['request_summary']['attempt']) {
                 throw new RuntimeException('反推任务已变更，请刷新后查看。');
             }
+            $charged = $state === 'running' ? 0 : RemixSeedBilling::finish($current, $state);
             $current->save([
                 'status' => $state, 'progress' => $state === 'running' ? max(1, intdiv($done * 100, $count)) : 100,
                 'update_time' => time(), 'finish_time' => $state === 'running' ? 0 : time(),
-                'actual_user_price' => 0, 'actual_tenant_cost' => 0, 'result_summary' => $summary,
+                'actual_user_price' => $charged, 'actual_tenant_cost' => $charged, 'result_summary' => $summary,
             ]);
             return $current;
         });

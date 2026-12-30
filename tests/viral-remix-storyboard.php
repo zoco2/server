@@ -122,6 +122,7 @@ namespace {
     Hub::$status = 'completed';
     $done = Story::status(7,99,11,1);
     check($done['status']==='done' && $done['items'][0]['prompt']==='镜头一' && $done['total_tokens']===891);
+    check($done['task_id'] === 1 && $done['normalize_available'] === true);
     check(Story::quote(7,99,11,$input) === $done && Hub::$submits === 1);
     $input['prompt_profile']='general';
     $body = $input + ['quote_key'=>Story::quote(7,99,11,$input)['quote_key'], 'wallet_version'=>1];
@@ -163,7 +164,8 @@ namespace {
         reject(fn()=>Story::status(8,99,11,$id));
         Hub::$status = 'completed';
         $done = Story::status(7,99,11,$id);
-        check($done === ['status'=>'done','items'=>[['start'=>0,'end'=>$ms,'prompt'=>'整段提示词']],'total_tokens'=>891]);
+        check($done === ['status'=>'done','items'=>[['start'=>0,'end'=>$ms,'prompt'=>'整段提示词']],
+            'total_tokens'=>891, 'task_id'=>$id, 'normalize_available'=>true]);
         check(Story::quote(7,99,11,$short) === $done && Story::describe(7,99,11,$request) === $done);
         check(Hub::$submits === $submits + 1);
     }
