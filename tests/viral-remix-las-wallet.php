@@ -43,7 +43,8 @@ namespace WpOrg\Requests {
         private static array $byKey = [];
         public static int $submitStatus = 202;
         public static bool $lookupPending = false;
-        public static bool $tokenQuote = false;
+        public static bool $fractionalQuote = false;
+        public static array $quoteOverride = [];
         public static ?int $tokens = 891;
         public static ?bool $complete = null;
         public static array $posted = [], $status = [], $bills = [], $lookups = [], $reads = [];
@@ -82,14 +83,12 @@ namespace WpOrg\Requests {
                 check($body['capability'] === 'video_prompt', 'Unexpected capability');
                 $count = $body['segment_count'];
                 check(is_int($count) && $count > 0 && $count <= 24, 'Invalid segment count');
-                if (self::$tokenQuote) {
-                    return self::reply(200, ['provider'=>'las', 'sku_id'=>'las-pro', 'price_version'=>5,
-                        'billing_mode'=>'token_usage', 'estimated_tokens'=>$count * 1000,
-                        'reserved_amount_nano'=>(string)($count * 60_000_000 + 1)]);
-                }
-                // Original review-mode quotes and late invoices must still reconcile after upgrade.
-                return self::reply(200, ['provider'=>'las', 'sku_id'=>'las-pro', 'price_version'=>4,
-                    'billing_mode'=>'upstream_bill_review', 'reserved_amount_nano'=>'6000000000']);
+                $tokens = $count * 1000;
+                return self::reply(200, self::$quoteOverride + [
+                    'provider'=>'las', 'sku_id'=>'las-pro', 'price_version'=>self::$fractionalQuote ? 5 : 4,
+                    'billing_mode'=>'token_usage', 'estimated_tokens'=>$tokens,
+                    'reserved_amount_nano'=>(string)(self::$fractionalQuote ? $tokens * 60_000 + 1 : $tokens * 6_000_000),
+                ]);
             }
             check($url === self::BASE.'video-prompts', 'Unexpected POST');
             $key = $headers['Idempotency-Key'];
@@ -268,6 +267,23 @@ namespace {
     unset(Hub::$posted['req_pre_wallet']);
 
     $body = order(1, '反推');
+    foreach ([['billing_mode'=>'upstream_bill_review'], ['billing_mode'=>'per_request'],
+        ['estimated_tokens'=>null], ['estimated_tokens'=>0], ['estimated_tokens'=>-1],
+        ['estimated_tokens'=>'1000'], ['estimated_tokens'=>1.5]] as $invalid) {
+        Hub::$quoteOverride = $invalid;
+        foreach (['quote', 'describe'] as $method) {
+            try {
+                Story::$method(1,11,101,$body);
+                throw new LogicException('LAS 询价和确认均应拒绝非 Token 报价及无效预估用量');
+            } catch (RuntimeException $error) {
+                check($error->getMessage() === 'Model Hub 未返回有效报价', '应在校验网关报价时拒绝');
+            }
+        }
+        check(!Hub::$posted && logCounts() === [0,0] && !Db::name('model_hub_call')->count()
+            && Db::name('ai_app_task')->count() === 1 && wallet(1) === [3000.0,2500.0],
+            '无效报价不得创建任务、预占或派单');
+    }
+    Hub::$quoteOverride = [];
     $oldClient = $body;
     unset($oldClient['wallet_version']);
     foreach ([$oldClient, ['wallet_version'=>'1']+$body, ['wallet_version'=>0]+$body] as $outdated) {
@@ -279,6 +295,13 @@ namespace {
     $pending = Story::describe(1, 11, 101, $body);
     $task = $pending['task_id'];
     $call = bill($task);
+    check((int)$call['estimated_units'] === 1000, '按网关预估 Token 数预占');
+    // Simulate a job reserved before the switch. Retries and its late bill must bypass new-quote validation.
+    $legacyResult = $call['result'];
+    $legacyResult['billing_quote']['billing_mode'] = 'upstream_bill_review';
+    unset($legacyResult['billing_quote']['estimated_tokens']);
+    $call->save(['result'=>$legacyResult, 'estimated_units'=>1]);
+    Hub::$quoteOverride = ['billing_mode'=>'upstream_bill_review'];
     $id = array_key_last(Hub::$posted);
     check(Hub::$posted[$id]['balance'] === [2400.0,1900.0], '派单前已从两侧钱包各预占 600 点');
     check(Story::describe(1,11,101,$body) === $pending && Story::quote(1,11,101,$body) === $pending
@@ -313,6 +336,7 @@ namespace {
     check(Story::describe(1,11,101,$body)['status'] === 'done' && count(Hub::$posted) === 1
         && wallet(1) === [2874.35,2374.35] && Hub::$reads === $reads && logCounts() === [2,2],
         '终态查询和后台重跑均幂等');
+    Hub::$quoteOverride = [];
 
     foreach ([400,402,503] as $http) {
         Hub::$submitStatus = $http;
@@ -460,7 +484,7 @@ namespace {
         && Story::quote(1,11,101,$body)['status'] === 'ready', '后台查回 unknown 并释放后无需前台轮询即可重新报价');
     // Dynamic reservation comes exclusively from the validated shot count and the gateway quote.
     Hub::$submitStatus = 202;
-    Hub::$tokenQuote = true;
+    Hub::$fractionalQuote = true;
     Hub::$complete = true;
     $before = wallet(1);
     $body = ['engine'=>'las', 'duration_ms'=>60000, 'shots'=>[['start'=>0,'end'=>10000],['start'=>10000,'end'=>20000]],

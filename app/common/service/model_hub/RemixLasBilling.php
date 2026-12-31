@@ -30,7 +30,7 @@ final class RemixLasBilling
         try {
             [$call, $fresh] = ModelHubRuntimeService::reserveCall(
                 (int)$task['user_id'], 'remix-las:'.$summary['attempt'],
-                self::ROUTE + ['estimated_units'=>$pricing['estimated_tokens'] ?? 1, 'parameters'=>$binding],
+                self::ROUTE + ['estimated_units'=>$pricing['estimated_tokens'], 'parameters'=>$binding],
                 $binding, static fn() => $pricing
             );
         } catch (RuntimeException $e) {

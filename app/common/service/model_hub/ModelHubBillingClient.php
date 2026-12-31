@@ -92,10 +92,11 @@ class ModelHubBillingClient
         }
         $prompt = ($spec['capability'] ?? '') === 'video_prompt';
         $mode = $body['billing_mode'] ?? '';
+        $estimatedTokens = $body['estimated_tokens'] ?? null;
         $field = $prompt ? 'reserved_amount_nano' : 'estimated_amount_nano';
         $amount = self::parseNano($body[$field] ?? null);
         if ($amount === null
-            || ($prompt && !in_array($mode, ['token_usage', 'upstream_bill_review'], true))
+            || ($prompt && ($mode !== 'token_usage' || !is_int($estimatedTokens) || $estimatedTokens < 1))
             || !is_string($body['sku_id'] ?? null) || $body['sku_id'] === ''
             || !is_int($body['price_version'] ?? null) || $body['price_version'] < 1 || ($body['provider'] ?? null) !== $provider) {
             throw new RuntimeException('Model Hub 未返回有效报价');
@@ -106,9 +107,7 @@ class ModelHubBillingClient
         ]));
         if ($prompt) {
             $result['billing_mode'] = $mode;
-            if (is_int($body['estimated_tokens'] ?? null) && $body['estimated_tokens'] > 0) {
-                $result['estimated_tokens'] = $body['estimated_tokens'];
-            }
+            $result['estimated_tokens'] = $estimatedTokens;
         }
         if (isset($body['reference_video_duration_ms']) && is_int($body['reference_video_duration_ms']) && $body['reference_video_duration_ms'] > 0
             && isset($body['reference_video_reserved_seconds']) && is_int($body['reference_video_reserved_seconds']) && $body['reference_video_reserved_seconds'] > 0) {

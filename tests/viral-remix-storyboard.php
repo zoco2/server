@@ -52,7 +52,7 @@ namespace WpOrg\Requests {
             check($body['model'] === 'las-video-prompt-reverse-pro' && !$options['follow_redirects']);
             if (str_ends_with($url,'/billing/quote')) {
                 check($body['capability'] === 'video_prompt');
-                return (object)['status_code'=>200, 'body'=>json_encode(['billing_mode'=>'upstream_bill_review',
+                return (object)['status_code'=>200, 'body'=>json_encode(['billing_mode'=>'token_usage', 'estimated_tokens'=>1000,
                     'sku_id'=>'sku_las', 'provider'=>'las', 'price_version'=>self::$version, 'reserved_amount_nano'=>'500000000'])];
             }
             check($url === 'http://127.0.0.1:18090/v1/video-prompts' && str_starts_with($headers['Idempotency-Key'],'las-'));
