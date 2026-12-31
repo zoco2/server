@@ -191,14 +191,14 @@ final class ModelHubVideoClient extends ModelHubBillingClient
 
     public function submit(string $key, string $provider, string $model, string $prompt, string $size, int $seconds, string $webhookId,
         array $referenceImages = [], array $referenceVideos = [], array $referenceAudios = [],
-        ?string $referenceTaskType = null, ?string $firstFrameImage = null): array
+        ?string $referenceTaskType = null, ?string $firstFrameImage = null, bool $remixVideo = false): array
     {
         $headers = $this->headers() + [
             'Content-Type' => 'application/json',
             'Idempotency-Key' => $key,
             'X-Model-Hub-Provider' => $provider,
         ];
-        if (defined('LOCAL_REMIX_VIDEO_SUBMIT') && LOCAL_REMIX_VIDEO_SUBMIT && $this->baseUrl === 'http://127.0.0.1:18090/v1') {
+        if ($remixVideo) {
             $headers['X-Remix-Video'] = '1';
         }
         if ($webhookId !== '') {
@@ -217,7 +217,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             $payload['first_frame_image'] = $firstFrameImage;
         }
         $response = Requests::post($this->baseUrl . '/videos', $headers, json_encode($payload, JSON_THROW_ON_ERROR), self::options());
-        return $this->receipt($response, 202);
+        return $this->receipt($response, 202, remixVideo: $remixVideo);
     }
 
     public function status(string $videoId): array
@@ -349,7 +349,7 @@ final class ModelHubVideoClient extends ModelHubBillingClient
         return $id;
     }
 
-    private function receipt(Response $response, int $successStatus, string $expectedVideoId = ''): array
+    private function receipt(Response $response, int $successStatus, string $expectedVideoId = '', bool $remixVideo = false): array
     {
         $body = json_decode($response->body, true);
         $state = $body['status'] ?? '';
@@ -378,6 +378,10 @@ final class ModelHubVideoClient extends ModelHubBillingClient
             ($httpStatus >= 400 && $httpStatus < 500 && !in_array($httpStatus, [408, 499], true))
             || ($httpStatus === 502 && $error === 'upstream_auth_error')
             || ($httpStatus === 503 && in_array($error, ['billing_unavailable', 'request_log_unavailable'], true))
+            // 仅本机预览网关明确在派单前拦截时释放预占，普通 503 仍需核对。
+            || ($remixVideo && $httpStatus === 503 && $error === 'offline_mode' && $this->baseUrl === 'http://127.0.0.1:18090/v1'
+                && in_array($response->headers['x-local-model-hub'] ?? '', ['qwen-vision', 'catalog-and-quote'], true)
+                && $requestId === '' && $location === '' && $id === null)
         );
         return $result + [
             'video_status' => $rejected ? 'failed' : 'submission_unknown',

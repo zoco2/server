@@ -53,8 +53,9 @@ namespace app\common\service\model_hub {
             return [$user, $target, $options];
         }
 
-        public static function submit(int $user, array $target, array $options, array $body): array
+        public static function submit(int $user, array $target, array $options, array $body, bool $remixVideo = false): array
         {
+            if (!$remixVideo) throw new \LogicException('Missing remix video marker');
             return [$user, $target, $options];
         }
 

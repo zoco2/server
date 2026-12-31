@@ -53,7 +53,8 @@ namespace app\common\service\model_hub {
             return ['reserved_points'=>self::$raise ? '4.00' : '2.00','estimated_points'=>'1.50',
                 'quote_key'=>hash('sha256', json_encode($options))];
         }
-        public static function submit($uid, $target, array $options, array $receipt): array {
+        public static function submit($uid, $target, array $options, array $receipt, bool $remixVideo = false): array {
+            check($remixVideo);
             ++self::$attempts;
             if (self::$outage) throw new \RuntimeException('network unavailable');
             check(request()->tenantId === 7 && request()->userId === $uid && $uid === 22);
@@ -276,5 +277,19 @@ namespace {
     check(str_contains(tick($id)['error'], '核对'));
     Hub::finish($task);
     check(tick($id)['status'] === 'merging' && Hub::$attempts === $attempts);
+    // 正式队列的独立段和依赖尾帧段都使用同一复刻派单入口。
+    Config::set(['environment'=>'production'], 'mns');
+    $id = substr($id,0,-1).'6';
+    $prod = $plan;
+    $prod['parts'] = array_slice($plan['parts'], 0, 2);
+    $quote = api('Quote', $prod);
+    api('Submit', ['quote_key'=>$quote['quote_key'],'request_id'=>$id]+$prod);
+    $first = tick($id);
+    check(array_column($first['parts'], 'status') === ['running','waiting']);
+    Hub::finish($first['parts'][0]['task_id']);
+    $second = tick($id);
+    check(array_column($second['parts'], 'status') === ['success','running'] && Hub::$attempts === $attempts + 2);
+    Hub::finish($second['parts'][1]['task_id']);
+    check(tick($id)['status'] === 'merging');
     echo "PASS remix batch quote, ownership, replay, parallel limits, dependency, billing checks and merge\n";
 }
