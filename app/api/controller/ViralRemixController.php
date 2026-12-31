@@ -49,7 +49,7 @@ final class ViralRemixController extends BaseApiController
     {
         return $this->respond(function () {
             $input = $this->request->post(false);
-            $call = CanvasVideoService::submit($this->userId, self::TARGET, $this->videoOptions($input), $input);
+            $call = CanvasVideoService::submit($this->userId, self::TARGET, $this->videoOptions($input), $input, remixVideo: true);
             return CanvasVideoService::describe($call);
         }, write: true);
     }

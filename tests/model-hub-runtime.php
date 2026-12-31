@@ -298,6 +298,9 @@ namespace {
         if (isset($reply[4])) {
             $response->headers['location'] = $reply[4];
         }
+        if (isset($reply[5])) {
+            $response->headers['x-local-model-hub'] = $reply[5];
+        }
         $response->body = json_encode($body, JSON_THROW_ON_ERROR);
         return $response;
     };
@@ -2303,13 +2306,56 @@ PROMPT;
         $beforeCanvasBalance = $imageBalance();
         $replies[] = [202, 'req_mixed_canvas', '', ['id' => 'vid_mixed_canvas', 'status' => 'queued']];
         $canvasCall = $canvasService::submit(2, $canvasTarget, $canvasOptions,
-            ['request_id' => 'mixed-canvas-video', 'quote_key' => $canvasQuote['quote_key']]);
+            ['request_id' => 'mixed-canvas-video', 'quote_key' => $canvasQuote['quote_key'], 'remixVideo' => true]);
+        check(!isset(end($httpCalls)[1]['x-remix-video']), '画布请求不能自行启用复刻派单');
         check(!$canvasCall->isEmpty() && array_intersect_key(end($quoteCalls)[1], $mixedAssets) === $mixedAssets
             && array_intersect_key(end($httpCalls)[2], $mixedAssets) === $mixedAssets, '画布生成与实时报价传同一组图片、视频及音频');
         $charges['vid_mixed_canvas'] = $bill('vid_mixed_canvas', 'req_mixed_canvas', 'released', 0);
         check($callback(['event_id' => 'evt_mixed_canvas_failed', 'type' => 'video.failed', 'status' => 'failed',
             'request_key' => end($httpCalls)[1]['idempotency-key'], 'video_id' => 'vid_mixed_canvas']) === 204
             && $imageBalance() === $beforeCanvasBalance, '画布混合参考生成失败退回预占');
+
+        request()->tenantId = 2;
+        request()->userId = 2;
+        request()->source = AdminTerminalEnum::USER;
+        $remixTarget = ['board_id' => 'tool-viral-remix', 'node_id' => 'remix'];
+        $remixQuote = $canvasService::quote(2, $remixTarget, $canvasOptions);
+        $replies[] = [202, 'req_remix_video', '', ['id' => 'vid_remix_video', 'status' => 'queued']];
+        $remixInput = ['request_id' => 'remix:test-batch:0', 'quote_key' => $remixQuote['quote_key']];
+        $canvasService::submit(2, $remixTarget, $canvasOptions, $remixInput, remixVideo: true);
+        [$remixUrl, $remixHeaders] = end($httpCalls);
+        check($remixUrl === 'https://hub.test/v1/videos' && ($remixHeaders['x-remix-video'] ?? '') === '1'
+            && $remixHeaders['x-model-hub-provider'] === $canvasOptions['provider'], '远程网关接收复刻业务标记及供应商');
+        $charges['vid_remix_video'] = $bill('vid_remix_video', 'req_remix_video', 'released', 0);
+        check($callback(['event_id' => 'evt_remix_failed', 'type' => 'video.failed', 'status' => 'failed',
+            'request_key' => $remixHeaders['idempotency-key'], 'video_id' => 'vid_remix_video']) === 204
+            && $imageBalance() === $beforeCanvasBalance, '复刻视频沿用原结算流程');
+        request()->tenantId = 2;
+        request()->userId = 2;
+        request()->source = AdminTerminalEnum::USER;
+        $beforeReplay = count($httpCalls);
+        $canvasService::submit(2, $remixTarget, $canvasOptions, $remixInput, remixVideo: true);
+        check(count($httpCalls) === $beforeReplay, '重放同一分段不会重复派单');
+
+        $localVideo = new \app\common\service\model_hub\ModelHubVideoClient('http://127.0.0.1:18090', 'fixture-hub-key');
+        $offline = [503, '', '', ['error' => ['code' => 'offline_mode']], '', 'qwen-vision'];
+        $replies[] = $offline;
+        $blocked = $localVideo->submit('key', 'bailian', 'happywan', '测试', '480p', 5, '', remixVideo: true);
+        check($blocked['rejected_submission'] && end($httpCalls)[1]['x-remix-video'] === '1',
+            '本机复刻带标记，网关明确拦截可按拒单处理');
+        $replies[] = $offline;
+        $ordinary = $localVideo->submit('key', 'bailian', 'happywan', '测试', '480p', 5, '');
+        check($ordinary['video_status'] === 'submission_unknown' && !isset(end($httpCalls)[1]['x-remix-video']),
+            '后续普通请求不继承复刻标记和拒单规则');
+        foreach ([[5 => ''], [1 => 'req_maybe'], [4 => '/v1/videos/vid_maybe'], [3 => ['error' => ['code' => 'timeout']]]] as $change) {
+            $replies[] = $change + $offline;
+            $uncertain = $localVideo->submit('key', 'bailian', 'happywan', '测试', '480p', 5, '', remixVideo: true);
+            check($uncertain['video_status'] === 'submission_unknown', '不明确的 503 保留预占');
+        }
+        $replies[] = $offline;
+        $remote = \app\common\service\model_hub\ModelHubVideoClient::configured();
+        check($remote->submit('key', 'bailian', 'happywan', '测试', '480p', 5, '', remixVideo: true)['video_status'] === 'submission_unknown',
+            '线上 503 不采用本机网关判断');
 
         $imageCatalog = $catalogBeforeMixed;
         ModelHubCatalogService::sync();

@@ -190,7 +190,7 @@ final class RemixBatchWorker
                     'quote_key' => $part['quote_key'], 'request_id' => 'remix:' . $this->requestId . ':' . $i,
                 ];
                 $call = $submit
-                    ? CanvasVideoService::submit($this->user, $target, $this->options($i), $receipt)
+                    ? CanvasVideoService::submit($this->user, $target, $this->options($i), $receipt, remixVideo: true)
                     : CanvasVideoService::findSubmitted($this->user, $target, $this->options($i), $receipt);
                 if ($call === null) {
                     throw new InvalidArgumentException('多次提交后仍未建单，请检查模型服务后重试');
@@ -205,7 +205,9 @@ final class RemixBatchWorker
                 $part['status'] = 'success';
             } elseif ($view['status'] === 'refunded') {
                 $part['status'] = 'failed';
-                $part['error'] = '生成失败，已退回该段预占费用';
+                $part['error'] = ($view['reason'] ?? '') === 'offline_mode'
+                    ? '网关未开放视频生成，已退回该段预占费用'
+                    : '生成失败，已退回该段预占费用';
             } elseif ($view['status'] === 'needs_review') {
                 $part['error'] = '等待 Model Hub 核对受理和结算状态，请勿重复提交';
             } elseif (time() - ($part['started'] ?? time()) >= 1800) {

@@ -122,7 +122,8 @@ final class CanvasVideoService
         return ModelHubRuntimeService::findCallForUser($user, $key, $request);
     }
 
-    public static function submit(int $user, array $target, array $options, array $input): ModelHubCall
+    // 仅由服务端入口指定业务来源，不能从客户端的 board_id 或请求参数推断。
+    public static function submit(int $user, array $target, array $options, array $input, bool $remixVideo = false): ModelHubCall
     {
         [$key, $request] = self::submission($target, $options, $input);
         $requestId = $input['request_id'];
@@ -152,7 +153,7 @@ final class CanvasVideoService
         }
         return ModelHubVideoService::dispatch($call, $options['provider'], $options['model'],
             $options['prompt'], $options['size'], $options['seconds'], $webhookId, ...$referenceMedia,
-            referenceTaskType: $options['reference_task_type'] ?? null);
+            referenceTaskType: $options['reference_task_type'] ?? null, remixVideo: $remixVideo);
     }
 
     public static function ownedCall(int $id, int $user, array $target): ModelHubCall
